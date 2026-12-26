@@ -1,7 +1,9 @@
 use std::path::Path;
 
 use async_trait::async_trait;
-use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
+use dx_core::tool::{
+    Tool, ToolCall, ToolContext, ToolDisplayFacts, ToolEffect, ToolError, ToolOutput, ToolSpec,
+};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -86,15 +88,22 @@ impl Tool for EditFileTool {
 
         let path = paths::resolve(&ctx.launch_dir, &args.path);
         let project_root = ctx.project_root.clone();
+        let scope = paths::PathScope::from_context(ctx);
+        let facts = scope.facts(vec![scope.file(&path)]);
 
         // The read and the write are blocking filesystem work, so they run off
         // the runtime and a cancelled call reports as indeterminate instead of
         // pinning a worker thread.
-        blocking(move || edit(&path, &project_root, args)).await
+        blocking(move || edit(&path, &project_root, args, facts)).await
     }
 }
 
-fn edit(path: &Path, project_root: &Path, args: EditArgs) -> Result<ToolOutput, ToolError> {
+fn edit(
+    path: &Path,
+    project_root: &Path,
+    args: EditArgs,
+    mut facts: ToolDisplayFacts,
+) -> Result<ToolOutput, ToolError> {
     reject_leaf_symlink(path).map_err(ToolError::Failed)?;
 
     let original = read_text(path).map_err(ToolError::Failed)?;
@@ -187,6 +196,11 @@ fn edit(path: &Path, project_root: &Path, args: EditArgs) -> Result<ToolOutput, 
         .map_err(|error| ToolError::Failed(error.to_string()))?;
 
     let edit_count = args.edits.len();
+    let (additions, deletions) = line_deltas(&original, &updated);
+    if let Some(file) = facts.files.first_mut() {
+        file.additions = Some(additions);
+        file.deletions = Some(deletions);
+    }
 
     Ok(ToolOutput {
         content: format!(
@@ -205,6 +219,7 @@ fn edit(path: &Path, project_root: &Path, args: EditArgs) -> Result<ToolOutput, 
             "bytes": updated.len(),
         })),
         images: Vec::new(),
+        facts: Some(facts),
     })
 }
 
@@ -228,4 +243,23 @@ fn overlaps(matches: &[usize], length: usize) -> bool {
 
 fn line_number(text: &str, index: usize) -> usize {
     text[..index].bytes().filter(|byte| *byte == b'\n').count() + 1
+}
+
+/// Actual added and deleted line counts between two versions of one file.
+pub(crate) fn line_deltas(original: &str, updated: &str) -> (u32, u32) {
+    let patch = diffy::create_patch(original, updated);
+    let mut additions = 0_u32;
+    let mut deletions = 0_u32;
+
+    for hunk in patch.hunks() {
+        for line in hunk.lines() {
+            match line {
+                diffy::Line::Insert(_) => additions = additions.saturating_add(1),
+                diffy::Line::Delete(_) => deletions = deletions.saturating_add(1),
+                diffy::Line::Context(_) => {}
+            }
+        }
+    }
+
+    (additions, deletions)
 }

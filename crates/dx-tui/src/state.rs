@@ -1,9 +1,10 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dx_core::TurnFinishReason;
-use dx_core::event::{AgentEvent, UsageKind};
+use dx_core::event::{AgentEvent, EventIdentity, UsageKind};
 use dx_core::provider::ReasoningProfile;
 use dx_core::subagent::ChildStatus;
 use dx_core::tool::ToolStatus;
@@ -42,9 +43,11 @@ use completion::Completions;
 use discovery::Discovery;
 use gates::SessionGates;
 use history::PromptHistory;
-pub use login::{LitellmLoginStage, Login, LoginModal};
+pub use login::{LitellmLoginStage, Login, LoginApply, LoginModal, LoginOrigin};
 pub use member::MemberView;
-pub use mention::{ComposerRoute, PromptRoute, route_composer, route_prompt};
+pub use mention::{
+    ComposerRoute, PromptRoute, SkillTarget, route_composer, route_prompt, skill_target,
+};
 pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
 pub(crate) use overlays::{UsagePanelData, picker_position, tab_step};
 use processes::Processes;
@@ -56,16 +59,46 @@ pub use streams::Streams;
 pub use swarm::{PostView, SwarmView};
 use tools::ToolOutcome;
 pub use tools::ToolRuns;
-pub use transcript::{BusyTurn, Point, Selection, Transcript, TranscriptView};
+pub use transcript::{BusyTurn, Point, RowKey, Selection, Transcript, TranscriptView, ViewMemory};
+
+/// The most previous views a back stack retains.
+pub(crate) const MAX_VIEW_STACK: usize = 64;
+/// The most per-view memory records retained for a session epoch.
+pub(crate) const MAX_VIEW_MEMORY: usize = 64;
 use turn::TurnState;
 
 /// What a `↓` press opens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DownView {
     Agents,
     Processes,
+    Tasks,
+    Mcp,
     /// The swarm board drawer.
     Board,
+}
+
+/// Identity of one transcript view in the session.
+///
+/// `agent` is `None` for the root transcript and the member id for a member
+/// view. The epoch binds the view to the session generation that produced it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ViewKey {
+    pub epoch: u64,
+    pub agent: Option<String>,
+}
+
+impl ViewKey {
+    pub fn root(epoch: u64) -> Self {
+        Self { epoch, agent: None }
+    }
+
+    pub fn member(epoch: u64, agent: impl Into<String>) -> Self {
+        Self {
+            epoch,
+            agent: Some(agent.into()),
+        }
+    }
 }
 
 /// Static information shown in the header.
@@ -90,12 +123,30 @@ pub enum PreviewKind {
     Audit,
 }
 
+/// One nested call retained for a codemode script's expandable audit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewNestedCall {
+    pub id: String,
+    pub tool: String,
+    /// Serialized arguments from the broker event or restored audit.
+    pub arguments: Option<String>,
+    /// Display status label; `None` while the nested call is still pending.
+    pub status: Option<String>,
+    pub content: String,
+    pub truncated: bool,
+    pub progress: String,
+}
+
 /// Display-only preview derived from a tool call and its result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolPreview {
     pub text: String,
     pub kind: PreviewKind,
     pub language: Option<String>,
+    /// Display-safe JavaScript source retained for a codemode call.
+    pub source: Option<String>,
+    /// Ordered nested calls from a codemode script's audit.
+    pub nested: Vec<PreviewNestedCall>,
 }
 
 impl Default for ToolPreview {
@@ -104,6 +155,8 @@ impl Default for ToolPreview {
             text: String::new(),
             kind: PreviewKind::None,
             language: None,
+            source: None,
+            nested: Vec::new(),
         }
     }
 }
@@ -143,6 +196,7 @@ fn question_entry(
         duration: run.as_ref().map(|run| run.started.elapsed()),
         placement: run.map_or_else(CardPlacement::default, |run| run.placement),
         images: Vec::new(),
+        facts: None,
     }
 }
 
@@ -252,6 +306,12 @@ impl Default for CardPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     User(String, dx_core::policy::Mode),
+    /// A compact user skill invocation with expandable instructions.
+    Skill {
+        invocation: dx_core::event::SkillInvocation,
+        content: String,
+        truncated: bool,
+    },
     /// Images submitted with the preceding user prompt, in transcript order.
     Images(Vec<dx_core::content::ImageInput>),
     Assistant(String),
@@ -276,6 +336,9 @@ pub enum Entry {
         placement: CardPlacement,
         /// Images the tool returned, rendered under the card body.
         images: Vec<dx_core::content::ImageInput>,
+        /// Display-only file facts attached to the result, when the tool
+        /// produced them. Never sent to the model.
+        facts: Option<dx_core::tool::ToolDisplayFacts>,
     },
     /// Provider reasoning, retained for display only and never sent to the model.
     Reasoning {
@@ -299,6 +362,13 @@ pub enum Entry {
         status: String,
     },
     Error(String),
+    /// A standalone display-only member failure line, associated with the
+    /// original agent rather than the current selection. The member transcript
+    /// carries the full safe diagnostic and root carries its short reason.
+    MemberFailure {
+        agent: String,
+        message: String,
+    },
     Info(String),
     /// A plan presented with `present_plan`. It renders as one panel and is
     /// never collapsed; `mode` picks the footer hint for the mode it arrived
@@ -332,6 +402,9 @@ pub enum Entry {
     /// A message the user sent to a named member, or a board post addressed to
     /// the user: both are user-visible cards rather than tool rows.
     MemberCard {
+        /// The tool call that produced the card, when one did. Cards built from
+        /// delivered messages and notices carry no call id.
+        call_id: Option<String>,
         heading: String,
         body: String,
         /// The call's position, so two parallel messages keep dispatch order
@@ -344,6 +417,7 @@ impl Entry {
     pub fn label(&self) -> &'static str {
         match self {
             Self::User(..) => "you",
+            Self::Skill { .. } => "skill",
             Self::Images(_) => "images",
             Self::Assistant(_) => "dx",
             Self::Startup { .. } => "startup",
@@ -352,6 +426,7 @@ impl Entry {
             Self::TurnSummary { .. } => "turn",
             Self::Notice { .. } => "notice",
             Self::Error(_) => "error",
+            Self::MemberFailure { .. } => "failure",
             Self::Info(_) => "info",
             Self::Plan { .. } => "plan",
             Self::ModeChange { .. } => "mode",
@@ -367,6 +442,8 @@ impl Entry {
             | Self::Error(text)
             | Self::Info(text)
             | Self::Reasoning { text, .. } => text,
+            Self::Skill { content, .. } => content,
+            Self::MemberFailure { message, .. } => message,
             Self::Startup { .. } | Self::TurnSummary { .. } => "",
             Self::Images(_) => "",
             Self::Tool { content, .. } => content,
@@ -443,16 +520,15 @@ impl UsageTotals {
 
         // The input count is the provider's prompt count and the cache counts
         // are subsets of it, so the hit rate is a share of the input and the
-        // context the prompt once plus the output.
-        let prompt = input.unwrap_or(0);
-
-        // The cache counts are a subset of the prompt, so a provider that
-        // reports them outside it would push the share past one; clamp rather
-        // than display an impossible rate.
-        self.cache_hit_rate = if prompt == 0 {
-            None
-        } else {
-            Some((cache_read.unwrap_or(0) as f64 / prompt as f64).min(1.0))
+        // context the prompt once plus the output. A provider that reports
+        // cache counts outside that prompt would push the share past one;
+        // clamp rather than display an impossible rate. A missing cache
+        // reading stays unknown instead of becoming a zero hit rate.
+        self.cache_hit_rate = match (input, cache_read) {
+            (Some(prompt), Some(cache_read)) if prompt > 0 => {
+                Some((cache_read as f64 / prompt as f64).min(1.0))
+            }
+            _ => None,
         };
         self.context_used = input.map(|input| input.saturating_add(output.unwrap_or(0)));
     }
@@ -501,6 +577,10 @@ pub struct AppState {
     pub help: bool,
     pub(crate) palette_filter: Editor,
     pub(crate) palette_index: usize,
+    /// A catalog refresh removed the selected palette row; keep the list
+    /// unselected until the user types or moves the selection instead of
+    /// falling back to the first row.
+    pub(crate) palette_selection_missing: bool,
     pub(crate) activity: crate::activity::Activity,
     /// The swarm board drawer, and the rows it draws.
     pub(crate) board: crate::board::Board,
@@ -508,7 +588,12 @@ pub struct AppState {
     pub swarm: Option<SwarmView>,
     /// The member whose conversation replaced the transcript.
     pub member: Option<MemberView>,
+    /// Monotonic generation of member opens, echoed by history replies.
+    member_open_generation: u64,
     pub status: String,
+    /// The latest local validation or refusal the user must see on its own
+    /// notice row. Routine progress stays out of this field.
+    pub(crate) refusal_notice: Option<String>,
     pub busy: bool,
     /// The current turn's timers, seed, and display-only telemetry.
     pub(crate) turn: TurnState,
@@ -531,7 +616,11 @@ pub struct AppState {
     pub(crate) processes: Processes,
     /// Child agents and the task graph.
     pub agents: Agents,
-    pub sidebar_visible: bool,
+    /// The runtime session epoch of the session on screen. The runtime starts
+    /// at epoch 1 and advances once per switched session; session-scoped
+    /// publications carry this epoch so a late one from a previous session can
+    /// be rejected.
+    session_epoch: u64,
     /// Gates that order the session-scoped watch snapshots against the
     /// [`UiControl::SessionChanged`] messages applied here.
     session_gates: SessionGates,
@@ -550,6 +639,10 @@ pub struct AppState {
     /// Draft image identities a rewind dropped, waiting for the run loop to
     /// forward their `RemoveAttachment`.
     pending_attachment_removals: Vec<String>,
+    /// Bounded lightweight reading state for each transcript view.
+    pub(crate) view_memory: HashMap<ViewKey, ViewMemory>,
+    /// Previously visited views for Esc back navigation.
+    pub(crate) previous_views: Vec<ViewKey>,
 }
 
 impl AppState {
@@ -564,11 +657,13 @@ impl AppState {
             help: false,
             palette_filter: Editor::new(),
             palette_index: 0,
+            palette_selection_missing: false,
             activity: Default::default(),
             board: Default::default(),
             swarm: None,
             member: None,
             status: "ready".to_owned(),
+            refusal_notice: None,
             busy: false,
             turn: TurnState::default(),
             should_quit: false,
@@ -582,7 +677,8 @@ impl AppState {
             overlays: Overlays::default(),
             processes: Processes::default(),
             agents: Agents::default(),
-            sidebar_visible: true,
+            session_epoch: 1,
+            member_open_generation: 0,
             session_gates: SessionGates::default(),
             discovery: Discovery::default(),
             btw: Btw::default(),
@@ -591,6 +687,8 @@ impl AppState {
             tools: ToolRuns::default(),
             rewind: Rewind::default(),
             pending_attachment_removals: Vec::new(),
+            view_memory: HashMap::new(),
+            previous_views: Vec::new(),
         }
     }
 
@@ -598,6 +696,28 @@ impl AppState {
     /// only, so state changes never flash there.
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = status.into();
+        self.refusal_notice = None;
+    }
+
+    /// Record a local validation or refusal the user has to see.
+    ///
+    /// Unlike routine progress, a refused action has no transcript entry to
+    /// explain it, so it keeps its own notice row above the composer until the
+    /// next status replaces it.
+    pub(crate) fn refuse(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.status = message.clone();
+        self.refusal_notice = Some(message);
+    }
+
+    /// Clear a refusal notice and its status before a newly accepted action.
+    ///
+    /// Older status strings may still name a refusal shape, so both fields
+    /// clear together to keep an accepted command from inheriting the previous
+    /// notice row.
+    pub(crate) fn clear_notice(&mut self) {
+        self.status.clear();
+        self.refusal_notice = None;
     }
 
     /// The usage figures of the conversation on screen.
@@ -613,19 +733,23 @@ impl AppState {
         }
     }
 
+    /// Open the attached activity drawer for `view`.
+    ///
+    /// Slash commands and the keyboard both route through this so every
+    /// drawer shares the same lifecycle and panel placement.
+    pub fn open_activity(&mut self, view: DownView) {
+        crate::activity::Activity::open(self, view);
+    }
+
     /// The drawer `↓` opens for the state on screen: the board while a swarm is
-    /// live or done, subagents when anything ran or is running, and
-    /// nothing at all otherwise.
+    /// live or done, subagents when an agent exists, and nothing at all
+    /// otherwise.
     pub fn down_view(&self) -> Option<DownView> {
         if self.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
             return Some(DownView::Board);
         }
 
-        let something = !self.agents.views.is_empty()
-            || !self.processes.views.is_empty()
-            || !self.processes.lines.is_empty();
-
-        something.then_some(DownView::Agents)
+        (!self.agents.views.is_empty()).then_some(DownView::Agents)
     }
 
     /// The lock status a live swarm gives a mode change, if one is active.
@@ -637,11 +761,8 @@ impl AppState {
         self.swarm
             .as_ref()
             .filter(|swarm| swarm.is_active())
-            .map(|swarm| {
-                format!(
-                    "mode is locked while swarm `{}` is active; finish it with /swarm finish",
-                    swarm.name
-                )
+            .map(|_| {
+                "mode is locked while swarm is active; finish it with /swarm finish".to_owned()
             })
     }
 
@@ -674,12 +795,72 @@ impl AppState {
         match event.into() {
             UiEvent::Agent(event) => self.apply_agent_event(event),
             UiEvent::Control(control) => self.apply_control(control),
+            UiEvent::Scoped {
+                view,
+                identity,
+                event,
+            } => self.apply_scoped_event(view, identity, event),
+        }
+    }
+
+    pub(crate) fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
+    /// The view key of whatever transcript is on screen now.
+    pub fn view_key(&self) -> ViewKey {
+        ViewKey {
+            epoch: self.session_epoch,
+            agent: self.member.as_ref().map(|member| member.agent.clone()),
+        }
+    }
+
+    fn apply_scoped_event(
+        &mut self,
+        view: ViewKey,
+        identity: Option<EventIdentity>,
+        event: AgentEvent,
+    ) {
+        if view.epoch != self.session_epoch {
+            return;
+        }
+
+        let Some(agent) = view.agent else {
+            self.apply_agent_event_identified(event, identity);
+
+            return;
+        };
+
+        match event {
+            AgentEvent::AgentEvent {
+                agent: wrapped,
+                event,
+            } => {
+                if wrapped != agent {
+                    return;
+                }
+                if self
+                    .member
+                    .as_ref()
+                    .is_some_and(|member| member.agent == agent)
+                {
+                    self.member_event_identified(&agent, &event, identity);
+                } else {
+                    self.cache_member_event_identified(&agent, &event, identity);
+                }
+                self.agent_event(wrapped, *event);
+            }
+            event => self.apply_agent_event_identified(event, identity),
         }
     }
 
     /// Apply one agent event. Text deltas are coalesced into `streaming` until
     /// the model reports the completed message.
     fn apply_agent_event(&mut self, event: AgentEvent) {
+        self.apply_agent_event_identified(event, None);
+    }
+
+    fn apply_agent_event_identified(&mut self, event: AgentEvent, identity: Option<EventIdentity>) {
         if self.tools.apply_nested(&event) {
             return;
         }
@@ -692,13 +873,13 @@ impl AppState {
                 self.set_status(format!("waiting for the model (step {step})"));
             }
             AgentEvent::ReasoningDelta { text } => {
-                self.push_reasoning_delta(text);
+                self.push_reasoning_delta(text, identity.as_ref());
             }
             AgentEvent::TextDelta { text } => {
-                self.push_text_delta(text);
+                self.push_text_delta(text, identity.as_ref());
             }
             AgentEvent::TextCompleted { text } => {
-                self.complete_text(text);
+                self.complete_text(text, identity.as_ref());
             }
             AgentEvent::ToolCallStarted {
                 call_id,
@@ -706,22 +887,26 @@ impl AppState {
                 arguments,
                 ..
             } => {
-                self.start_tool_call(call_id, tool, arguments);
+                let scope = identity.as_ref().and_then(|identity| identity.call.clone());
+                self.start_tool_call(call_id, tool, arguments, scope);
             }
             AgentEvent::ToolProgress {
                 call_id,
                 chunk,
                 truncated,
             } => {
-                self.record_tool_progress(&call_id, &chunk, truncated);
+                self.record_tool_progress_scoped(identity.as_ref(), &call_id, &chunk, truncated);
             }
             AgentEvent::UserMessage {
                 text,
                 source,
                 images,
+                skill,
+                skill_truncated,
                 ..
             } => {
-                self.user_message(text, source, images);
+                let occurrence = identity.as_ref().and_then(|identity| identity.occurrence);
+                self.user_message(text, source, images, occurrence, skill, skill_truncated);
             }
             AgentEvent::ToolResult {
                 call_id,
@@ -731,6 +916,7 @@ impl AppState {
                 truncated,
                 process_id,
                 images,
+                facts,
                 ..
             } => {
                 self.tool_result(ToolOutcome {
@@ -741,6 +927,8 @@ impl AppState {
                     truncated,
                     process_id,
                     images,
+                    facts,
+                    identity,
                 });
             }
             AgentEvent::ProcessStarted {
@@ -789,7 +977,7 @@ impl AppState {
                 self.clear_steering();
 
                 if let Some(summary) = self.finish_turn(reason) {
-                    self.transcript.entries.push(summary);
+                    self.transcript.push_row(summary, None);
                 }
 
                 let plan = self.overlays.pending_plan.take();
@@ -805,20 +993,28 @@ impl AppState {
             AgentEvent::Error { message } => {
                 self.flush_streaming();
                 self.abandon_awaiting_turn();
-                self.transcript.entries.push(Entry::Error(message));
+                self.transcript.push_row(Entry::Error(message), None);
                 self.set_status("error".to_owned());
             }
+            AgentEvent::MemberFailure {
+                agent,
+                turn,
+                message,
+                position,
+                launch,
+            } => {
+                self.member_failure(agent, turn, message, position, launch);
+            }
             AgentEvent::InputRequired { kind, detail } => {
-                self.transcript.entries.push(Entry::Info(format!(
-                    "input required ({}): {detail}",
-                    kind.as_str()
-                )));
+                self.transcript.push_row(
+                    Entry::Info(format!("input required ({}): {detail}", kind.as_str())),
+                    None,
+                );
                 self.set_status("input required".to_owned());
             }
             AgentEvent::Warning { message } => {
                 self.transcript
-                    .entries
-                    .push(Entry::Info(format!("warning: {message}")));
+                    .push_row(Entry::Info(format!("warning: {message}")), None);
                 self.set_status("warning".to_owned());
             }
             AgentEvent::CompactionStarted {
@@ -835,9 +1031,12 @@ impl AppState {
                 covered_messages,
                 summary_chars,
             } => {
-                self.transcript.entries.push(Entry::Info(format!(
-                    "compacted {covered_messages} messages into a {summary_chars}-character summary"
-                )));
+                self.transcript.push_row(
+                    Entry::Info(format!(
+                        "compacted {covered_messages} messages into a {summary_chars}-character summary"
+                    )),
+                    None,
+                );
                 self.usage.reset_context();
             }
             AgentEvent::PlanPresented { .. } => {
@@ -886,9 +1085,9 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|member| member.agent == agent)
                 {
-                    self.member_event(&agent, &event);
+                    self.member_event_identified(&agent, &event, identity);
                 } else {
-                    self.cache_member_event(&agent, &event);
+                    self.cache_member_event_identified(&agent, &event, identity);
                 }
                 self.agent_event(agent, *event);
             }
@@ -904,9 +1103,9 @@ impl AppState {
             AgentEvent::MemberRemoved { agent } => {
                 self.member_removed(agent);
             }
-            // A model change is not part of a row's display yet; the member's
-            // next report carries the work it did on the new model.
-            AgentEvent::MemberModel { .. } => {}
+            AgentEvent::MemberModel { agent, model, .. } => {
+                self.member_model_changed(&agent, &model);
+            }
             AgentEvent::AgentNoticeDelivered { agent } => {
                 self.set_status(format!("{agent} reported"));
             }
@@ -974,20 +1173,36 @@ impl AppState {
     /// describes.
     fn apply_control(&mut self, control: UiControl) {
         match control {
-            UiControl::TurnRejected { admission, message } => self.reject_turn(admission, message),
+            UiControl::TurnRejected {
+                admission,
+                epoch,
+                agent,
+                message,
+            } => self.reject_turn(admission, epoch, agent, message),
             UiControl::SkillLoaded {
-                name,
+                invocation,
+                occurrence,
                 content,
                 truncated,
             } => {
-                self.skill_loaded(name, content, truncated);
+                self.acknowledge_skill_delivery(&invocation);
+                self.skill_loaded(invocation, occurrence, content, truncated);
             }
-            UiControl::ProcessOutput {
-                process_id,
-                chunk,
-                truncated,
+            UiControl::McpActionFailed {
+                server,
+                generation,
+                message,
             } => {
-                self.process_output(process_id, chunk, truncated);
+                let current = self
+                    .discovery
+                    .mcp
+                    .iter()
+                    .find(|row| row.name == server)
+                    .map(|row| row.generation);
+
+                if current == Some(generation) {
+                    self.apply_agent_event(AgentEvent::Warning { message });
+                }
             }
             UiControl::ModeChanged { mode, previous } => {
                 self.header.mode = mode;
@@ -999,8 +1214,7 @@ impl AppState {
                     && from != mode
                 {
                     self.transcript
-                        .entries
-                        .push(Entry::ModeChange { from, to: mode });
+                        .push_row(Entry::ModeChange { from, to: mode }, None);
                 }
             }
             UiControl::ProcessSnapshot { entries } => {
@@ -1058,13 +1272,18 @@ impl AppState {
                 // A different id means a new or resumed session: every live
                 // block belongs to the previous one and must be dropped, and a
                 // new session gets the startup banner again.
-                if session_id != self.header.session_id {
+                let new_session = session_id != self.header.session_id;
+                let first_announcement = !new_session && self.applied_session_epochs() == 0;
+                if new_session {
                     self.reset_for_session();
                     self.activity.reset();
+                    self.clear_view_state();
                     self.close_member();
                     self.clear_swarm();
-                    self.sidebar_visible = true;
                     self.banner_pending = true;
+                    self.session_epoch = self.session_epoch.saturating_add(1);
+                    self.clear_view_state();
+                    self.reset_skill_catalogs(self.session_epoch);
                 }
 
                 // A side answer belongs to the conversation it was asked in.
@@ -1078,7 +1297,34 @@ impl AppState {
                 // The driver advanced its session epoch for exactly this event,
                 // so adopt it and apply any session-scoped snapshot that
                 // arrived for the new session ahead of it.
-                self.advance_session_epoch();
+                let applied = self.advance_session_epoch();
+                if !new_session && !first_announcement {
+                    // A same-id resume advances the driver epoch too: reject the
+                    // old view keys and drop stale per-view memory, stack and
+                    // cached member fragments without folding them forward.
+                    self.session_epoch = self.session_epoch.saturating_add(1).max(applied);
+                    // The runtime discarded the old sign-in attempt, so no form,
+                    // link, callback buffer or picker from it can still apply.
+                    self.reset_login_session();
+                    // Restored usage records are republished after this event;
+                    // drop the old totals first so they are not counted twice.
+                    self.usage = UsageTotals::default();
+                    self.member = None;
+                    self.agents.live_reasoning.clear();
+                    self.agents.live_text.clear();
+                    self.agents.live_order.clear();
+                    self.agents.failures.clear();
+                    self.agents.reported_failures.clear();
+                    self.transcript.expanded = false;
+                    // The old session's stop request and confirmation cannot
+                    // apply to the resumed epoch.
+                    self.processes.pending_stop = None;
+                    self.activity.pending = None;
+                    self.activity.confirm = None;
+                    self.activity.stop_message = None;
+                    self.clear_view_state();
+                    self.reset_skill_catalogs(self.session_epoch);
+                }
             }
             UiControl::HistoryRestored { entries } => {
                 self.restore_history(entries);
@@ -1091,15 +1337,20 @@ impl AppState {
                 agent,
                 entries,
                 usage,
+                context,
             } => {
-                self.apply_member_history(&session_id, agent, entries, usage);
+                self.apply_member_history(&session_id, agent, entries, usage, context);
             }
             UiControl::MemberMessage { target, text } => {
-                self.transcript.entries.push(Entry::MemberCard {
-                    heading: format!("→ @{target}"),
-                    body: text,
-                    placement: CardPlacement::default(),
-                });
+                self.transcript.push_row(
+                    Entry::MemberCard {
+                        call_id: None,
+                        heading: format!("→ @{target}"),
+                        body: text,
+                        placement: CardPlacement::default(),
+                    },
+                    None,
+                );
             }
             UiControl::UsageSnapshot {
                 panel_generation,
@@ -1109,12 +1360,16 @@ impl AppState {
             } => {
                 self.apply_usage_snapshot(panel_generation, request_generation, scope, result);
             }
-            UiControl::SwarmCard { name, task } => {
-                self.transcript.entries.push(Entry::MemberCard {
-                    heading: format!("▸ swarm {name}"),
-                    body: task,
-                    placement: CardPlacement::default(),
-                });
+            UiControl::SwarmCard { task, .. } => {
+                self.transcript.push_row(
+                    Entry::MemberCard {
+                        call_id: None,
+                        heading: "▸ swarm".to_owned(),
+                        body: task,
+                        placement: CardPlacement::default(),
+                    },
+                    None,
+                );
             }
             UiControl::SwarmSnapshot {
                 name,
@@ -1154,12 +1409,20 @@ impl AppState {
         self.clear_tool_runs();
         self.processes.buffers.clear();
         self.processes.exits.clear();
+        // A stop request belongs to the session that sent it; the old reply is
+        // rejected by the session gate, so keeping its pending marker would
+        // block every later stop.
+        self.processes.pending_stop = None;
         // Child ids restart per session, so a kept tool name, step count, or clock
         // anchor would label the new session's member with the old one's work.
         self.agents.current.clear();
         self.agents.steps.clear();
         self.agents.measured.clear();
         self.agents.live_reasoning.clear();
+        self.agents.live_text.clear();
+        self.agents.live_order.clear();
+        self.agents.failures.clear();
+        self.agents.reported_failures.clear();
         self.agents.published_at = std::time::Instant::now();
         self.clear_steering();
         self.transcript.selection = None;
@@ -1170,8 +1433,12 @@ impl AppState {
         self.busy = false;
         self.turn.awaiting = false;
         self.turn.pending_draft = None;
+        self.turn.pending_skills.clear();
         self.turn.started = None;
         self.dismiss_plan_choice();
+        self.reset_login_session();
+        self.discard_prefill();
+        self.discovery.skill_command_pending = None;
         self.input.clear_attachments();
         // The side panel and the prompt ring belong to the session that was
         // current when they were built.
@@ -1252,6 +1519,7 @@ impl AppState {
     /// Replace the transcript with a restored session's history.
     fn restore_history(&mut self, entries: Vec<dx_core::event::HistoryEntry>) {
         let restored = self.replace_transcript(entries);
+        self.restore_root_memory();
 
         if restored > 0 {
             self.set_status(format!("restored {restored} transcript entries"));
@@ -1270,6 +1538,9 @@ impl AppState {
     /// a resumed history and a rewind replacement take this path, so neither
     /// can leave a stale live block behind.
     fn replace_transcript(&mut self, entries: Vec<dx_core::event::HistoryEntry>) -> usize {
+        // A resumed or rewound history replaces every committed row, so the
+        // cached markdown renderings belong to a conversation that is gone.
+        crate::markdown::clear_render_cache();
         if !self.streams.text.is_empty() {
             self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
         }
@@ -1282,6 +1553,7 @@ impl AppState {
         self.processes.buffers.clear();
         self.processes.exits.clear();
         self.clear_steering();
+        self.discard_prefill();
         self.transcript.selection = None;
         self.exit_rewind();
         // Restored history is a different conversation state, so a
@@ -1292,22 +1564,27 @@ impl AppState {
         self.transcript.dirty_entries.clear();
         self.transcript.jump_to_latest();
         let restored = entries.len();
-        self.transcript.entries = entries_from_history(entries, self.header.mode);
+        let (entries, keys) = keyed_entries_from_history(entries, self.header.mode);
+        self.transcript.replace_rows(entries, keys);
 
         // Catalog discovery can fail before the driver's history event
         // reaches this channel. Keep that warning attached to the
         // replacement transcript instead of letting it be clobbered.
         if let Some(message) = &self.catalog.warning {
-            self.transcript.entries.push(catalog_warning_entry(message));
+            self.transcript
+                .push_row(catalog_warning_entry(message), None);
         }
 
         if self.banner_pending {
             self.banner_pending = false;
 
             if restored == 0 {
-                self.transcript.entries.push(Entry::Startup {
-                    version: self.header.version.clone(),
-                });
+                self.transcript.push_row(
+                    Entry::Startup {
+                        version: self.header.version.clone(),
+                    },
+                    None,
+                );
             }
         }
 
@@ -1334,21 +1611,26 @@ impl AppState {
     }
 }
 
-fn short_commit(commit: &str) -> &str {
-    commit.get(..8).unwrap_or(commit)
-}
+/// The short root form of a terminal member diagnostic: its first meaningful
+/// line, bounded so a root line never repeats a long provider explanation.
+pub(super) fn short_failure_reason(message: &str) -> String {
+    const LIMIT: usize = 160;
 
-/// Exact token count for the sidebar rather than the compact footer form.
-pub fn grouped_tokens(tokens: u64) -> String {
-    let digits = tokens.to_string();
-    let mut grouped = String::new();
-    for (index, digit) in digits.bytes().enumerate() {
-        if index != 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push(',');
-        }
-        grouped.push(char::from(digit));
+    let line = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("failed");
+
+    if line.chars().count() <= LIMIT {
+        return line.to_owned();
     }
-    grouped
+
+    let mut bounded: String = line.chars().take(LIMIT - 1).collect();
+
+    bounded.push('…');
+
+    bounded
 }
 
 pub fn now_seconds() -> u64 {
@@ -1389,12 +1671,16 @@ pub const TOOL_PROGRESS_CAP: usize = 256 * 1024;
 #[derive(Debug, Clone)]
 pub struct ToolRun {
     pub call_id: String,
+    /// Scoped identity of this call when the event producer supplied one.
+    pub(crate) scope: Option<dx_core::event::ScopedCallId>,
     pub tool: String,
     pub title: String,
     pub arguments: serde_json::Value,
     pub started: Instant,
     /// Output streamed so far; the final result replaces it.
     pub progress: String,
+    /// Bytes of progress already appended from identified fragments.
+    pub(crate) progress_bytes: u64,
     pub truncated: bool,
     /// Revision of the streamed text, so the live card can cache its layout.
     pub generation: u64,
@@ -1404,6 +1690,8 @@ pub struct ToolRun {
     /// The tool result, kept on the live card until the background process
     /// exits. Foreground calls commit their result immediately.
     pub result: Option<ToolRunResult>,
+    /// Display-only file facts from the call's result, when known.
+    pub facts: Option<dx_core::tool::ToolDisplayFacts>,
     /// Where the card sits in the transcript, fixed when the call started.
     pub placement: CardPlacement,
 }
@@ -1432,158 +1720,256 @@ fn entries_from_history(
 ) -> Vec<Entry> {
     entries
         .into_iter()
-        .flat_map(|entry| {
-            let role = entry.role;
+        .flat_map(|entry| entries_from_history_entry(entry, mode))
+        .collect()
+}
 
-            if role == dx_core::event::HistoryRole::User {
-                let mut restored = Vec::new();
+/// Convert history rows and keep each row's stable key for view restoration.
+fn keyed_entries_from_history(
+    entries: Vec<dx_core::event::HistoryEntry>,
+    mode: dx_core::policy::Mode,
+) -> (Vec<Entry>, Vec<RowKey>) {
+    let mut converted = Vec::new();
+    let mut keys = Vec::new();
 
-                if !entry.text.is_empty() {
-                    restored.push(Entry::User(entry.text, mode));
-                }
+    let mut next_local = 0u64;
 
-                if !entry.images.is_empty() {
-                    restored.push(Entry::Images(entry.images));
-                }
+    for entry in entries {
+        let key = row_key_for_history_entry(&entry);
+        for (offset, item) in entries_from_history_entry(entry, mode)
+            .into_iter()
+            .enumerate()
+        {
+            converted.push(item);
+            if offset == 0 {
+                keys.push(key.clone());
+            } else {
+                keys.push(RowKey::Local(next_local));
+                next_local = next_local.wrapping_add(1);
+            }
+        }
+    }
 
-                return restored;
+    (converted, keys)
+}
+
+/// The stable row key a live tool call carries.
+pub(super) fn row_key_for_call(identity: Option<&EventIdentity>, call_id: &str) -> Option<RowKey> {
+    if let Some(scope) = identity.and_then(|identity| identity.call.clone()) {
+        return Some(RowKey::Call(scope));
+    }
+    if !call_id.is_empty() {
+        return Some(RowKey::CallId(call_id.to_owned()));
+    }
+
+    identity
+        .and_then(|identity| identity.occurrence)
+        .map(RowKey::Message)
+}
+
+/// The stable row key a history entry carries.
+pub(super) fn row_key_for_history_entry(entry: &dx_core::event::HistoryEntry) -> RowKey {
+    if let Some(scope) = &entry.identity.call {
+        return RowKey::Call(scope.clone());
+    }
+    if entry.role == dx_core::event::HistoryRole::Skill {
+        return RowKey::Skill(entry.identity.occurrence);
+    }
+    if entry.role == dx_core::event::HistoryRole::Tool
+        && let Some(call_id) = &entry.call_id
+        && !call_id.is_empty()
+    {
+        return RowKey::CallId(call_id.clone());
+    }
+
+    RowKey::Message(entry.identity.occurrence)
+}
+
+fn entries_from_history_entry(
+    entry: dx_core::event::HistoryEntry,
+    mode: dx_core::policy::Mode,
+) -> Vec<Entry> {
+    let role = entry.role;
+
+    if role == dx_core::event::HistoryRole::User {
+        let mut restored = Vec::new();
+
+        if !entry.text.is_empty() {
+            restored.push(Entry::User(entry.text, mode));
+        }
+
+        if !entry.images.is_empty() {
+            restored.push(Entry::Images(entry.images));
+        }
+
+        return restored;
+    }
+
+    vec![match role {
+        dx_core::event::HistoryRole::Assistant => {
+            if entry.text.trim().is_empty() {
+                return Vec::new();
             }
 
-            vec![match role {
-                dx_core::event::HistoryRole::Assistant => {
-                    if entry.text.trim().is_empty() {
-                        return Vec::new();
-                    }
+            Entry::Assistant(entry.text)
+        }
+        dx_core::event::HistoryRole::Reasoning => {
+            if entry.text.trim().is_empty() {
+                return Vec::new();
+            }
 
-                    Entry::Assistant(entry.text)
-                }
-                dx_core::event::HistoryRole::Reasoning => {
-                    if entry.text.trim().is_empty() {
-                        return Vec::new();
-                    }
+            Entry::Reasoning {
+                text: entry.text,
+                duration: None,
+            }
+        }
+        dx_core::event::HistoryRole::Skill => match entry.skill {
+            Some(invocation) => Entry::Skill {
+                invocation,
+                content: entry.text,
+                truncated: entry.truncated,
+            },
+            None => Entry::User(entry.text, mode),
+        },
+        dx_core::event::HistoryRole::Tool => {
+            let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
 
-                    Entry::Reasoning {
-                        text: entry.text,
-                        duration: None,
-                    }
-                }
-                dx_core::event::HistoryRole::Tool => {
-                    let name = entry.tool.unwrap_or_else(|| "tool".to_owned());
+            if name == "ask_user_question" {
+                return vec![question_entry(
+                    String::new(),
+                    entry.status.unwrap_or(ToolStatus::Error),
+                    &entry.text,
+                    None,
+                )];
+            }
 
-                    if name == "ask_user_question" {
-                        return vec![question_entry(
-                            String::new(),
-                            entry.status.unwrap_or(ToolStatus::Error),
-                            &entry.text,
-                            None,
-                        )];
-                    }
+            // A restored plan looks like the live transcript:
+            // the call arguments still carry the plan text.
+            if name == "present_plan"
+                && entry.status == Some(ToolStatus::Ok)
+                && let Some(body) = entry
+                    .arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("plan"))
+                    .and_then(serde_json::Value::as_str)
+            {
+                return vec![Entry::Plan {
+                    body: body.to_owned(),
+                    mode,
+                    placement: CardPlacement::default(),
+                }];
+            }
 
-                    // A restored plan looks like the live transcript:
-                    // the call arguments still carry the plan text.
-                    if name == "present_plan"
-                        && entry.status == Some(ToolStatus::Ok)
-                        && let Some(body) = entry
-                            .arguments
-                            .as_ref()
-                            .and_then(|arguments| arguments.get("plan"))
-                            .and_then(serde_json::Value::as_str)
-                    {
-                        return vec![Entry::Plan {
-                            body: body.to_owned(),
-                            mode,
-                            placement: CardPlacement::default(),
-                        }];
-                    }
+            // A call the journal dispatched and never answered has no
+            // outcome to render: the member view draws it as a live card
+            // from its own tool runs and skips the row here. A steer, a
+            // post, and a landing are the exception — the text the
+            // person wrote is still worth reading after a crash — so
+            // each resumes as the card it was dispatched as, marked
+            // indeterminate rather than silently dropped. A codemode
+            // call keeps its row for the same reason: its nested audit
+            // is the only record of what the script already did.
+            if entry.running && entry.nested_audit.is_empty() {
+                return tools::call_card(
+                    &name,
+                    entry.call_id.as_deref(),
+                    entry.arguments.as_ref(),
+                    ToolStatus::Indeterminate,
+                    &entry.text,
+                    CardPlacement::default(),
+                )
+                .into_iter()
+                .collect();
+            }
 
-                    // A call the journal dispatched and never answered has no
-                    // outcome to render: the member view draws it as a live card
-                    // from its own tool runs and skips the row here. A steer, a
-                    // post, and a landing are the exception — the text the
-                    // person wrote is still worth reading after a crash — so
-                    // each resumes as the card it was dispatched as, marked
-                    // indeterminate rather than silently dropped. A codemode
-                    // call keeps its row for the same reason: its nested audit
-                    // is the only record of what the script already did.
-                    if entry.running && entry.nested_audit.is_empty() {
-                        return tools::call_card(
-                            &name,
-                            entry.arguments.as_ref(),
-                            ToolStatus::Indeterminate,
-                            &entry.text,
-                            CardPlacement::default(),
-                        )
-                        .into_iter()
-                        .collect();
-                    }
+            // A steer, a post, and a landing are cards, live and after a
+            // resume alike.
+            if let Some(card) = tools::call_card(
+                &name,
+                entry.call_id.as_deref(),
+                entry.arguments.as_ref(),
+                entry.status.unwrap_or(ToolStatus::Ok),
+                &entry.text,
+                CardPlacement::default(),
+            ) {
+                return vec![card];
+            }
 
-                    // A steer, a post, and a landing are cards, live and after a
-                    // resume alike.
-                    if let Some(card) = tools::call_card(
-                        &name,
-                        entry.arguments.as_ref(),
-                        entry.status.unwrap_or(ToolStatus::Ok),
-                        &entry.text,
-                        CardPlacement::default(),
-                    ) {
-                        return vec![card];
-                    }
+            // An unanswered call has no status of its own: the row says
+            // the outcome is unknown instead of claiming success.
+            let status = entry
+                .status
+                .or(entry.running.then_some(ToolStatus::Indeterminate));
+            let label = status.map(status_label).unwrap_or_else(|| "ok".to_owned());
+            let mut preview = if !entry.nested_audit.is_empty() {
+                tools::restored_audit_preview(&entry.nested_audit)
+            } else {
+                entry
+                    .arguments
+                    .as_ref()
+                    .map(|args| preview_from_restored(&name, args, status, &entry.text))
+                    .unwrap_or_default()
+            };
+            if name == dx_core::codemode::NAME && preview.source.is_none() {
+                preview.source = entry
+                    .arguments
+                    .as_ref()
+                    .and_then(|arguments| arguments.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+            let title = entry
+                .arguments
+                .as_ref()
+                .map(|arguments| tool_title(&name, arguments))
+                .unwrap_or_default();
+            let facts = crate::transcript::groups::attach_spawn_facts(
+                &name,
+                entry.arguments.as_ref(),
+                entry.facts,
+            );
 
-                    // An unanswered call has no status of its own: the row says
-                    // the outcome is unknown instead of claiming success.
-                    let status = entry
-                        .status
-                        .or(entry.running.then_some(ToolStatus::Indeterminate));
-                    let label = status.map(status_label).unwrap_or_else(|| "ok".to_owned());
-                    let preview = if !entry.nested_audit.is_empty() {
-                        tools::restored_audit_preview(&entry.nested_audit)
-                    } else {
-                        entry
-                            .arguments
-                            .as_ref()
-                            .map(|args| preview_from_restored(&name, args, status, &entry.text))
-                            .unwrap_or_default()
-                    };
-                    let title = entry
-                        .arguments
-                        .as_ref()
-                        .map(|arguments| tool_title(&name, arguments))
-                        .unwrap_or_default();
+            Entry::Tool {
+                // Carrying the call id means the result that arrives for
+                // a call still in flight completes this row instead of
+                // adding a second card for the same call.
+                call_id: entry.call_id.unwrap_or_default(),
+                name,
+                status: label,
+                content: entry.text,
+                truncated: entry.truncated,
+                title,
+                preview,
+                duration: None,
+                placement: CardPlacement::default(),
+                images: entry.images,
+                facts,
+            }
+        }
+        dx_core::event::HistoryRole::User => unreachable!("handled above"),
+        dx_core::event::HistoryRole::Info => {
+            notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
+        }
+        dx_core::event::HistoryRole::Swarm => {
+            Entry::Info(dx_core::event::HistoryRole::SWARM_STARTED.to_owned())
+        }
+        dx_core::event::HistoryRole::Message => {
+            if entry.text.trim().is_empty() {
+                return Vec::new();
+            }
 
-                    Entry::Tool {
-                        // Carrying the call id means the result that arrives for
-                        // a call still in flight completes this row instead of
-                        // adding a second card for the same call.
-                        call_id: entry.call_id.unwrap_or_default(),
-                        name,
-                        status: label,
-                        content: entry.text,
-                        truncated: entry.truncated,
-                        title,
-                        preview,
-                        duration: None,
-                        placement: CardPlacement::default(),
-                        images: entry.images,
-                    }
-                }
-                dx_core::event::HistoryRole::User => unreachable!("handled above"),
-                dx_core::event::HistoryRole::Info => {
-                    notice_entry(&entry.text).unwrap_or(Entry::Info(entry.text))
-                }
-                dx_core::event::HistoryRole::Message => {
-                    if entry.text.trim().is_empty() {
-                        return Vec::new();
-                    }
-
-                    Entry::MemberCard {
-                        heading: "Message received".to_owned(),
-                        body: entry.text,
-                        placement: CardPlacement::default(),
-                    }
-                }
-            }]
-        })
-        .collect()
+            Entry::MemberCard {
+                call_id: None,
+                heading: "Message received".to_owned(),
+                body: entry.text,
+                placement: CardPlacement::default(),
+            }
+        }
+        dx_core::event::HistoryRole::Error => Entry::MemberFailure {
+            agent: String::new(),
+            message: entry.text,
+        },
+    }]
 }
 
 /// Turn one member's journal entries into transcript entries.
@@ -1594,10 +1980,18 @@ fn entries_from_history(
 fn member_entries_from_history(
     entries: Vec<dx_core::event::HistoryEntry>,
     mode: dx_core::policy::Mode,
+    agent: &str,
 ) -> Vec<Entry> {
     entries
         .into_iter()
         .flat_map(|entry| {
+            if entry.role == dx_core::event::HistoryRole::Error {
+                return vec![Entry::MemberFailure {
+                    agent: agent.to_owned(),
+                    message: entry.text,
+                }];
+            }
+
             if entry.role == dx_core::event::HistoryRole::Info
                 && let Some(cards) = board_post_cards(&entry.text)
             {
@@ -1636,6 +2030,7 @@ fn board_post_rows(text: &str) -> Option<Vec<(u64, Entry)>> {
                 (
                     post.id,
                     Entry::MemberCard {
+                        call_id: None,
                         heading: format!("Post #{} · @{}", post.id, post.from),
                         body: post.text,
                         placement: CardPlacement::default(),
@@ -1650,15 +2045,23 @@ fn board_post_rows(text: &str) -> Option<Vec<(u64, Entry)>> {
 ///
 /// A `bash` call shows its whole command, which the card wraps over as many
 /// header lines as it needs. A `recall` call shows its quoted query. Every
-/// other tool keeps a path, name, or first command line elided to 60
-/// characters.
-fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
+/// other tool keeps its raw path, name, or first command line; the renderer
+/// elides only where the terminal width requires it.
+pub(crate) fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
     // The header renders an MCP tool as `Server · tool`, from
     // `friendly_tool_name`, so naming the tool again here would print it twice
     // (`Exa · web_search_exa web_search_exa`). An MCP call has no path or
     // command to show in its place, so the title stays empty.
     if dx_core::mcp_name::split_model_name(tool).is_some() {
         return String::new();
+    }
+
+    if matches!(
+        crate::transcript::groups::action_kind(tool),
+        crate::transcript::groups::ActionKind::Search
+    ) && let Some(detail) = crate::transcript::groups::search_detail(Some(arguments), "")
+    {
+        return detail;
     }
 
     if tool == "bash" {
@@ -1701,7 +2104,7 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
             .trim();
 
         if !query.is_empty() {
-            return elide_chars(&format!("\"{query}\""), 60);
+            return format!("\"{query}\"");
         }
     }
 
@@ -1723,7 +2126,7 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
             .trim();
 
         if !first.is_empty() {
-            return elide_chars(first, 60);
+            return first.to_owned();
         }
     }
 
@@ -1748,7 +2151,7 @@ fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
         .unwrap_or_default()
         .trim();
 
-    elide_chars(raw, 60)
+    raw.to_owned()
 }
 
 /// The member a tool call addresses, from the argument names the delegation
@@ -1776,6 +2179,18 @@ fn member_address(arguments: &serde_json::Value) -> Option<String> {
 
 fn tool_preview(tool: &str, arguments: &serde_json::Value) -> ToolPreview {
     match tool {
+        dx_core::codemode::NAME => {
+            let source = arguments
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+
+            ToolPreview {
+                source,
+                language: Some("javascript".to_owned()),
+                ..ToolPreview::default()
+            }
+        }
         "apply_patch" => {
             let patch = arguments
                 .get("patch")
@@ -1789,6 +2204,8 @@ fn tool_preview(tool: &str, arguments: &serde_json::Value) -> ToolPreview {
                     text: patch.to_owned(),
                     kind: PreviewKind::Diff,
                     language: None,
+                    source: None,
+                    nested: Vec::new(),
                 }
             }
         }
@@ -1849,6 +2266,8 @@ fn spawn_agents_preview(arguments: &serde_json::Value) -> ToolPreview {
         text,
         kind: PreviewKind::Code,
         language: None,
+        source: None,
+        nested: Vec::new(),
     }
 }
 
@@ -1881,6 +2300,8 @@ fn preview_from_result(
             text: content.to_owned(),
             kind: PreviewKind::Diff,
             language: None,
+            source: None,
+            nested: Vec::new(),
         },
         _ => fallback.clone(),
     }
@@ -1921,6 +2342,8 @@ fn recall_preview(content: &str) -> ToolPreview {
         text,
         kind: PreviewKind::Code,
         language: None,
+        source: None,
+        nested: Vec::new(),
     }
 }
 
@@ -1947,6 +2370,8 @@ fn code_preview(content: &str, path: Option<&str>) -> ToolPreview {
         text: content.to_owned(),
         kind: PreviewKind::Code,
         language: path.and_then(language_for_path),
+        source: None,
+        nested: Vec::new(),
     }
 }
 
@@ -2017,6 +2442,8 @@ fn edit_preview(arguments: &serde_json::Value) -> ToolPreview {
         text,
         kind: PreviewKind::Diff,
         language: None,
+        source: None,
+        nested: Vec::new(),
     }
 }
 
@@ -2060,17 +2487,6 @@ fn language_for_path(path: &str) -> Option<String> {
     };
 
     Some(token.to_owned())
-}
-
-fn elide_chars(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-
-    let mut short: String = text.chars().take(width.saturating_sub(1)).collect();
-
-    short.push('…');
-    short
 }
 
 fn catalog_warning_entry(message: &str) -> Entry {
@@ -2154,7 +2570,7 @@ pub(super) fn notice_entry(text: &str) -> Option<Entry> {
                 .join("\n\n");
 
             Entry::Notice {
-                title: format!("Swarm {} · board", notice.swarm),
+                title: "Swarm · board".to_owned(),
                 body,
                 status: "info".to_owned(),
             }
@@ -2398,6 +2814,7 @@ mod tests {
                 truncated: false,
                 process_id: None,
                 images: Vec::new(),
+                facts: None,
             });
 
             let live = state
@@ -2429,6 +2846,9 @@ mod tests {
                     call_id: Some("call-1".to_owned()),
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 }],
                 dx_core::policy::Mode::Coding,
             );
@@ -2501,6 +2921,9 @@ mod tests {
                     call_id: Some("call-1".to_owned()),
                     running: true,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 }],
                 dx_core::policy::Mode::Coding,
             );
@@ -2511,6 +2934,7 @@ mod tests {
                     heading: case.heading.to_owned(),
                     body: case.body.to_owned(),
                     placement: CardPlacement::default(),
+                    call_id: Some("call-1".to_owned()),
                 }],
                 "{}",
                 case.tool
@@ -2531,6 +2955,9 @@ mod tests {
                     call_id: Some("call-1".to_owned()),
                     running: true,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 }],
                 dx_core::policy::Mode::Coding,
             )
@@ -2592,6 +3019,7 @@ mod tests {
                 truncated: false,
                 process_id: None,
                 images: Vec::new(),
+                facts: None,
             });
         }
 
@@ -2739,6 +3167,7 @@ mod tests {
                 group: None,
                 role: "worker".to_owned(),
                 model: "openrouter/test".to_owned(),
+                context_limit: None,
                 turns: 0,
                 queued: false,
                 status: ChildStatus::Working,
@@ -2840,6 +3269,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -2867,6 +3299,8 @@ mod tests {
             source: dx_core::event::UserMessageSource::Steered,
             images: Vec::new(),
             delivery_id: None,
+            skill: None,
+            skill_truncated: false,
         });
         state.remember_steering("queued steer".to_owned());
         state.transcript.scroll = 3;
@@ -2922,6 +3356,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
                 HistoryEntry {
                     nested_audit: Vec::new(),
@@ -2935,6 +3372,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
             ],
         });
@@ -3141,6 +3581,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -3204,6 +3647,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 }],
             });
 
@@ -3257,6 +3703,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -3290,6 +3739,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 }],
             });
 
@@ -3318,6 +3770,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -3389,6 +3844,8 @@ mod tests {
         };
         let rejection = |admission| UiControl::TurnRejected {
             admission,
+            epoch: 1,
+            agent: None,
             message: "refused".to_owned(),
         };
         state.set_input("edited");
@@ -3602,6 +4059,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_action_failure_warns_only_for_the_current_row_generation() {
+        let mut state = state();
+        let mut row = mcp_row("github", "ready", &[], "");
+        row.generation = 4;
+        state.apply_mcp(crate::bridge::McpSnapshot::Ready { servers: vec![row] });
+        let warned = |state: &AppState| {
+            state.transcript.entries.iter().any(|entry| {
+                matches!(entry, Entry::Info(text) if text.contains("could not stop MCP server `github`"))
+            })
+        };
+
+        state.apply_event(UiControl::McpActionFailed {
+            server: "github".to_owned(),
+            generation: 3,
+            message: "could not stop MCP server `github`: stale".to_owned(),
+        });
+        assert!(!warned(&state), "a stale row generation warned as current");
+
+        state.apply_event(UiControl::McpActionFailed {
+            server: "github".to_owned(),
+            generation: 4,
+            message: "could not stop MCP server `github`: refused".to_owned(),
+        });
+        assert!(warned(&state), "a current generation failure was lost");
+    }
+
+    #[test]
     fn a_catalog_warning_survives_history_replacement() {
         let mut state = state();
 
@@ -3621,6 +4105,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -3883,6 +4370,7 @@ mod tests {
             truncated: false,
             process_id: Some("process-1".to_owned()),
             images: Vec::new(),
+            facts: None,
         });
 
         assert!(
@@ -4028,6 +4516,7 @@ mod tests {
             truncated: false,
             process_id: Some("process-1".to_owned()),
             images: Vec::new(),
+            facts: None,
         });
 
         assert!(state.tools.runs.is_empty());
@@ -4060,6 +4549,7 @@ mod tests {
             truncated: false,
             process_id: Some("process-1".to_owned()),
             images: Vec::new(),
+            facts: None,
         });
         state.apply_event(AgentEvent::TurnFinished {
             turn: 1,
@@ -4096,6 +4586,7 @@ mod tests {
                 truncated: false,
                 process_id: Some("process-1".to_owned()),
                 images: Vec::new(),
+                facts: None,
             });
         }
 
@@ -4124,6 +4615,8 @@ mod tests {
             source: dx_core::event::UserMessageSource::Submitted,
             images: Vec::new(),
             delivery_id: None,
+            skill: None,
+            skill_truncated: false,
         });
         state.apply_event(AgentEvent::ToolCallStarted {
             parent_call_id: None,
@@ -4145,6 +4638,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         assert_eq!(
@@ -4185,6 +4679,7 @@ mod tests {
             truncated: false,
             process_id: Some("process-1".to_owned()),
             images: Vec::new(),
+            facts: None,
         });
         state.apply_event(AgentEvent::TextCompleted {
             text: "while it runs".to_owned(),
@@ -4237,6 +4732,7 @@ mod tests {
                 truncated: false,
                 process_id: None,
                 images: Vec::new(),
+                facts: None,
             });
         }
 
@@ -4284,6 +4780,7 @@ mod tests {
             truncated: false,
             process_id: Some("process-1".to_owned()),
             images: Vec::new(),
+            facts: None,
         });
 
         assert_eq!(state.tools.runs[0].progress, "");
@@ -4334,6 +4831,8 @@ mod tests {
             source: dx_core::event::UserMessageSource::Submitted,
             images: vec![image],
             delivery_id: None,
+            skill: None,
+            skill_truncated: false,
         });
 
         assert_eq!(
@@ -4364,6 +4863,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
                 HistoryEntry {
                     nested_audit: Vec::new(),
@@ -4377,6 +4879,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
             ],
         });
@@ -4405,6 +4910,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         assert_eq!(
@@ -4420,6 +4926,7 @@ mod tests {
                 duration: None,
                 placement: CardPlacement { anchor: 0, seq: 0 },
                 images: Vec::new(),
+                facts: None,
             }]
         );
     }
@@ -4486,68 +4993,75 @@ mod tests {
     }
 
     #[test]
-    fn a_skill_loaded_event_becomes_a_skill_tool_card() {
+    fn a_skill_loaded_event_becomes_a_user_invocation() {
         let mut state = state();
+        let occurrence =
+            dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1);
+        let invocation = dx_core::event::SkillInvocation::new("review", Some("src/ui.rs".into()));
 
         state.apply_event(UiControl::SkillLoaded {
-            name: "review".to_owned(),
+            invocation: invocation.clone(),
+            occurrence,
             content: "SKILL-BODY".to_owned(),
-            truncated: false,
+            truncated: true,
         });
 
         assert_eq!(
             state.transcript.entries,
-            vec![Entry::Tool {
-                call_id: "skill:review".to_owned(),
-                name: "skill".to_owned(),
-                status: "ok".to_owned(),
+            vec![Entry::Skill {
+                invocation,
                 content: "SKILL-BODY".to_owned(),
-                truncated: false,
-                title: "review".to_owned(),
-                preview: ToolPreview::default(),
-                duration: None,
-                placement: CardPlacement { anchor: 0, seq: 0 },
-                images: Vec::new(),
+                truncated: true,
             }]
+        );
+        assert_eq!(
+            state.transcript.row_keys,
+            vec![crate::state::RowKey::Skill(occurrence)]
         );
         assert_eq!(state.status, "skill review loaded");
     }
 
     #[test]
-    fn a_restored_skill_history_entry_keeps_its_card_title() {
+    fn a_restored_skill_invocation_keeps_its_occurrence_and_instructions() {
         let mut state = state();
+        let occurrence =
+            dx_core::event::OccurrenceId::new(0, dx_core::event::HistoryRole::Skill, 1);
+        let invocation = dx_core::event::SkillInvocation::new("review", None);
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
                 nested_audit: Vec::new(),
-                role: HistoryRole::Tool,
+                role: HistoryRole::Skill,
                 images: Vec::new(),
-                text: "<skill name=\"review\">body</skill>".to_owned(),
-                tool: Some("skill".to_owned()),
-                arguments: Some(serde_json::json!({ "name": "review" })),
-                status: Some(ToolStatus::Ok),
-                truncated: false,
+                text: "SKILL-BODY".to_owned(),
+                tool: None,
+                arguments: None,
+                status: None,
+                truncated: true,
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity {
+                    occurrence,
+                    call: None,
+                },
+                facts: None,
+                skill: Some(invocation.clone()),
             }],
         });
 
-        let Entry::Tool {
-            name,
-            title,
-            status,
-            content,
-            ..
-        } = &state.transcript.entries[0]
-        else {
-            panic!("expected a tool entry");
-        };
-
-        assert_eq!(name, "skill");
-        assert_eq!(title, "review");
-        assert_eq!(status, "ok");
-        assert_eq!(content, "<skill name=\"review\">body</skill>");
+        assert_eq!(
+            state.transcript.entries,
+            vec![Entry::Skill {
+                invocation,
+                content: "SKILL-BODY".to_owned(),
+                truncated: true,
+            }]
+        );
+        assert_eq!(
+            state.transcript.row_keys,
+            vec![crate::state::RowKey::Skill(occurrence)]
+        );
     }
 
     #[test]
@@ -4590,6 +5104,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         assert!(state.tools.runs.is_empty(), "the result replaces the card");
@@ -4646,6 +5161,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let preview = &state.tools.runs[0].preview.text;
@@ -4699,6 +5215,8 @@ mod tests {
             source: dx_core::event::UserMessageSource::Steered,
             images: Vec::new(),
             delivery_id: None,
+            skill: None,
+            skill_truncated: false,
         });
 
         assert!(state.pending_steering().is_empty());
@@ -4794,6 +5312,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool {
@@ -4952,6 +5471,101 @@ mod tests {
     }
 
     #[test]
+    fn a_same_id_resume_counts_replayed_usage_records_once() {
+        let mut state = state();
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-1".to_owned(),
+        });
+        let usage =
+            |request_id: &str, input: u64, output: u64, read: u64, write: u64, cost: &str| {
+                AgentEvent::UsageRecorded {
+                    request_id: request_id.to_owned(),
+                    model: "vendor/model".to_owned(),
+                    agent: "root".to_owned(),
+                    kind: dx_core::event::UsageKind::Turn,
+                    input_tokens: Some(input),
+                    output_tokens: Some(output),
+                    cost_usd: Some(cost.to_owned()),
+                    generation_id: None,
+                    cache_read_tokens: Some(read),
+                    cache_write_tokens: Some(write),
+                    reasoning_tokens: None,
+                }
+            };
+        let records = [
+            ("request-1", 100, 10, 40, 20, "0.25"),
+            ("request-2", 40, 5, 60, 10, "0.50"),
+        ];
+
+        for (request_id, input, output, read, write, cost) in records {
+            state.apply_event(usage(request_id, input, output, read, write, cost));
+        }
+        assert_eq!(state.usage.input_tokens.value(), Some(140));
+
+        // A same-id resume republishes the journal's usage records after
+        // SessionChanged; totals start from zero again and count each one once.
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-1".to_owned(),
+        });
+        assert_eq!(state.usage, UsageTotals::default());
+
+        for (request_id, input, output, read, write, cost) in records {
+            state.apply_event(usage(request_id, input, output, read, write, cost));
+        }
+
+        assert_eq!(state.usage.input_tokens.value(), Some(140));
+        assert_eq!(state.usage.output_tokens.value(), Some(15));
+        assert_eq!(state.usage.cache_read_tokens.value(), Some(100));
+        assert_eq!(state.usage.cache_write_tokens.value(), Some(30));
+        assert_eq!(
+            state.usage.cost_usd.value().map(Decimal::render),
+            Some("0.75".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_same_id_resume_clears_the_login_modal_picker_and_secrets() {
+        let mut state = state();
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-1".to_owned(),
+        });
+
+        // A picker left open is dropped by the same-id resume.
+        state.open_login_picker();
+        assert!(state.login.picker.is_some());
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-1".to_owned(),
+        });
+        assert!(
+            state.login.picker.is_none(),
+            "stale login picker survived same-id resume"
+        );
+
+        // A picker-origin form holds a modal, authorization URL and callback
+        // buffer and saved picker; the resume drops all of it.
+        state.open_login_picker();
+        state.begin_login(dx_core::route::CHATGPT, crate::state::LoginOrigin::Picker);
+        let modal = state.login.modal.as_mut().expect("login modal");
+        modal.buffer = dx_core::Secret::new("private-callback");
+        modal.authorization_url = Some(dx_core::Secret::new("https://auth.example/private"));
+
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-1".to_owned(),
+        });
+
+        assert!(
+            state.login.modal.is_none(),
+            "stale login modal survived same-id resume"
+        );
+        assert!(
+            state.login.picker.is_none(),
+            "stale login picker survived same-id resume"
+        );
+        assert!(state.take_chatgpt_paste().is_none());
+        assert!(state.take_login_browser_request().is_none());
+    }
+
+    #[test]
     fn input_editing_supports_multiline_and_backspace() {
         let mut state = state();
 
@@ -4987,6 +5601,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
         state.apply_event(AgentEvent::PlanPresented {
             plan: plan.to_owned(),
@@ -5033,6 +5648,7 @@ mod tests {
                 truncated: false,
                 process_id: None,
                 images: Vec::new(),
+                facts: None,
             });
             state.apply_event(AgentEvent::PlanPresented {
                 plan: plan.to_owned(),
@@ -5088,6 +5704,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         coding.apply_event(AgentEvent::TurnFinished {
@@ -5112,6 +5729,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -5138,6 +5758,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         assert_eq!(state.transcript.entries.len(), 1);
@@ -5190,6 +5811,9 @@ mod tests {
                 call_id: None,
                 running: false,
                 delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: None,
+                skill: None,
             }],
         });
 
@@ -5224,6 +5848,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5258,6 +5883,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { title, preview, .. } = &state.transcript.entries[0] else {
@@ -5296,6 +5922,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5327,6 +5954,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5360,6 +5988,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5392,6 +6021,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5430,6 +6060,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5464,6 +6095,7 @@ mod tests {
             truncated: false,
             process_id: None,
             images: Vec::new(),
+            facts: None,
         });
 
         let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
@@ -5491,69 +6123,35 @@ mod tests {
         tools: &[&str],
         detail: &str,
     ) -> crate::bridge::McpServerRow {
+        use crate::bridge::{McpActions, McpLifecycle};
+
+        let (lifecycle, actions) = match state {
+            "ready" => (
+                McpLifecycle::Running,
+                McpActions {
+                    stop: true,
+                    resume: false,
+                },
+            ),
+            "failed" => (McpLifecycle::Failed, McpActions::default()),
+            "skipped" => (McpLifecycle::Skipped, McpActions::default()),
+            "stopped" => (
+                McpLifecycle::Stopped,
+                McpActions {
+                    stop: false,
+                    resume: true,
+                },
+            ),
+            _ => (McpLifecycle::Stopped, McpActions::default()),
+        };
         crate::bridge::McpServerRow {
             name: name.to_owned(),
-            state: state.to_owned(),
+            state: lifecycle,
             tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
             detail: detail.to_owned(),
+            generation: 1,
+            actions,
         }
-    }
-
-    #[test]
-    fn mcp_report_lists_each_server_with_state_and_tools() {
-        let mut state = state();
-        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
-            servers: vec![
-                mcp_row("github", "ready", &["create_issue"], ""),
-                mcp_row("slow", "failed", &[], "start timed out after 12s"),
-                mcp_row(
-                    "local",
-                    "skipped",
-                    &[],
-                    "local servers do not start in plan mode",
-                ),
-            ],
-        });
-
-        let report = state.mcp_report();
-
-        assert!(report.starts_with("3 server(s), 1 tool(s)"), "{report}");
-        assert!(report.contains("github"), "{report}");
-        assert!(report.contains("create_issue"), "{report}");
-        assert!(report.contains("start timed out after 12s"), "{report}");
-        assert!(
-            report.contains("local servers do not start in plan mode"),
-            "{report}"
-        );
-    }
-
-    #[test]
-    fn mcp_report_says_when_none_are_configured() {
-        let mut state = state();
-        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
-            servers: Vec::new(),
-        });
-
-        assert_eq!(state.mcp_report(), "no MCP servers are configured");
-    }
-
-    #[test]
-    fn a_server_with_many_tools_elides_the_tail() {
-        let mut state = state();
-        let tools = (0..11)
-            .map(|index| format!("tool_{index}"))
-            .collect::<Vec<_>>();
-        let borrowed = tools.iter().map(String::as_str).collect::<Vec<_>>();
-
-        state.apply_mcp(crate::bridge::McpSnapshot::Ready {
-            servers: vec![mcp_row("big", "ready", &borrowed, "")],
-        });
-
-        let report = state.mcp_report();
-
-        assert!(report.contains("tool_7"), "{report}");
-        assert!(report.contains("… and 3 more"), "{report}");
-        assert!(!report.contains("tool_8"), "{report}");
     }
 
     #[test]
@@ -5778,6 +6376,9 @@ mod tests {
                     call_id: Some("call-1".to_owned()),
                     running: true,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
                 HistoryEntry {
                     nested_audit: Vec::new(),
@@ -5791,6 +6392,9 @@ mod tests {
                     call_id: None,
                     running: false,
                     delivery_id: None,
+                    identity: dx_core::event::HistoryIdentity::default(),
+                    facts: None,
+                    skill: None,
                 },
             ],
             dx_core::policy::Mode::Coding,
@@ -5813,6 +6417,9 @@ mod tests {
             call_id: None,
             running: false,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }
     }
 
@@ -5858,6 +6465,222 @@ mod tests {
 
         assert_eq!(state.history_previous(), Some((1, 2)));
         assert_eq!(state.input(), "live");
+    }
+
+    fn state_fixture_facts(
+        workdir: &str,
+        path: &str,
+        identity: &str,
+        first: u32,
+        last: u32,
+    ) -> dx_core::tool::ToolDisplayFacts {
+        dx_core::tool::ToolDisplayFacts {
+            workdir: Some(workdir.to_owned()),
+            files: vec![dx_core::tool::FileFacts {
+                path: path.to_owned(),
+                identity: identity.to_owned(),
+                read_range: Some(dx_core::tool::LineRange {
+                    first_line: first,
+                    last_line: last,
+                }),
+                written_lines: None,
+                additions: None,
+                deletions: None,
+            }],
+            ..dx_core::tool::ToolDisplayFacts::default()
+        }
+    }
+
+    #[test]
+    fn root_live_and_restored_facts_and_special_call_ids() {
+        let facts = state_fixture_facts("wd-a:root", "src/ui.rs", "wd-a:src/ui.rs", 120, 184);
+        let mut live = state();
+        live.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
+            call_id: "call-read".to_owned(),
+            tool: "read_file".to_owned(),
+            arguments: serde_json::json!({ "path": "src/ui.rs", "start_line": 120, "end_line": 184 }),
+        });
+        live.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
+            call_id: "call-read".to_owned(),
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Ok,
+            content: "body".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+            facts: Some(facts.clone()),
+        });
+
+        let Entry::Tool {
+            facts: Some(live_facts),
+            ..
+        } = &live.transcript.entries[0]
+        else {
+            panic!(
+                "read did not commit a tool row: {:?}",
+                live.transcript.entries
+            );
+        };
+        assert_eq!(live_facts, &facts);
+        let range = live_facts.files[0].read_range.expect("range");
+        assert_eq!((range.first_line, range.last_line), (120, 184));
+
+        // Long display paths are retained raw until render instead of being
+        // elided in state.
+        let long_path = format!("src/{}/ui.rs", "deep/".repeat(20));
+        assert!(long_path.chars().count() > 60);
+        assert_eq!(
+            super::tool_title("read_file", &serde_json::json!({ "path": long_path })),
+            long_path
+        );
+
+        // Restored history keeps the same structured facts and row identity.
+        let mut restored = state();
+        restored.apply_event(UiControl::HistoryRestored {
+            entries: vec![HistoryEntry {
+                nested_audit: Vec::new(),
+                role: HistoryRole::Tool,
+                text: "body".to_owned(),
+                images: Vec::new(),
+                tool: Some("read_file".to_owned()),
+                arguments: Some(serde_json::json!({ "path": "src/ui.rs" })),
+                status: Some(ToolStatus::Ok),
+                truncated: false,
+                call_id: Some("call-read".to_owned()),
+                running: false,
+                delivery_id: None,
+                identity: dx_core::event::HistoryIdentity::default(),
+                facts: Some(facts.clone()),
+                skill: None,
+            }],
+        });
+        let restored_facts = restored
+            .transcript
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Tool { facts, .. } => facts.clone(),
+                _ => None,
+            })
+            .expect("restored tool facts");
+        assert_eq!(restored_facts, facts, "path identity survives restore");
+
+        // Special cards keep their tool call id live and on replay.
+        for live_call in [true, false] {
+            let mut state = state();
+            let arguments = serde_json::json!({ "agent": "a2", "message": "rebase" });
+            if live_call {
+                state.apply_event(AgentEvent::ToolCallStarted {
+                    parent_call_id: None,
+                    call_id: "call-special".to_owned(),
+                    tool: "agent_steer".to_owned(),
+                    arguments: arguments.clone(),
+                });
+                state.apply_event(AgentEvent::ToolResult {
+                    nested_arguments: None,
+                    parent_call_id: None,
+                    call_id: "call-special".to_owned(),
+                    tool: "agent_steer".to_owned(),
+                    status: ToolStatus::Ok,
+                    content: "@a2 is working".to_owned(),
+                    truncated: false,
+                    process_id: None,
+                    images: Vec::new(),
+                    facts: None,
+                });
+            } else {
+                state.apply_event(UiControl::HistoryRestored {
+                    entries: vec![HistoryEntry {
+                        nested_audit: Vec::new(),
+                        role: HistoryRole::Tool,
+                        text: "@a2 is working".to_owned(),
+                        images: Vec::new(),
+                        tool: Some("agent_steer".to_owned()),
+                        arguments: Some(arguments),
+                        status: Some(ToolStatus::Ok),
+                        truncated: false,
+                        call_id: Some("call-special".to_owned()),
+                        running: false,
+                        delivery_id: None,
+                        identity: dx_core::event::HistoryIdentity::default(),
+                        facts: None,
+                        skill: None,
+                    }],
+                });
+            }
+
+            let card = state
+                .transcript
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    Entry::MemberCard { call_id, .. } => Some(call_id.clone()),
+                    _ => None,
+                })
+                .expect("special card");
+            assert_eq!(
+                card,
+                Some("call-special".to_owned()),
+                "live={live_call}: the card lost its call id"
+            );
+        }
+
+        // Missing facts stay optional on failure; a background run keeps them.
+        let mut missing = state();
+        missing.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
+            call_id: "call-error".to_owned(),
+            tool: "read_file".to_owned(),
+            status: ToolStatus::Error,
+            content: "missing".to_owned(),
+            truncated: false,
+            process_id: None,
+            images: Vec::new(),
+            facts: None,
+        });
+        let Entry::Tool {
+            facts: missing_facts,
+            ..
+        } = &missing.transcript.entries[0]
+        else {
+            panic!("failed call drew no row");
+        };
+        assert_eq!(*missing_facts, None);
+
+        let mut running = state();
+        running.apply_event(AgentEvent::ToolCallStarted {
+            parent_call_id: None,
+            call_id: "call-bg".to_owned(),
+            tool: "bash".to_owned(),
+            arguments: serde_json::json!({ "command": "true" }),
+        });
+        running.apply_event(AgentEvent::ToolResult {
+            nested_arguments: None,
+            parent_call_id: None,
+            call_id: "call-bg".to_owned(),
+            tool: "bash".to_owned(),
+            status: ToolStatus::Ok,
+            content: "started".to_owned(),
+            truncated: false,
+            process_id: Some("process-1".to_owned()),
+            images: Vec::new(),
+            facts: Some(facts.clone()),
+        });
+        assert_eq!(
+            running.tools.runs[0].facts.as_ref(),
+            Some(&state_fixture_facts(
+                "wd-a:root",
+                "src/ui.rs",
+                "wd-a:src/ui.rs",
+                120,
+                184
+            )),
+            "live tool run exposes structured facts"
+        );
     }
 }
 

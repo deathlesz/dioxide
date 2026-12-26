@@ -22,7 +22,7 @@ use crate::context::{
 };
 use crate::continuation::Continuation;
 use crate::error::{AgentError, ProviderError};
-use crate::event::{AgentEvent, EventEmitter, UsageKind};
+use crate::event::{AgentEvent, EventEmitter, PendingSteer, SkillActivation, UsageKind};
 use crate::journal::{AgentJournal, CompactionRecord, ModelAttempt, NullJournal, UsageRecord};
 use crate::message::{Conversation, Message};
 use crate::metrics::{
@@ -393,6 +393,11 @@ pub struct Agent {
     config: AgentConfig,
     context: ToolContext,
     turns: AtomicU64,
+    /// Turn number of the turn in flight, or zero between turns.
+    active_turn: AtomicU64,
+    /// Reasoning blocks committed in the turn in flight, including whitespace
+    /// blocks that are dropped from the journal but keep later block ids stable.
+    reasoning_blocks: AtomicU64,
     /// Model steps taken by the turn in flight or by the one that just ended.
     ///
     /// An interrupted turn reports no [`TurnOutcome`], so this is the only place
@@ -449,6 +454,9 @@ pub(crate) struct SteerInput {
     /// The text was delivered to a member by another agent or the user, not
     /// typed into the conversation it is reaching.
     pub(crate) delivered: bool,
+    /// The prepared skill this message carries, when the user explicitly
+    /// activated one.
+    pub(crate) skill: Option<SkillActivation>,
 }
 
 impl SteerInput {
@@ -459,6 +467,7 @@ impl SteerInput {
     /// apart because a notice followed by steer text in one message parses as
     /// neither: the envelope rejects anything after its closing tag, so the
     /// display would fall back to the raw escaped XML.
+    #[cfg(test)]
     pub(crate) fn messages(&self) -> Vec<String> {
         let mut messages = Vec::with_capacity(2);
 
@@ -476,6 +485,28 @@ impl SteerInput {
     /// The newest board post this message carries.
     pub(crate) fn notice_upto(&self) -> Option<u64> {
         self.notice.as_ref().map(|(upto, _)| *upto)
+    }
+
+    /// Flatten this input into the messages it delivers, preserving skill
+    /// metadata on the text message only.
+    pub(crate) fn pending_steers(self) -> Vec<PendingSteer> {
+        let mut entries = Vec::with_capacity(2);
+
+        if let Some((_, notice)) = self.notice {
+            entries.push(PendingSteer {
+                text: notice,
+                skill: None,
+            });
+        }
+
+        if !self.text.trim().is_empty() {
+            entries.push(PendingSteer {
+                text: self.text,
+                skill: self.skill,
+            });
+        }
+
+        entries
     }
 }
 
@@ -512,6 +543,7 @@ impl Steering {
             text,
             notice: None,
             delivered: false,
+            skill: None,
         });
     }
 
@@ -528,6 +560,43 @@ impl Steering {
             text,
             notice: None,
             delivered: true,
+            skill: None,
+        });
+    }
+
+    /// Hand the running turn one prepared skill message at its next step
+    /// boundary. The prompt is authoritative; the activation is the typed
+    /// invocation and its admission binding.
+    pub(crate) fn push_skill(&self, text: impl Into<String>, skill: SkillActivation) {
+        self.push_skill_with(None, text, false, skill);
+    }
+
+    /// Hand the running turn one prepared skill message together with an
+    /// optional board notice and delivery marker, as a member wake can carry.
+    pub(crate) fn push_skill_with(
+        &self,
+        notice: Option<(u64, String)>,
+        text: impl Into<String>,
+        delivered: bool,
+        skill: SkillActivation,
+    ) {
+        let text = text.into();
+
+        if text.trim().is_empty() {
+            return;
+        }
+
+        let mut queue = self.queue();
+
+        if let Some((upto, _)) = &notice {
+            drop_notices_upto_locked(&mut queue, *upto);
+        }
+
+        queue.push_back(SteerInput {
+            text,
+            notice,
+            delivered,
+            skill: Some(skill),
         });
     }
 
@@ -545,6 +614,7 @@ impl Steering {
             text: String::new(),
             notice: Some((upto, notice)),
             delivered: false,
+            skill: None,
         });
     }
 
@@ -558,6 +628,7 @@ impl Steering {
             text: message,
             notice: Some((upto, notice)),
             delivered: false,
+            skill: None,
         });
     }
 
@@ -570,6 +641,7 @@ impl Steering {
             text: message,
             notice: Some((upto, notice)),
             delivered: true,
+            skill: None,
         });
     }
 
@@ -976,6 +1048,14 @@ impl Agent {
         (turn > 0).then_some(turn)
     }
 
+    /// Resume turn numbering after the last turn a restored journal recorded.
+    ///
+    /// A resumed conversation must not reuse occurrence identity from the
+    /// turns it continues from, so the next turn follows the highest recorded.
+    pub fn resume_after_turn(&self, last_turn: u64) {
+        self.turns.fetch_max(last_turn, Ordering::Relaxed);
+    }
+
     /// Replace the provider used for the next request.
     ///
     /// The agent keeps no provider state beyond the handle, so a credential
@@ -1264,6 +1344,11 @@ impl Agent {
         self.steering.push(text);
     }
 
+    /// Queue one prepared skill for the running turn's next step boundary.
+    pub fn steer_skill(&self, text: impl Into<String>, skill: SkillActivation) {
+        self.steering.push_skill(text, skill);
+    }
+
     /// A handle that hands this agent's running turn more input at its next
     /// step boundary.
     ///
@@ -1297,9 +1382,17 @@ impl Agent {
     /// Drain steering that arrived after the turn reached its final boundary.
     /// The driver turns these into follow-up prompts rather than losing them.
     pub fn take_pending_steering(&self) -> Vec<String> {
+        self.take_pending_steering_entries()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
+    /// Drain late steering with its skill metadata intact.
+    pub fn take_pending_steering_entries(&self) -> Vec<PendingSteer> {
         self.take_steering()
             .into_iter()
-            .flat_map(|input| input.messages())
+            .flat_map(SteerInput::pending_steers)
             .collect()
     }
 
@@ -1317,7 +1410,7 @@ impl Agent {
             .record_message(&message)
             .await
             .map_err(|error| AgentError::Journal(error.0))?;
-        conversation.push(message);
+        conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
 
         Ok(())
     }
@@ -1341,6 +1434,9 @@ impl Agent {
 
         let turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
 
+        self.active_turn.store(turn, Ordering::Relaxed);
+        self.reasoning_blocks.store(0, Ordering::Relaxed);
+        self.journal.begin_turn(turn);
         self.steps.store(0, Ordering::Relaxed);
 
         events.send(AgentEvent::TurnStarted { turn }).await;
@@ -1371,6 +1467,8 @@ impl Agent {
             "turn finished"
         );
         events.send(AgentEvent::TurnFinished { turn, reason }).await;
+        self.journal.end_turn(turn);
+        self.active_turn.store(0, Ordering::Relaxed);
         outcome
     }
 
@@ -1677,7 +1775,7 @@ impl Agent {
                     .record_message(&message)
                     .await
                     .map_err(|error| AgentError::Journal(error.0))?;
-                conversation.push(message);
+                conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
 
                 if !text.is_empty() {
                     events
@@ -2156,7 +2254,10 @@ impl Agent {
         let BatchDispatch { results, outcome } = batch;
 
         if !results.is_empty() {
-            conversation.push(Message::tool_results(results));
+            conversation.push_at_turn(
+                Message::tool_results(results),
+                self.active_turn.load(Ordering::Relaxed),
+            );
         }
 
         match outcome {
@@ -2193,6 +2294,15 @@ impl Agent {
     /// Whitespace-only text renders nothing and is dropped; every other block
     /// is stored verbatim so a replay keeps the first character.
     async fn persist_reasoning(&self, text: &str) -> Result<(), crate::journal::JournalError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+
+        // A whitespace-only block renders nothing and is dropped from replay,
+        // but it still consumes its block ordinal so a later block matches the
+        // live stream that saw the dropped block.
+        let block = self.reasoning_blocks.fetch_add(1, Ordering::Relaxed) + 1;
+
         if text.trim().is_empty() {
             return Ok(());
         }
@@ -2200,6 +2310,7 @@ impl Agent {
         self.journal
             .record_reasoning(&crate::journal::ReasoningRecord {
                 text: text.to_owned(),
+                block,
             })
             .await
     }
@@ -2242,11 +2353,6 @@ impl Agent {
             let next = tokio::select! {
                 () = cancel.cancelled() => {
                     self.persist_reasoning_best_effort(&reasoning).await;
-                    events
-                        .send(AgentEvent::Error {
-                            message: "turn cancelled while waiting for the model".to_owned(),
-                        })
-                        .await;
                     tracker.finish(crate::metrics::Outcome::Cancelled, last_usage.as_ref());
 
                     return Err(AgentError::Cancelled);
@@ -2287,7 +2393,7 @@ impl Agent {
                     // Content is starting, so the reasoning that preceded it is
                     // complete. Journal it before the text event so a view that
                     // opens mid-answer finds it in the journal.
-                    if !reasoning.trim().is_empty() {
+                    if !reasoning.is_empty() {
                         let completed = std::mem::take(&mut reasoning);
 
                         if let Err(error) = self.persist_reasoning(&completed).await {
@@ -2432,16 +2538,21 @@ impl Agent {
             for (text, is_input) in messages {
                 let delivered_here = delivered && is_input;
                 let delivery_id = delivered_here.then(crate::message::new_delivery_id);
-                let message = match delivered_here {
+                let skill = is_input.then_some(input.skill.as_ref()).flatten();
+                let mut message = match delivered_here {
                     true => Message::delivered_user_text_with_id(text.clone(), delivery_id.clone()),
                     false => Message::user_text(text.clone()),
                 };
+                if let Some(skill) = skill {
+                    message =
+                        message.with_skill_invocation(skill.invocation.clone(), skill.truncated);
+                }
 
                 self.journal
                     .record_message(&message)
                     .await
                     .map_err(|error| AgentError::Journal(error.0))?;
-                conversation.push(message);
+                conversation.push_at_turn(message, self.active_turn.load(Ordering::Relaxed));
 
                 events
                     .send(AgentEvent::UserMessage {
@@ -2452,6 +2563,8 @@ impl Agent {
                         },
                         delivery_id,
                         images: Vec::new(),
+                        skill: skill.map(|skill| skill.invocation.clone()),
+                        skill_truncated: skill.is_some_and(|skill| skill.truncated),
                     })
                     .await;
             }
@@ -3259,6 +3372,8 @@ impl AgentBuilder {
             config: self.config,
             context: self.context,
             turns: AtomicU64::new(0),
+            active_turn: AtomicU64::new(0),
+            reasoning_blocks: AtomicU64::new(0),
             steps: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             journal: self.journal,
@@ -3415,7 +3530,8 @@ async fn invoke_tool(
                 process_id,
                 metadata: output.metadata,
                 result: ToolResult::new(call, ToolStatus::Ok, content, output.truncated || clipped)
-                    .with_images(output.images),
+                    .with_images(output.images)
+                    .with_facts(output.facts),
             }
         }
         Err(ToolError::InputRequired(message)) => {
@@ -3458,6 +3574,7 @@ fn tool_result_event(result: &ToolResult, process_id: Option<String>) -> AgentEv
         truncated: result.truncated,
         process_id,
         images: result.images.clone(),
+        facts: result.facts.clone(),
     }
 }
 

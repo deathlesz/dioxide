@@ -133,9 +133,16 @@ impl AppState {
         entries: Vec<dx_core::event::HistoryEntry>,
         prompt: String,
     ) {
+        self.view_memory
+            .remove(&crate::state::ViewKey::root(self.session_epoch));
+        self.transcript.pending_anchor = None;
+        self.transcript.pending_anchor_ready = false;
         self.replace_transcript(entries);
         self.exit_rewind();
-        self.close_member();
+        self.clear_view_state();
+        self.leave_member_for_root();
+        self.clear_view_state();
+        self.transcript.expanded = false;
         // The composer is refilled with the selected prompt's text alone: any
         // draft image the driver still holds is dropped and its removal is
         // forwarded by the run loop.
@@ -163,7 +170,7 @@ mod tests {
 
     use super::AppState;
     use crate::bridge::{AgentView, UiControl};
-    use crate::state::{Entry, Header, Point, Selection};
+    use crate::state::{Entry, Header, Point, RowKey, Selection, ViewKey};
 
     fn state() -> AppState {
         AppState::new(Header {
@@ -190,6 +197,9 @@ mod tests {
             call_id: None,
             running: false,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }
     }
 
@@ -204,6 +214,7 @@ mod tests {
             group: None,
             role: "worker".to_owned(),
             model: "vendor/model".to_owned(),
+            context_limit: None,
             turns: 1,
             queued: false,
             status: ChildStatus::Working,
@@ -413,5 +424,51 @@ mod tests {
 
         assert!(!state.rewind_active());
         assert!(!state.rewind.esc_armed);
+    }
+    #[test]
+    fn rewind_clears_stale_root_view_state_and_memory() {
+        for member_open in [false, true] {
+            let mut state = state();
+            state
+                .transcript
+                .push_row(Entry::User("drop".to_owned(), Mode::Coding), None);
+            let stale = state.transcript.row_keys[0].clone();
+            assert!(matches!(stale, RowKey::Local(_)));
+            state.transcript.open_rows.insert(stale.clone());
+            state.transcript.focus = Some(stale);
+            state.transcript.expanded = true;
+            if member_open {
+                state.open_member(&member());
+                assert!(
+                    state
+                        .view_memory
+                        .contains_key(&ViewKey::root(state.session_epoch())),
+                    "leaving root for the member did not save root memory"
+                );
+            }
+
+            state.apply_event(UiControl::Rewound {
+                entries: vec![history_entry(HistoryRole::User, "kept")],
+                prompt: "kept".to_owned(),
+            });
+
+            assert!(state.member.is_none(), "member stayed open");
+            assert!(
+                state.transcript.open_rows.is_empty(),
+                "stale row expansion survived rewind"
+            );
+            assert!(state.transcript.focus.is_none(), "stale focus survived");
+            assert!(!state.transcript.expanded, "stale expand-all survived");
+            assert!(
+                !state
+                    .view_memory
+                    .contains_key(&ViewKey::root(state.session_epoch())),
+                "rewind re-remembered stale root memory"
+            );
+            assert!(
+                state.previous_views.is_empty(),
+                "rewind kept a stale back stack"
+            );
+        }
     }
 }

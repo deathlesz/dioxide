@@ -16,7 +16,7 @@ pub struct Agents {
     /// The task graph.
     pub tasks: Vec<TaskView>,
     /// The tool each working member is running right now, from its own events.
-    /// It is display detail for the status rows, never a transcript entry.
+    /// It is display detail for the drawer's status rows, never a transcript entry.
     pub(crate) current: std::collections::BTreeMap<String, String>,
     /// When each row's `elapsed_ms` was read, by agent id.
     ///
@@ -31,9 +31,19 @@ pub struct Agents {
     /// Added to the published count, this keeps the step column moving between
     /// publishes; a publish retires them, since it counts them itself.
     pub(crate) steps: std::collections::BTreeMap<String, u32>,
-    /// Reasoning a member streamed while its view was closed. Opening the view
-    /// mid-stream seeds it so the first chunk is not lost.
-    pub(crate) live_reasoning: std::collections::BTreeMap<String, String>,
+    /// Reasoning a member streamed while its view was closed, kept per
+    /// occurrence so reopening seeds each fragment with its own identity.
+    pub(crate) live_reasoning: std::collections::BTreeMap<String, Vec<LiveBlock>>,
+    /// Assistant text a member streamed while its view was closed.
+    pub(crate) live_text: std::collections::BTreeMap<String, Vec<LiveBlock>>,
+    /// Monotonic event order for cached live blocks per agent.
+    pub(crate) live_order: std::collections::BTreeMap<String, u64>,
+    /// Latest terminal failure per agent, cached so reopening a closed member
+    /// can seed the failure row before its history arrives.
+    pub(crate) failures: std::collections::BTreeMap<String, dx_core::event::MemberFailureRecord>,
+    /// Latest terminal failure already rendered as a root reason per agent,
+    /// keyed by agent id to the turn and launch phase that produced it.
+    pub(crate) reported_failures: std::collections::BTreeMap<String, (u64, bool)>,
 }
 
 impl Default for Agents {
@@ -46,7 +56,93 @@ impl Default for Agents {
             published_at: Instant::now(),
             steps: std::collections::BTreeMap::new(),
             live_reasoning: std::collections::BTreeMap::new(),
+            live_text: std::collections::BTreeMap::new(),
+            live_order: std::collections::BTreeMap::new(),
+            failures: std::collections::BTreeMap::new(),
+            reported_failures: std::collections::BTreeMap::new(),
         }
+    }
+}
+
+/// One cached reasoning or assistant-text occurrence streamed while a member
+/// was not on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveBlock {
+    pub occurrence: Option<dx_core::event::OccurrenceId>,
+    pub text: String,
+    /// Evaluated byte end of the covered stream prefix.
+    pub bytes: u64,
+    /// A completed assistant message, which must replay as `TextCompleted`.
+    pub completed: bool,
+    /// Order in which this occurrence block first appeared.
+    pub order: u64,
+}
+
+impl LiveBlock {
+    pub(crate) fn seed_identity(&self) -> Option<dx_core::event::EventIdentity> {
+        self.occurrence
+            .map(|occurrence| dx_core::event::EventIdentity {
+                occurrence: Some(occurrence),
+                byte_span: Some((0, self.bytes.max(self.text.len() as u64))),
+                call: None,
+            })
+    }
+}
+
+/// Fold one identified fragment into its occurrence block, never concatenating
+/// fragments with different occurrence identity.
+pub(crate) fn fold_live_block(
+    blocks: &mut Vec<LiveBlock>,
+    occurrence: Option<dx_core::event::OccurrenceId>,
+    span: Option<(u64, u64)>,
+    text: &str,
+    completed: bool,
+    order: u64,
+) {
+    let existing = blocks
+        .iter()
+        .rposition(|block| block.occurrence == occurrence);
+    if let Some(index) = existing {
+        let block = &mut blocks[index];
+        if completed {
+            block.text = text.to_owned();
+            block.bytes = span.map_or(text.len() as u64, |span| span.1);
+            block.completed = true;
+            return;
+        }
+        let piece = if let Some((start, end)) = span {
+            if end <= block.bytes {
+                ""
+            } else {
+                let mut skip = block.bytes.saturating_sub(start) as usize;
+                skip = skip.min(text.len());
+                while skip < text.len() && !text.is_char_boundary(skip) {
+                    skip += 1;
+                }
+                &text[skip..]
+            }
+        } else {
+            text
+        };
+        if !piece.is_empty() {
+            block.text.push_str(piece);
+        }
+        block.bytes = span.map_or(block.bytes.saturating_add(text.len() as u64), |span| {
+            block.bytes.max(span.1)
+        });
+    } else {
+        let bytes = if completed {
+            span.map_or(text.len() as u64, |span| span.1)
+        } else {
+            span.map_or(text.len() as u64, |span| span.1)
+        };
+        blocks.push(LiveBlock {
+            occurrence,
+            text: text.to_owned(),
+            bytes,
+            completed,
+            order,
+        });
     }
 }
 
@@ -85,6 +181,16 @@ impl AppState {
             .collect();
         // The snapshot's own step counts already include these requests.
         self.agents.steps.clear();
+        let open_member = self.member.as_ref().and_then(|member| {
+            self.agents
+                .views
+                .iter()
+                .find(|view| view.id == member.agent)
+                .cloned()
+        });
+        if let Some(view) = open_member {
+            self.apply_agent_snapshot(&view);
+        }
     }
 
     /// One row's elapsed time as of now.
@@ -124,6 +230,16 @@ impl AppState {
         let since_publish = self.agents.steps.get(&view.id).copied().unwrap_or(0);
 
         view.steps.saturating_add(since_publish)
+    }
+
+    /// The display label for one agent id, preferring its public name.
+    pub(super) fn agent_label(&self, agent: &str) -> String {
+        self.agents
+            .views
+            .iter()
+            .find(|view| view.id == agent)
+            .map(|view| view.name.clone().unwrap_or_else(|| view.id.clone()))
+            .unwrap_or_else(|| agent.to_owned())
     }
 
     /// The live elapsed time of the roster row for `agent`, if it has one.
@@ -166,6 +282,7 @@ impl AppState {
             group: None,
             role: role.clone(),
             model: self.header.model.clone(),
+            context_limit: None,
             turns: 0,
             queued: false,
             status: ChildStatus::Working,
@@ -176,16 +293,19 @@ impl AppState {
             branch: None,
             report: None,
         });
-        self.transcript.entries.push(Entry::Agent {
-            id: agent,
-            role,
-            status: ChildStatus::Working,
-            isolation,
-            worktree,
-            branch: None,
-            prompt: String::new(),
-            report: None,
-        });
+        self.transcript.push_row(
+            Entry::Agent {
+                id: agent,
+                role,
+                status: ChildStatus::Working,
+                isolation,
+                worktree,
+                branch: None,
+                prompt: String::new(),
+                report: None,
+            },
+            None,
+        );
     }
 
     /// A child agent finished: its row and its card both carry the report.
@@ -229,6 +349,7 @@ impl AppState {
                 group: None,
                 role: role.clone(),
                 model: self.header.model.clone(),
+                context_limit: None,
                 turns: 1,
                 queued: false,
                 status,
@@ -331,6 +452,7 @@ impl AppState {
         self.agents.steps.remove(&agent);
         self.agents.measured.remove(&agent);
         self.agents.live_reasoning.remove(&agent);
+        self.forget_agent_view(&agent);
 
         self.set_status(format!("{agent} removed"));
     }
@@ -388,6 +510,7 @@ mod tests {
             group: None,
             role: "worker".to_owned(),
             model: "vendor/model".to_owned(),
+            context_limit: None,
             turns: 1,
             queued: false,
             status,

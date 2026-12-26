@@ -203,16 +203,21 @@ mod tests {
             );
 
             for (offset, (role, text)) in messages.iter().enumerate() {
+                let mut message = serde_json::json!({
+                    "role": role,
+                    "content": [{ "kind": "text", "text": text }],
+                });
+                if *role == "user" && text.starts_with("<skill name=") {
+                    message["skill_invocation"] =
+                        serde_json::json!({ "name": "review", "value": null });
+                }
                 body.push_str(&format!(
                     "{}\n",
                     serde_json::json!({
                         "v": 1,
                         "at": 1_000 + offset as u64,
                         "kind": "message",
-                        "message": {
-                            "role": role,
-                            "content": [{ "kind": "text", "text": text }],
-                        },
+                        "message": message,
                     })
                 ));
             }

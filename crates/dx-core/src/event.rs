@@ -10,7 +10,7 @@ use crate::content::ImageInput;
 use crate::subagent::ChildStatus;
 use crate::swarm::SwarmPhase;
 use crate::task::TaskState;
-use crate::tool::ToolStatus;
+use crate::tool::{ToolDisplayFacts, ToolStatus};
 
 /// Where a user message came from. Derived from the driver's intake path, not
 /// from the model: a submitted prompt, an in-turn steer, or a queued follow-up.
@@ -32,8 +32,97 @@ pub enum UserMessageSource {
     Swarm,
 }
 
+/// A skill the user explicitly invoked from the composer.
+///
+/// It travels beside the formatted prompt so the transcript can keep the
+/// compact user invocation and its expandable instructions without parsing
+/// model-facing text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInvocation {
+    pub name: String,
+    pub value: Option<String>,
+}
+
+impl SkillInvocation {
+    pub fn new(name: impl Into<String>, value: Option<String>) -> Self {
+        let value = value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+
+        Self {
+            name: name.into(),
+            value,
+        }
+    }
+
+    /// The compact user-visible command, e.g. `/skill:review src/ui.rs`.
+    pub fn label(&self) -> String {
+        match &self.value {
+            Some(value) => format!("/skill:{} {value}", self.name),
+            None => format!("/skill:{}", self.name),
+        }
+    }
+}
+
+/// One explicitly invoked skill prepared at admission and carried beside its
+/// formatted prompt until delivery.
+///
+/// The version binds the queued invocation to the document and source that
+/// were authorized when it was admitted, so later delivery can refuse changed
+/// content instead of silently running it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillActivation {
+    pub invocation: SkillInvocation,
+    /// The formatted prompt was truncated to the output limit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Authorized target id; `None` is the root session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Discovery source label authorized at admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Digest of the authorized document, source label and directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl SkillActivation {
+    pub fn new(
+        invocation: SkillInvocation,
+        truncated: bool,
+        target: Option<String>,
+        source: Option<String>,
+        version: Option<String>,
+    ) -> Self {
+        Self {
+            invocation,
+            truncated,
+            target,
+            source,
+            version,
+        }
+    }
+
+    /// The compact user-visible command.
+    pub fn label(&self) -> String {
+        self.invocation.label()
+    }
+}
+
+/// One steering input extracted at a turn boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSteer {
+    pub text: String,
+    pub skill: Option<SkillActivation>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Role of one restored transcript entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum HistoryRole {
     User,
     Assistant,
@@ -41,10 +130,237 @@ pub enum HistoryRole {
     /// message or turn it preceded.
     Reasoning,
     Tool,
+    #[default]
     Info,
     /// A message another agent or the user delivered to a member, which a
     /// frontend draws as a received block rather than a user prompt.
     Message,
+    /// The instructions dx wrote when `/swarm` opened a coordinator. The model
+    /// conversation keeps the full prompt; the transcript draws a safe label
+    /// without the generated swarm name.
+    Swarm,
+    /// A user skill invocation, journaled beside a formatted skill prompt.
+    Skill,
+    /// A display-only terminal failure of the member view, rebuilt from the
+    /// member's failure record outside the model conversation.
+    Error,
+}
+
+impl HistoryRole {
+    /// The safe human label for [`Self::Swarm`], shared by the history
+    /// projection and the transcript renderer.
+    pub const SWARM_STARTED: &'static str = "swarm started";
+}
+
+/// Stable identity of one transcript occurrence within a view turn.
+///
+/// The turn and ordinal for the entry's role scope it to the view that
+/// produced it. Repeated identical text keeps distinct occurrences because the
+/// ordinal differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct OccurrenceId {
+    pub turn: u64,
+    pub role: HistoryRole,
+    pub ordinal: u64,
+}
+
+impl OccurrenceId {
+    pub fn new(turn: u64, role: HistoryRole, ordinal: u64) -> Self {
+        Self {
+            turn,
+            role,
+            ordinal,
+        }
+    }
+}
+
+/// Identity of one tool call scoped to its turn, parent and dispatch ordinal.
+///
+/// Equality and hashing use the turn and dispatch occurrence, not the display
+/// call id: a journal replay may rename a reused provider call id while the
+/// live stream still carries the raw id, and both must resolve to this slot.
+#[derive(Debug, Clone, Default)]
+pub struct ScopedCallId {
+    pub turn: u64,
+    pub call_id: String,
+    /// Dispatch occurrence within the turn and parent scope.
+    pub occurrence: u64,
+    pub parent_call_id: Option<String>,
+    pub parent_occurrence: Option<u64>,
+}
+
+impl PartialEq for ScopedCallId {
+    fn eq(&self, other: &Self) -> bool {
+        self.turn == other.turn
+            && self.occurrence == other.occurrence
+            && self.parent_occurrence == other.parent_occurrence
+    }
+}
+
+impl Eq for ScopedCallId {}
+
+impl std::hash::Hash for ScopedCallId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.turn.hash(state);
+        self.occurrence.hash(state);
+        self.parent_occurrence.hash(state);
+    }
+}
+
+impl PartialOrd for ScopedCallId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScopedCallId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.turn, self.parent_occurrence, self.occurrence).cmp(&(
+            other.turn,
+            other.parent_occurrence,
+            other.occurrence,
+        ))
+    }
+}
+
+impl ScopedCallId {
+    pub fn top_level(turn: u64, call_id: impl Into<String>, occurrence: u64) -> Self {
+        Self {
+            turn,
+            call_id: call_id.into(),
+            occurrence,
+            parent_call_id: None,
+            parent_occurrence: None,
+        }
+    }
+
+    pub fn nested(
+        turn: u64,
+        parent_call_id: impl Into<String>,
+        parent_occurrence: u64,
+        call_id: impl Into<String>,
+        occurrence: u64,
+    ) -> Self {
+        Self {
+            turn,
+            call_id: call_id.into(),
+            occurrence,
+            parent_call_id: Some(parent_call_id.into()),
+            parent_occurrence: Some(parent_occurrence),
+        }
+    }
+}
+
+/// Identity attached to one display row rebuilt from history.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryIdentity {
+    pub occurrence: OccurrenceId,
+    pub call: Option<ScopedCallId>,
+}
+
+/// Identity attached by the event producer to one live event.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventIdentity {
+    pub occurrence: Option<OccurrenceId>,
+    /// Inclusive start and exclusive end byte offsets of a streamed fragment.
+    pub byte_span: Option<(u64, u64)>,
+    pub call: Option<ScopedCallId>,
+}
+
+/// Bytes of one reasoning occurrence covered by a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningCoverage {
+    pub occurrence: OccurrenceId,
+    pub bytes: u64,
+}
+
+/// The committed journal records one snapshot actually covered.
+///
+/// It is built from the records parsed for the snapshot, never from a counter
+/// sampled after I/O. Live events compare their own identities against this
+/// boundary: covered fragments are skipped or replayed only as their
+/// uncovered suffix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotBoundary {
+    /// Journal records the snapshot read and committed.
+    pub records: u64,
+    /// Occurrence identities of every committed row in the snapshot.
+    pub entries: Vec<OccurrenceId>,
+    /// Reasoning occurrences and the byte length the snapshot covered.
+    pub reasoning: Vec<ReasoningCoverage>,
+    /// Scoped calls whose dispatch the snapshot covers.
+    pub calls: Vec<ScopedCallId>,
+}
+
+impl SnapshotBoundary {
+    /// Whether the snapshot already covers this committed occurrence.
+    pub fn covers_entry(&self, occurrence: OccurrenceId) -> bool {
+        self.entries.binary_search(&occurrence).is_ok()
+    }
+
+    /// Bytes of a reasoning occurrence the snapshot already covers.
+    pub fn reasoning_bytes(&self, occurrence: OccurrenceId) -> Option<u64> {
+        self.reasoning
+            .binary_search_by_key(&occurrence, |coverage| coverage.occurrence)
+            .ok()
+            .map(|index| self.reasoning[index].bytes)
+    }
+
+    /// Whether the snapshot already covers this scoped call.
+    pub fn covers_call(&self, call: &ScopedCallId) -> bool {
+        self.calls.binary_search(call).is_ok()
+    }
+
+    /// Build a boundary from entries a journal reader actually produced.
+    pub fn from_entries(records: u64, entries: &[HistoryEntry]) -> Self {
+        let mut boundary = Self {
+            records,
+            entries: Vec::with_capacity(entries.len()),
+            reasoning: Vec::new(),
+            calls: Vec::with_capacity(entries.len()),
+        };
+
+        for entry in entries {
+            let occurrence = entry.identity.occurrence;
+            boundary.entries.push(occurrence);
+            if entry.role == HistoryRole::Reasoning {
+                boundary.reasoning.push(ReasoningCoverage {
+                    occurrence,
+                    bytes: entry.text.len() as u64,
+                });
+            }
+            if let Some(call) = &entry.identity.call {
+                boundary.calls.push(call.clone());
+            }
+        }
+
+        boundary.entries.sort_unstable();
+        boundary.entries.dedup();
+        boundary.calls.sort_unstable();
+        boundary.calls.dedup();
+        boundary
+            .reasoning
+            .sort_unstable_by_key(|item| item.occurrence);
+        let mut write = 0;
+        for read in 0..boundary.reasoning.len() {
+            if write > 0
+                && boundary.reasoning[write - 1].occurrence == boundary.reasoning[read].occurrence
+            {
+                let bytes = boundary.reasoning[read].bytes;
+                if bytes > boundary.reasoning[write - 1].bytes {
+                    boundary.reasoning[write - 1].bytes = bytes;
+                }
+            } else {
+                if write != read {
+                    boundary.reasoning.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        boundary.reasoning.truncate(write);
+
+        boundary
+    }
 }
 
 /// Lifecycle of a managed background process, as published on
@@ -99,6 +415,72 @@ pub struct HistoryEntry {
     /// journal recorded one. It lets the view merge the live event for the
     /// same delivery without matching on its text.
     pub delivery_id: Option<String>,
+    /// Display-only file facts attached to a tool result; absent for rows that
+    /// have none or predate the field.
+    pub facts: Option<ToolDisplayFacts>,
+    /// Typed skill invocation metadata for a user skill row, kept outside the
+    /// prompt text so journal replay never infers it from XML.
+    pub skill: Option<SkillInvocation>,
+    /// Stable occurrence and scoped call identity for ordered display merge.
+    pub identity: HistoryIdentity,
+}
+
+impl HistoryEntry {
+    /// One display-only member failure row, projected outside model messages.
+    pub fn member_failure(message: impl Into<String>) -> Self {
+        Self {
+            nested_audit: Vec::new(),
+            role: HistoryRole::Error,
+            text: message.into(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+            call_id: None,
+            running: false,
+            delivery_id: None,
+            facts: None,
+            skill: None,
+            identity: HistoryIdentity {
+                occurrence: OccurrenceId::new(0, HistoryRole::Error, 1),
+                call: None,
+            },
+        }
+    }
+}
+
+/// One display-only terminal failure of a member, kept outside the model
+/// conversation and keyed by agent and turn.
+///
+/// The child journal stores it when one exists, and the session also keeps one
+/// bounded per-agent fallback. Its message is already sanitized and bounded so
+/// a raw provider body is never journaled or copied into the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberFailureRecord {
+    pub agent: String,
+    pub turn: u64,
+    pub message: String,
+    /// Nested-event ordinal in the member stream when the failure occurred.
+    #[serde(default)]
+    pub position: u64,
+    /// Whether the member failed before its first turn could run (admission or
+    /// bootstrap refusal), as opposed to a launched member that later failed.
+    #[serde(default)]
+    pub launch: bool,
+}
+
+impl MemberFailureRecord {
+    /// The live event carrying this terminal failure to frontends.
+    pub fn event(&self) -> AgentEvent {
+        AgentEvent::MemberFailure {
+            agent: self.agent.clone(),
+            turn: self.turn,
+            message: self.message.clone(),
+            position: self.position,
+            launch: self.launch,
+        }
+    }
 }
 
 /// One display-only reasoning block restored from a journal, placed before the
@@ -111,6 +493,8 @@ pub struct HistoryReasoning {
     /// Number of conversation messages that precede this reasoning block.
     pub before_message: usize,
     pub text: String,
+    /// Turn and block occurrence of this reasoning block.
+    pub occurrence: OccurrenceId,
 }
 
 /// Why a usage record was written.
@@ -299,6 +683,10 @@ pub enum AgentEvent {
         /// the transport builds.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageInput>,
+        /// Display-only file facts (paths, line ranges, counts) for the
+        /// transcript. Never part of model-facing text or provider bodies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        facts: Option<ToolDisplayFacts>,
     },
     /// A user-authored message that entered the conversation. Emitted after the
     /// journal append so every frontend can echo it exactly once.
@@ -314,6 +702,13 @@ pub enum AgentEvent {
         /// the transcript block.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageInput>,
+        /// The typed skill invocation this message carries, when the user
+        /// explicitly activated a skill for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<SkillInvocation>,
+        /// The formatted skill prompt was truncated to the output limit.
+        #[serde(default, skip_serializing_if = "is_false")]
+        skill_truncated: bool,
     },
     /// A child agent started. The dashboard counts it from here.
     AgentSpawned {
@@ -430,6 +825,20 @@ pub enum AgentEvent {
     },
     Error {
         message: String,
+    },
+    /// A member's terminal failure, displayed outside the model conversation.
+    /// The message is already sanitized and bounded at the session boundary.
+    MemberFailure {
+        agent: String,
+        #[serde(default)]
+        turn: u64,
+        message: String,
+        /// Nested-event ordinal in the member stream at failure time.
+        #[serde(default)]
+        position: u64,
+        /// True for a failed admission or bootstrap launch.
+        #[serde(default)]
+        launch: bool,
     },
     InputRequired {
         kind: InputKind,
@@ -883,5 +1292,142 @@ mod tests {
         assert_eq!(seen_errors, 8);
         assert_eq!(seen_progress, 8);
         assert_eq!(expected_seq, 17);
+    }
+
+    fn boundary_entry(
+        role: HistoryRole,
+        occurrence: OccurrenceId,
+        text: &str,
+        call: Option<ScopedCallId>,
+    ) -> HistoryEntry {
+        HistoryEntry {
+            nested_audit: Vec::new(),
+            role,
+            text: text.to_owned(),
+            images: Vec::new(),
+            tool: None,
+            arguments: None,
+            status: None,
+            truncated: false,
+            call_id: None,
+            running: false,
+            delivery_id: None,
+            facts: None,
+            skill: None,
+            identity: HistoryIdentity { occurrence, call },
+        }
+    }
+
+    #[test]
+    fn snapshot_boundary_dedups_and_keeps_max_reasoning_bytes() {
+        let assistant = OccurrenceId::new(1, HistoryRole::Assistant, 1);
+        let reasoning = OccurrenceId::new(1, HistoryRole::Reasoning, 1);
+        let call_scope = ScopedCallId::top_level(1, "call-a", 1);
+        let renamed_scope = ScopedCallId::top_level(1, "renamed-a", 1);
+        let other_scope = ScopedCallId::nested(1, "call-a", 1, "call-b", 2);
+        let entries = vec![
+            boundary_entry(HistoryRole::Assistant, assistant, "answer", None),
+            boundary_entry(
+                HistoryRole::Reasoning,
+                reasoning,
+                "longer thought",
+                Some(call_scope.clone()),
+            ),
+            boundary_entry(HistoryRole::Reasoning, reasoning, "short", None),
+            boundary_entry(HistoryRole::Reasoning, reasoning, "mid", None),
+            boundary_entry(HistoryRole::Assistant, assistant, "answer", None),
+            boundary_entry(
+                HistoryRole::Tool,
+                OccurrenceId::new(1, HistoryRole::Tool, 2),
+                "result",
+                Some(renamed_scope),
+            ),
+            boundary_entry(
+                HistoryRole::Tool,
+                OccurrenceId::new(1, HistoryRole::Tool, 3),
+                "nested",
+                Some(other_scope.clone()),
+            ),
+        ];
+
+        let boundary = SnapshotBoundary::from_entries(9, &entries);
+
+        assert_eq!(boundary.records, 9);
+        assert_eq!(boundary.entries.len(), 4);
+        assert!(boundary.covers_entry(assistant));
+        assert!(boundary.covers_entry(reasoning));
+        assert!(!boundary.covers_entry(OccurrenceId::new(1, HistoryRole::Assistant, 4)));
+        assert_eq!(
+            boundary.reasoning,
+            vec![ReasoningCoverage {
+                occurrence: reasoning,
+                bytes: "longer thought".len() as u64,
+            }]
+        );
+        assert_eq!(
+            boundary.reasoning_bytes(reasoning),
+            Some("longer thought".len() as u64)
+        );
+        assert_eq!(
+            boundary.reasoning_bytes(OccurrenceId::new(1, HistoryRole::Reasoning, 2)),
+            None
+        );
+        assert_eq!(boundary.calls.len(), 2);
+        assert!(boundary.covers_call(&ScopedCallId::top_level(1, "any-name", 1)));
+        assert!(boundary.covers_call(&other_scope));
+        assert!(!boundary.covers_call(&ScopedCallId::top_level(2, "call-a", 1)));
+        assert!(!boundary.covers_call(&ScopedCallId::top_level(1, "call-a", 3)));
+    }
+
+    #[test]
+    fn snapshot_boundary_large_history_matches_sorted_expectation() {
+        const COUNT: u64 = 4096;
+
+        let entries: Vec<_> = (1..=COUNT)
+            .map(|ordinal| {
+                let role = if ordinal % 4 == 0 {
+                    HistoryRole::Reasoning
+                } else {
+                    HistoryRole::Tool
+                };
+                let occurrence = OccurrenceId::new(2, role, ordinal);
+                let call = (ordinal % 2 == 0)
+                    .then(|| ScopedCallId::top_level(2, format!("call-{ordinal}"), ordinal));
+                boundary_entry(role, occurrence, "payload", call)
+            })
+            .collect();
+
+        let boundary = SnapshotBoundary::from_entries(COUNT, &entries);
+
+        assert_eq!(boundary.entries.len(), COUNT as usize);
+        assert!(boundary.entries.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(boundary.reasoning.len(), (COUNT / 4) as usize);
+        assert!(
+            boundary
+                .reasoning
+                .windows(2)
+                .all(|pair| pair[0].occurrence < pair[1].occurrence)
+        );
+        assert_eq!(boundary.calls.len(), (COUNT / 2) as usize);
+        assert!(boundary.calls.windows(2).all(|pair| pair[0] < pair[1]));
+        for ordinal in 1..=COUNT {
+            let role = if ordinal % 4 == 0 {
+                HistoryRole::Reasoning
+            } else {
+                HistoryRole::Tool
+            };
+            assert!(boundary.covers_entry(OccurrenceId::new(2, role, ordinal)));
+            if ordinal % 4 == 0 {
+                assert_eq!(
+                    boundary.reasoning_bytes(OccurrenceId::new(2, role, ordinal)),
+                    Some("payload".len() as u64)
+                );
+            }
+            if ordinal % 2 == 0 {
+                assert!(boundary.covers_call(&ScopedCallId::top_level(2, "alias", ordinal)));
+            }
+        }
+        assert!(!boundary.covers_entry(OccurrenceId::new(2, HistoryRole::Tool, COUNT + 1)));
+        assert!(!boundary.covers_call(&ScopedCallId::top_level(2, "call", COUNT + 2)));
     }
 }

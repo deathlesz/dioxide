@@ -65,6 +65,7 @@ not approve the plan; the user's next message is the instruction."
             truncated: false,
             metadata: Some(json!({ "present_plan": true })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }

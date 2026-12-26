@@ -379,6 +379,7 @@ impl Tool for TaskCreateTool {
             truncated: false,
             metadata: Some(json!({ "id": id.as_str() })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -499,6 +500,7 @@ impl Tool for TaskUpdateTool {
             truncated: false,
             metadata: Some(json!({ "id": id.as_str() })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -582,6 +584,7 @@ impl Tool for TaskListTool {
                 "completed": graph.completed(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }

@@ -2,7 +2,7 @@ use crate::bridge::{SessionSnapshot, SessionSummary};
 use crate::edit::Editor;
 use crate::fuzzy;
 
-use super::{AppState, format_age, now_seconds};
+use super::AppState;
 
 /// Saved sessions the driver published and the picker over them.
 #[derive(Debug, Clone, Default)]
@@ -43,48 +43,6 @@ impl AppState {
             .items
             .iter()
             .filter(|session| session.resumable && session.id != self.header.session_id)
-    }
-
-    /// The multi-line `/sessions` report, including cross-project sessions,
-    /// newest message first. The age column is the newest message, not the
-    /// session's creation time.
-    pub fn session_report(&self) -> String {
-        if self.sessions.items.is_empty() {
-            return "no saved sessions".to_owned();
-        }
-
-        let now = now_seconds();
-        // The driver publishes the authoritative order, but a filter or a
-        // manual snapshot can arrive unsorted; the report is always readable
-        // newest message first.
-        let mut sessions = self.sessions.items.iter().collect::<Vec<_>>();
-
-        sessions.sort_by(|left, right| {
-            right
-                .last_message_at
-                .cmp(&left.last_message_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-
-        sessions
-            .into_iter()
-            .map(|session| {
-                let marker = if session.id == self.header.session_id {
-                    "→ "
-                } else {
-                    "  "
-                };
-
-                format!(
-                    "{marker}{:<30}  {:<5}  {:<16}  {}",
-                    session.id,
-                    format_age(session.last_message_at, now),
-                    session.project,
-                    session.title
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     /// Rows the session picker shows: resumable sessions ranked by the filter.

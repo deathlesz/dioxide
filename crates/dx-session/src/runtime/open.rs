@@ -54,15 +54,11 @@ impl ResumeRestrictions {
                 .as_ref()
                 .is_some_and(dx_core::swarm::Swarm::is_active)
         {
-            let name = loaded
-                .swarm
-                .as_ref()
-                .map(dx_core::swarm::Swarm::name)
-                .unwrap_or("the session");
-            return Some(format!(
-                "cannot resume session with active swarm `{name}`: finish it with `/swarm finish` \
+            return Some(
+                "cannot resume session with an active swarm: finish it with `/swarm finish` \
                  in the terminal interface; this client does not resume active swarms"
-            ));
+                    .to_owned(),
+            );
         }
 
         if self.refuse_pending_input && !loaded.queued.is_empty() {
@@ -184,15 +180,9 @@ pub(crate) async fn prepare_journal(
             ) {
                 Ok(mode) => {
                     if mode != options.settings.mode {
-                        let swarm = loaded
-                            .swarm
-                            .as_ref()
-                            .map(dx_core::swarm::Swarm::name)
-                            .unwrap_or("the session");
-
                         warnings.push(format!(
                             "{}; keeping {} mode for session {id}",
-                            crate::driver::mode::lock_message(swarm),
+                            crate::driver::mode::lock_message(),
                             mode.label()
                         ));
                     }
@@ -343,6 +333,7 @@ pub(crate) async fn compose_session(
     if let Some(loaded) = loaded {
         session.nested_audit = loaded.nested_audit.clone();
         session.reasoning_history = loaded.reasoning_history.clone();
+        session.agent.resume_after_turn(loaded.last_turn);
     }
 
     Ok(session)

@@ -668,9 +668,6 @@ pub struct Settings {
     /// LiteLLM credential, from `LITELLM_API_KEY` or `/login`.
     pub litellm_api_key: Option<dx_core::Secret>,
     pub chatgpt_auth_path: Option<PathBuf>,
-    /// Dedicated backend authorization, never used for inference.
-    pub chatgpt_usage_token: Option<dx_core::Secret>,
-    pub chatgpt_account_id: Option<dx_core::Secret>,
     /// Provider a bare, unresolvable model id defaults to.
     pub mode: Mode,
     pub reasoning_effort: ReasoningEffort,
@@ -1790,6 +1787,7 @@ fn parse_layer(
                     | "agents"
                     | "tools"
                     | "swarm"
+                    | "warming"
                     | "mcp"
             ) {
                 warnings.push(format!(
@@ -1949,7 +1947,7 @@ pub fn resolve(
 
     for server in &resolved_mcp.servers {
         for variable in server.credential_variables() {
-            if crate::auth::RESERVED_CREDENTIAL_VARIABLES.contains(&variable) {
+            if crate::auth::is_reserved_credential_variable(variable) {
                 return Err(ConfigError::Invalid(format!(
                     "MCP server `{}` cannot use the provider credential variable `{variable}`",
                     server.name
@@ -1979,8 +1977,6 @@ pub fn resolve(
         openrouter_api_key: non_empty(env.get("OPENROUTER_API_KEY")).map(dx_core::Secret::new),
         opencode_go_api_key: non_empty(env.get("OPENCODE_GO_API_KEY")).map(dx_core::Secret::new),
         litellm_api_key: non_empty(env.get("LITELLM_API_KEY")).map(dx_core::Secret::new),
-        chatgpt_usage_token: non_empty(env.get("DX_CHATGPT_USAGE_TOKEN")).map(dx_core::Secret::new),
-        chatgpt_account_id: non_empty(env.get("DX_CHATGPT_ACCOUNT_ID")).map(dx_core::Secret::new),
         chatgpt_auth_path: None,
         catalog_cache_root: env
             .xdg_home("XDG_CACHE_HOME", ".cache")
@@ -2337,8 +2333,8 @@ mod tests {
                 "sk-lit-CANARY-LITELLM".to_owned(),
             ),
             (
-                "DX_CHATGPT_USAGE_TOKEN".to_owned(),
-                "tok-CANARY-USAGE".to_owned(),
+                "DX_CHATGPT_SAMPLE_TOKEN".to_owned(),
+                "tok-CANARY-SAMPLE".to_owned(),
             ),
             (
                 "DX_CHATGPT_ACCOUNT_ID".to_owned(),
@@ -2361,7 +2357,7 @@ mod tests {
             "sk-or-CANARY-OPENROUTER",
             "oc_sk-CANARY-OPENCODE",
             "sk-lit-CANARY-LITELLM",
-            "tok-CANARY-USAGE",
+            "tok-CANARY-SAMPLE",
             "acct-CANARY-ACCOUNT",
         ] {
             assert!(!rendered.contains(canary), "credential leaked: {rendered}");
@@ -2623,7 +2619,12 @@ mod tests {
 
     #[test]
     fn an_mcp_server_cannot_pass_a_provider_credential() {
-        for variable in dx_core::CREDENTIAL_VARIABLES {
+        let exact = dx_core::CREDENTIAL_VARIABLES
+            .iter()
+            .copied()
+            .chain(["DX_CHATGPT_SAMPLE_TOKEN"]);
+
+        for variable in exact {
             let fixture = Fixture::new();
             let paths = fixture.paths();
 
@@ -2640,6 +2641,33 @@ mod tests {
 
             assert!(error.to_string().contains(variable), "{variable}: {error}");
         }
+    }
+
+    #[test]
+    fn mcp_pass_env_rejects_synthetic_provider_token() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let synthetic = "DX_CHATGPT_SAMPLE_TOKEN";
+        let secret = "synthetic-secret-value";
+        let env = EnvSource::Map(BTreeMap::from([
+            ("DX_MODEL".to_owned(), "openrouter:vendor/model".to_owned()),
+            (synthetic.to_owned(), secret.to_owned()),
+        ]));
+
+        fixture.write(
+            &paths.user,
+            &format!(
+                "[provider]\nmodel = \"openrouter:vendor/model\"\n\
+                 [mcp.servers.local]\ncommand = [\"true\"]\npass_env = [\"{synthetic}\"]\n"
+            ),
+        );
+
+        let error = resolve_with(&fixture, CliOverrides::default(), &env, true)
+            .expect_err("a synthetic namespace credential must be refused");
+        let message = error.to_string();
+
+        assert!(message.contains(synthetic), "{message}");
+        assert!(!message.contains(secret), "{message}");
     }
 
     #[test]
@@ -4945,6 +4973,14 @@ mod tests {
         assert!(trusted.warming.enabled);
         assert_eq!(trusted.warming.interval, Duration::from_secs(120));
         assert_eq!(trusted.warming.duration, Duration::from_secs(1_200));
+        assert!(
+            !trusted
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unknown configuration section `warming`")),
+            "{:?}",
+            trusted.warnings
+        );
 
         // interval >= duration warns and disables warming cleanly.
         fixture.write(

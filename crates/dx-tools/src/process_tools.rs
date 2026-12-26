@@ -173,6 +173,7 @@ impl Tool for ProcessOutputTool {
             truncated: buffer_truncated || reply_truncated,
             metadata: Some(self.processes.describe(&args.process_id)?),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -233,6 +234,7 @@ impl Tool for ProcessStatusTool {
             truncated: false,
             metadata: Some(self.processes.describe(&args.process_id)?),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -300,6 +302,7 @@ impl Tool for ProcessListTool {
                     .collect::<Vec<_>>(),
             })),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -386,6 +389,7 @@ impl Tool for ProcessWaitTool {
             truncated: false,
             metadata: Some(metadata),
             images: Vec::new(),
+            facts: None,
         })
     }
 }
@@ -492,6 +496,7 @@ impl Tool for ProcessStopTool {
             truncated: false,
             metadata: Some(self.processes.describe(&args.process_id)?),
             images: Vec::new(),
+            facts: None,
         })
     }
 }

@@ -110,15 +110,25 @@ impl Fixture {
     }
 
     async fn call(&self, tool: &str, arguments: Value) -> Result<Value, String> {
+        self.call_with_context(&self.context, tool, arguments).await
+    }
+
+    async fn call_with_context(
+        &self,
+        context: &ToolContext,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
         let call = ToolCall::new("call-1", tool, arguments);
         let tool = self.registry.get(tool).expect("tool registered");
 
-        match tool.execute(&call, &self.context).await {
+        match tool.execute(&call, context).await {
             Ok(output) => Ok(json!({
                 "content": output.content,
                 "truncated": output.truncated,
                 "metadata": output.metadata,
                 "images": output.images,
+                "facts": output.facts,
             })),
             Err(error) => Err(error.to_string()),
         }
@@ -126,6 +136,12 @@ impl Fixture {
 
     async fn ok(&self, tool: &str, arguments: Value) -> Value {
         self.call(tool, arguments)
+            .await
+            .unwrap_or_else(|error| panic!("{tool} failed: {error}"))
+    }
+
+    async fn ok_with_context(&self, context: &ToolContext, tool: &str, arguments: Value) -> Value {
+        self.call_with_context(context, tool, arguments)
             .await
             .unwrap_or_else(|error| panic!("{tool} failed: {error}"))
     }
@@ -1608,6 +1624,10 @@ async fn bash_inherits_path_and_reports_exit_codes() {
     let path = fixture.ok("bash", json!({ "command": "echo $PATH" })).await;
 
     assert!(content(&path).contains('/'));
+    let facts = display_facts(&path);
+    let shell = facts.shell.expect("shell facts");
+    assert_eq!(shell.exit_code, Some(0));
+    assert!(shell.succeeded());
 
     let failure = fixture
         .ok("bash", json!({ "command": "echo boom >&2; exit 7" }))
@@ -1620,6 +1640,11 @@ async fn bash_inherits_path_and_reports_exit_codes() {
     );
     assert!(content(&failure).contains("boom"));
     assert_eq!(failure["metadata"]["exit_code"], json!(7));
+    let facts = display_facts(&failure);
+    let shell = facts.shell.expect("shell facts");
+    assert_eq!(shell.exit_code, Some(7));
+    assert!(shell.failed());
+    assert!(!shell.succeeded());
 }
 
 #[tokio::test]
@@ -1754,6 +1779,29 @@ async fn bash_times_out_and_terminates_the_command() {
 
     assert_eq!(output["metadata"]["timed_out"], json!(true));
     assert!(content(&output).contains("[timed out after"));
+    let facts = display_facts(&output);
+    let shell = facts.shell.expect("shell facts");
+    assert!(shell.timed_out);
+    assert!(shell.failed());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_signal_outcome_is_reported_as_typed_facts() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .ok("bash", json!({ "command": "kill -TERM $$" }))
+        .await;
+
+    assert!(
+        content(&output).contains("[terminated by signal 15"),
+        "{}",
+        content(&output)
+    );
+    let facts = display_facts(&output);
+    let shell = facts.shell.expect("shell facts");
+    assert_eq!(shell.signal, Some(15));
+    assert!(shell.failed());
 }
 
 #[tokio::test]
@@ -3307,4 +3355,456 @@ async fn five_questions_are_rejected() {
         .await;
 
     assert!(error.contains("one to four"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
+// Task 09: safe display facts and path identity
+// ---------------------------------------------------------------------------
+
+fn display_facts(value: &Value) -> dx_core::tool::ToolDisplayFacts {
+    serde_json::from_value(value["facts"].clone()).expect("tool display facts")
+}
+
+fn returned_range(file: &dx_core::tool::FileFacts) -> (u32, u32) {
+    let range = file.read_range.expect("read range");
+
+    (range.first_line, range.last_line)
+}
+
+#[tokio::test]
+async fn tool_line_facts_from_actual_output() {
+    let fixture = Fixture::new();
+
+    // Through EOF: a full 342-line file reports its actual returned range.
+    let full = (1..=342)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fixture.write("src/full.txt", &full);
+
+    let output = fixture
+        .ok("read_file", json!({ "path": "src/full.txt" }))
+        .await;
+    let facts = display_facts(&output);
+
+    assert_eq!(facts.files.len(), 1);
+    assert_eq!(facts.files[0].path, "src/full.txt");
+    assert_eq!(returned_range(&facts.files[0]), (1, 342));
+    let workdir = facts.workdir.expect("workdir token");
+    let root = fixture.dir.path().to_string_lossy();
+    assert!(!workdir.contains(root.as_ref()), "{workdir}");
+    assert!(!facts.files[0].identity.contains(root.as_ref()));
+    assert!(!facts.files[0].path.contains(root.as_ref()));
+
+    // An explicit range returns exactly the lines shown, one-based inclusive.
+    let output = fixture
+        .ok(
+            "read_file",
+            json!({ "path": "src/full.txt", "start_line": 120, "end_line": 184 }),
+        )
+        .await;
+    let facts = display_facts(&output);
+    let range = facts.files[0].read_range.expect("range");
+    assert_eq!((range.first_line, range.last_line), (120, 184));
+
+    // One line, no final newline, CRLF, and empty files.
+    fixture.write("one.txt", "only\n");
+    let facts = display_facts(&fixture.ok("read_file", json!({ "path": "one.txt" })).await);
+    assert_eq!(returned_range(&facts.files[0]), (1, 1));
+
+    fixture.write("no-final.txt", "a\nb");
+    let facts = display_facts(
+        &fixture
+            .ok("read_file", json!({ "path": "no-final.txt" }))
+            .await,
+    );
+    assert_eq!(returned_range(&facts.files[0]), (1, 2));
+
+    fixture.write("crlf.txt", "a\r\nb\r\n");
+    let facts = display_facts(&fixture.ok("read_file", json!({ "path": "crlf.txt" })).await);
+    assert_eq!(returned_range(&facts.files[0]), (1, 2));
+    assert_eq!(
+        fixture.ok("read_file", json!({ "path": "crlf.txt" })).await["metadata"]["line_endings"],
+        json!("CRLF")
+    );
+
+    fixture.write("empty.txt", "");
+    let output = fixture
+        .ok("read_file", json!({ "path": "empty.txt" }))
+        .await;
+    let facts = display_facts(&output);
+    assert_eq!(facts.files[0].path, "empty.txt");
+    assert_eq!(facts.files[0].read_range, None, "never an invented :1-0");
+    assert_eq!(output["truncated"], json!(false));
+
+    // Bounded output clamps to returned lines, not the requested limit.
+    let many = (1..=2500)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fixture.write("many.txt", &many);
+    let output = fixture.ok("read_file", json!({ "path": "many.txt" })).await;
+    assert_eq!(output["truncated"], json!(true));
+    let facts = display_facts(&output);
+    assert_eq!(returned_range(&facts.files[0]), (1, 2000));
+
+    let small = Fixture::with_capacity(1024);
+    small.write("many.txt", &many);
+    let output = small.ok("read_file", json!({ "path": "many.txt" })).await;
+    let facts = display_facts(&output);
+    let (first, last) = returned_range(&facts.files[0]);
+    let returned = output["metadata"]["lines_returned"]
+        .as_u64()
+        .expect("lines_returned");
+    assert_eq!(first, 1);
+    assert_eq!(u64::from(last), returned, "range matches represented lines");
+    assert!(returned < 2500);
+
+    let bytes = fixture
+        .ok("read_file", json!({ "path": "many.txt", "byte_offset": 0 }))
+        .await;
+    let facts = display_facts(&bytes);
+    assert_eq!(facts.files[0].path, "many.txt");
+    assert_eq!(facts.files[0].read_range, None);
+
+    // Image reads carry the affected path, no line range or line counts.
+    std::fs::write(fixture.path("shot.png"), png(8, 8)).expect("write png");
+    let output = fixture.ok("read_file", json!({ "path": "shot.png" })).await;
+    assert_eq!(output["metadata"]["image"], json!(true));
+    let facts = display_facts(&output);
+    assert_eq!(facts.files.len(), 1);
+    assert_eq!(facts.files[0].path, "shot.png");
+    assert_eq!(facts.files[0].read_range, None);
+    assert_eq!(facts.files[0].written_lines, None);
+
+    // Writes count logical lines; a trailing newline is not an extra blank line.
+    for (name, contents) in [("trailing.txt", "a\nb\nc\n"), ("plain.txt", "a\nb\nc")] {
+        let output = fixture
+            .ok("write_file", json!({ "path": name, "content": contents }))
+            .await;
+        let facts = display_facts(&output);
+        assert_eq!(facts.files.len(), 1);
+        assert_eq!(facts.files[0].path, name);
+        assert_eq!(facts.files[0].written_lines, Some(3));
+        assert_eq!(facts.files[0].additions, None);
+        assert_eq!(facts.files[0].deletions, None);
+    }
+
+    // Edits report actual line additions and deletions from the structured diff.
+    let old = "-old one\n+old two\n-old three\n+old four\n";
+    let new = (1..=12)
+        .map(|line| format!("+new line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fixture.write("mod.rs", &format!("head\n{old}tail\n"));
+    let output = fixture
+        .ok(
+            "edit_file",
+            json!({
+                "path": "mod.rs",
+                "edits": [{ "old_text": old, "new_text": new }]
+            }),
+        )
+        .await;
+    let facts = display_facts(&output);
+    assert_eq!(facts.files.len(), 1);
+    assert_eq!(facts.files[0].path, "mod.rs");
+    assert_eq!(facts.files[0].additions, Some(12));
+    assert_eq!(facts.files[0].deletions, Some(4));
+
+    // A multi-file patch reports every affected path with its own counts.
+    fixture.write("a.txt", "alpha\n");
+    fixture.write("b.txt", "beta\n");
+    let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-alpha\n+ALPHA\n\
+                 --- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-beta\n+BETA\n";
+    let output = fixture.ok("apply_patch", json!({ "patch": patch })).await;
+    let facts = display_facts(&output);
+    assert_eq!(facts.files.len(), 2);
+    let paths = facts
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(paths, ["a.txt", "b.txt"], "no fake single filename");
+    for file in &facts.files {
+        assert_eq!(file.additions, Some(1), "{file:?}");
+        assert_eq!(file.deletions, Some(1), "{file:?}");
+    }
+
+    // Missing facts stay optional: failures error without output, and a tool
+    // with no file facts returns none.
+    let error = fixture
+        .fail("read_file", json!({ "path": "missing.txt" }))
+        .await;
+    assert!(error.contains("does not exist"), "{error}");
+    let other = fixture.ok("process_list", json!({})).await;
+    assert!(other["facts"].is_null(), "no fabricated facts: {other}");
+}
+
+#[tokio::test]
+async fn small_read_limit_clamps_range_to_complete_lines() {
+    let fixture = Fixture::with_capacity(64);
+    fixture.write("lines.txt", &"aaaa\n".repeat(10));
+
+    let output = fixture
+        .ok("read_file", json!({ "path": "lines.txt" }))
+        .await;
+    let text = content(&output);
+
+    assert!(text.len() <= 64, "{} bytes", text.len());
+    assert_eq!(output["truncated"], json!(true));
+    assert!(
+        text.contains("(truncated to fit the output limit)"),
+        "truncation indicator lost: {text}"
+    );
+
+    let facts = display_facts(&output);
+    let (first, last) = returned_range(&facts.files[0]);
+    let complete = text.lines().take_while(|line| *line == "aaaa").count();
+    assert_eq!(first, 1);
+    assert_eq!(
+        complete, last as usize,
+        "range must count only complete rendered lines: {text:?}"
+    );
+    assert_eq!(
+        u64::from(last),
+        output["metadata"]["lines_returned"]
+            .as_u64()
+            .expect("lines_returned"),
+        "metadata and facts agree on represented lines"
+    );
+    assert!(complete >= 1, "some complete line should fit: {text:?}");
+}
+
+#[tokio::test]
+async fn small_byte_offset_limit_keeps_capacity() {
+    for (capacity, contents) in [(37, "0123456789"), (64, &"b".repeat(30))] {
+        let fixture = Fixture::with_capacity(capacity);
+        fixture.write("bytes.txt", contents);
+
+        let output = fixture
+            .ok(
+                "read_file",
+                json!({ "path": "bytes.txt", "byte_offset": 0 }),
+            )
+            .await;
+
+        assert_eq!(
+            content(&output),
+            contents,
+            "byte mode capacity shrank at limit {capacity}"
+        );
+        assert_eq!(output["truncated"], json!(false));
+        assert_eq!(output["metadata"]["bytes_returned"], json!(contents.len()));
+        assert_eq!(output["metadata"]["next_byte_offset"], Value::Null);
+        let facts = display_facts(&output);
+        assert_eq!(facts.files[0].path, "bytes.txt");
+        assert_eq!(facts.files[0].read_range, None);
+    }
+}
+
+fn write_path(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create parents");
+    }
+
+    std::fs::write(path, contents).expect("write fixture file");
+}
+
+#[tokio::test]
+async fn tool_path_identity_and_relative_display() {
+    let fixture = Fixture::new();
+    let root = fixture.dir.path();
+    let worktree_a = root.join("worktree-a");
+    let worktree_b = root.join("worktree-b");
+    let home = root.join("home");
+    let external = root.join("external");
+
+    write_path(&worktree_a.join("src/lib.rs"), "fn lib() {}\n");
+    write_path(&worktree_b.join("src/lib.rs"), "fn lib() {}\n");
+    let lines = (1..=184)
+        .map(|line| format!("line {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_path(&worktree_a.join("src/lines.txt"), &lines);
+    write_path(&home.join("notes.txt"), "private notes\n");
+    write_path(&external.join("outside.txt"), "outside\n");
+
+    let mut a = fixture.context.clone();
+    a.set_working_tree(worktree_a.clone(), worktree_a.clone());
+    a.home_dir = Some(home.clone());
+    let mut b = fixture.context.clone();
+    b.set_working_tree(worktree_b.clone(), worktree_b.clone());
+    b.home_dir = Some(home.clone());
+
+    // Equivalent relative and absolute spellings in one worktree normalize to
+    // the same display name and identity.
+    let relative = fixture
+        .ok_with_context(&a, "read_file", json!({ "path": "src/lib.rs" }))
+        .await;
+    let absolute = fixture
+        .ok_with_context(
+            &a,
+            "read_file",
+            json!({ "path": worktree_a.join("src/lib.rs").display().to_string() }),
+        )
+        .await;
+    let dotted = fixture
+        .ok_with_context(&a, "read_file", json!({ "path": "./src/lib.rs" }))
+        .await;
+    let relative = display_facts(&relative);
+    let absolute = display_facts(&absolute);
+    let dotted = display_facts(&dotted);
+    assert_eq!(relative.files[0].path, "src/lib.rs");
+    assert_eq!(absolute.files[0].path, "src/lib.rs");
+    assert_eq!(dotted.files[0].path, "src/lib.rs");
+    assert_eq!(relative.files[0].identity, absolute.files[0].identity);
+    assert_eq!(relative.files[0].identity, dotted.files[0].identity);
+
+    // Root, shared-member and isolated-worktree contexts agree on the token
+    // whenever their launch directory matches.
+    assert_eq!(relative.workdir.as_deref(), Some(a.workdir.as_str()));
+    assert_eq!(a.workdir, dx_core::tool::workdir_identity(&worktree_a));
+    let fresh_root = ToolContext::new(worktree_a.clone(), worktree_a.clone());
+    assert_eq!(fresh_root.workdir, a.workdir);
+    assert_eq!(fresh_root.clone().workdir, fresh_root.workdir);
+
+    // A view-supplied working-directory identity is honored even when it
+    // differs from the launch directory's digest.
+    let mut custom = a.clone();
+    custom.workdir = "view-custom".to_owned();
+    let custom = display_facts(
+        &fixture
+            .ok_with_context(&custom, "read_file", json!({ "path": "src/lib.rs" }))
+            .await,
+    );
+    assert_eq!(custom.workdir.as_deref(), Some("view-custom"));
+    assert_eq!(custom.files[0].path, "src/lib.rs");
+    assert_eq!(custom.files[0].identity, "view-custom:src/lib.rs");
+    assert_ne!(custom.files[0].identity, relative.files[0].identity);
+
+    // An empty view identity falls back to the launch directory digest.
+    let mut fallback = a.clone();
+    fallback.workdir.clear();
+    let fallback = display_facts(
+        &fixture
+            .ok_with_context(&fallback, "read_file", json!({ "path": "src/lib.rs" }))
+            .await,
+    );
+    assert_eq!(
+        fallback.workdir.as_deref(),
+        Some(dx_core::tool::workdir_identity(&worktree_a).as_str())
+    );
+    assert_eq!(fallback.files[0].identity, relative.files[0].identity);
+
+    // The exact returned range for 120..184 is part of the same identity path.
+    let ranged = fixture
+        .ok_with_context(
+            &a,
+            "read_file",
+            json!({ "path": "src/lines.txt", "start_line": 120, "end_line": 184 }),
+        )
+        .await;
+    let ranged = display_facts(&ranged);
+    assert_eq!(ranged.files[0].path, "src/lines.txt");
+    let range = ranged.files[0].read_range.expect("range");
+    assert_eq!((range.first_line, range.last_line), (120, 184));
+
+    // A different member worktree has the same relative display name but its
+    // own identity and working-directory token.
+    let other = fixture
+        .ok_with_context(&b, "read_file", json!({ "path": "src/lib.rs" }))
+        .await;
+    let other = display_facts(&other);
+    assert_eq!(other.files[0].path, "src/lib.rs");
+    assert_ne!(relative.files[0].identity, other.files[0].identity);
+    assert_ne!(relative.workdir, other.workdir);
+
+    // Paths under the user's home use the safe `~/` form and never journal the
+    // absolute home root.
+    let notes = fixture
+        .ok_with_context(
+            &a,
+            "read_file",
+            json!({ "path": home.join("notes.txt").display().to_string() }),
+        )
+        .await;
+    let notes = display_facts(&notes);
+    assert_eq!(notes.files[0].path, "~/notes.txt");
+    assert!(notes.files[0].identity.starts_with("home:"));
+    let home_text = home.to_string_lossy();
+    assert!(!notes.files[0].path.contains(home_text.as_ref()));
+    assert!(!notes.files[0].identity.contains(home_text.as_ref()));
+
+    // A path outside the worktree and home keeps the absolute fallback.
+    let outside_path = external.join("outside.txt");
+    let outside = fixture
+        .ok_with_context(
+            &a,
+            "read_file",
+            json!({ "path": outside_path.display().to_string() }),
+        )
+        .await;
+    let outside = display_facts(&outside);
+    assert_eq!(outside.files[0].path, outside_path.display().to_string());
+    assert!(outside.files[0].identity.starts_with("abs:"));
+    assert!(!outside.files[0].path.starts_with('~'));
+
+    // A file under the project root but outside the launch directory uses a
+    // safe lexical `../` name when it is also outside the user's home.
+    let project_outside_home = root.join("outside-project");
+    let project_sub = project_outside_home.join("sub");
+    write_path(&project_outside_home.join("src/lib.rs"), "fn lib() {}\n");
+    let mut project_view = a.clone();
+    project_view.set_working_tree(project_outside_home.clone(), project_sub.clone());
+    let project_only = fixture
+        .ok_with_context(
+            &project_view,
+            "read_file",
+            json!({ "path": project_outside_home.join("src/lib.rs").display().to_string() }),
+        )
+        .await;
+    let project_only = display_facts(&project_only);
+    assert_eq!(project_only.files[0].path, "../src/lib.rs");
+    assert_eq!(
+        project_only.workdir.as_deref(),
+        Some(project_view.workdir.as_str())
+    );
+    assert_eq!(
+        project_only.files[0].identity,
+        format!("{}:../src/lib.rs", project_view.workdir)
+    );
+    assert!(
+        !project_only.files[0]
+            .path
+            .contains(root.to_string_lossy().as_ref())
+    );
+
+    // When the project root is under home, home precedence still shows `~/...`
+    // rather than walking up to the project root.
+    let home_project = home.join("project");
+    let home_sub = home_project.join("sub");
+    write_path(&home_project.join("src/lib.rs"), "fn lib() {}\n");
+    let mut home_project_view = a.clone();
+    home_project_view.set_working_tree(home_project.clone(), home_sub.clone());
+    let home_only = fixture
+        .ok_with_context(
+            &home_project_view,
+            "read_file",
+            json!({ "path": home_project.join("src/lib.rs").display().to_string() }),
+        )
+        .await;
+    let home_only = display_facts(&home_only);
+    assert_eq!(
+        home_only.files[0].path, "~/project/src/lib.rs",
+        "home precedence beats the project-root relative branch"
+    );
+    assert_eq!(home_only.files[0].identity, "home:project/src/lib.rs");
+    let home_text = home.to_string_lossy();
+    assert!(!home_only.files[0].path.contains(home_text.as_ref()));
+    assert!(!home_only.files[0].identity.contains(home_text.as_ref()));
 }

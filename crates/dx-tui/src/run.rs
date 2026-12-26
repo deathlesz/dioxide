@@ -10,6 +10,7 @@ use crate::clipboard::{CopyCoordinator, TextClipboard};
 use crate::input::{EventReader, InputClosed};
 use crate::notify::{Attention, Notifier, SystemNotifier};
 use crate::question::{PendingQuestion, QuestionProgress};
+use crate::session::BrowserOpener;
 use crate::state::{AppState, Header};
 use crate::terminal::TerminalGuard;
 use crate::ui::{TranscriptLayout, render};
@@ -25,7 +26,7 @@ use self::attention::{absorb_one, drain_events};
 use self::commands::apply_skill_snapshot;
 use self::copy::finish_copy;
 use self::keys::handle_key;
-use self::mouse::handle_mouse;
+use self::mouse::handle_mouse_with_commands;
 
 /// The event drain, exposed for the render benchmark so it can measure the path
 /// the run loop uses instead of a copy of it.
@@ -149,6 +150,19 @@ pub async fn run_with_services(
     notifier: std::sync::Arc<dyn Notifier>,
     driver: oneshot::Receiver<DriverEnd>,
 ) -> Result<(), TuiError> {
+    let browser = std::sync::Arc::new(crate::session::SystemBrowser);
+    run_with_services_and_browser(config, bridge, clipboard, notifier, browser, driver).await
+}
+
+/// Run the interface with a specific browser opener, for tests.
+async fn run_with_services_and_browser(
+    config: TuiConfig,
+    bridge: TuiBridge,
+    clipboard: std::sync::Arc<dyn TextClipboard>,
+    notifier: std::sync::Arc<dyn Notifier>,
+    browser: std::sync::Arc<dyn BrowserOpener>,
+    driver: oneshot::Receiver<DriverEnd>,
+) -> Result<(), TuiError> {
     let mut terminal = TerminalGuard::enter(config.mouse)?;
     let mut layout = TranscriptLayout::default();
 
@@ -162,6 +176,7 @@ pub async fn run_with_services(
         Services {
             clipboard,
             notifier,
+            browser,
         },
         driver,
         layout,
@@ -171,11 +186,12 @@ pub async fn run_with_services(
     .await
 }
 
-/// The out-of-process work the interface delegates: copying text and raising
-/// notifications.
+/// The out-of-process work the interface delegates: copying text, raising
+/// notifications and opening trusted sign-in links.
 struct Services {
     clipboard: std::sync::Arc<dyn TextClipboard>,
     notifier: std::sync::Arc<dyn Notifier>,
+    browser: std::sync::Arc<dyn BrowserOpener>,
 }
 
 /// The drawing surface the run loop owns.
@@ -263,6 +279,7 @@ async fn run_interface<S: Screen>(
     mut input: EventReader,
     screen: &mut S,
 ) -> Result<(), TuiError> {
+    let browser = services.browser;
     let mut attention = Attention::new(services.notifier);
     let mut state = AppState::new(config.header);
     state.usage = config.usage;
@@ -376,8 +393,10 @@ async fn run_interface<S: Screen>(
             }
         }
 
+        flush_login_browser_request(&mut state, &browser);
+
         if bridge.command_tx.take_refusal() {
-            state.set_status("input queue full; command refused".to_owned());
+            state.refuse("input queue full; command refused");
             dirty = true;
             urgent = true;
         }
@@ -487,6 +506,7 @@ async fn run_interface<S: Screen>(
                                 urgent = true;
                             }
                         }
+                        flush_login_browser_request(&mut state, &browser);
                     }
                     None => failure = Some(TuiError::InputClosed),
                 }
@@ -542,12 +562,14 @@ async fn run_interface<S: Screen>(
                 dirty = true;
             }
             () = watch_changed(&mut bridge.chatgpt_login_rx) => {
-                let url = bridge.chatgpt_login_rx.borrow_and_update().clone();
-                if let Some(modal) = state.login.modal.as_mut().filter(|modal| modal.api_key_provider.is_none()) {
-                    if url.is_some() { modal.authorization_url = url; }
-                    else { state.login.modal = None; }
+                let update = bridge.chatgpt_login_rx.borrow_and_update().clone();
+                if let Some(snapshot) = update {
+                    let applied = state.apply_chatgpt_login(snapshot);
+                    if let Some(url) = applied.open_browser {
+                        spawn_browser_open(&browser, url);
+                    }
+                    dirty |= applied.changed;
                 }
-                dirty = true;
             }
             Some(reply) = bridge.process_detail_rx.recv() => {
                 state.apply_process_reply(reply);
@@ -632,6 +654,22 @@ async fn run_interface<S: Screen>(
             Some(code) => Err(TuiError::Terminated(code)),
             None => Ok(()),
         },
+    }
+}
+
+/// Open a sign-in link without blocking or surfacing an automatic failure: the
+/// same URL stays on screen with the explicit Ctrl+O retry.
+fn spawn_browser_open(browser: &std::sync::Arc<dyn BrowserOpener>, url: dx_core::Secret) {
+    let browser = std::sync::Arc::clone(browser);
+    tokio::spawn(async move {
+        let _ = browser.open(url.expose()).await;
+    });
+}
+
+/// Open the current link once for an explicit Ctrl+O request.
+fn flush_login_browser_request(state: &mut AppState, browser: &std::sync::Arc<dyn BrowserOpener>) {
+    if let Some((_generation, url)) = state.take_login_browser_request() {
+        spawn_browser_open(browser, url);
     }
 }
 
@@ -737,11 +775,16 @@ fn handle_input_event(
             Handled::Redraw
         }
         Event::Mouse(mouse) if state.login.modal.is_none() && state.login.picker.is_none() => {
-            handle_mouse(state, mouse, layout, &mut |text| {
+            handle_mouse_with_commands(state, mouse, layout, command_tx, &mut |text| {
                 copies.enqueue(text);
             });
 
             Handled::Redraw
+        }
+        Event::Mouse(_) => {
+            state.active_transcript_mut().cancel_row_press();
+
+            Handled::Ignored
         }
         Event::Resize(_, _) => Handled::Resize,
         _ => Handled::Ignored,
@@ -1030,6 +1073,9 @@ mod test_support {
     pub(crate) fn load_skills(state: &mut AppState, skills: Vec<SkillView>) {
         state.apply_skills(SkillsSnapshot {
             loaded: true,
+            epoch: state.session_epoch(),
+            target: None,
+            generation: 1,
             skills,
         });
     }
@@ -1109,6 +1155,15 @@ mod tests {
     use crate::notify::RecordingNotifier;
     use crate::state::UsageTotals;
 
+    struct NeverOpensBrowser;
+
+    #[async_trait::async_trait]
+    impl crate::session::BrowserOpener for NeverOpensBrowser {
+        async fn open(&self, _url: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A screen that records frames instead of drawing them, so the loop can be
     /// driven without a terminal.
     #[derive(Default)]
@@ -1135,6 +1190,7 @@ mod tests {
             group: None,
             role: "worker".to_owned(),
             model: "vendor/model".to_owned(),
+            context_limit: None,
             turns: 1,
             queued: false,
             status,
@@ -1414,6 +1470,7 @@ mod tests {
             Services {
                 clipboard: std::sync::Arc::new(NeverCopiesClipboard),
                 notifier: std::sync::Arc::new(RecordingNotifier::default()),
+                browser: std::sync::Arc::new(NeverOpensBrowser),
             },
             driver,
             TranscriptLayout::default(),
@@ -1651,6 +1708,9 @@ mod tests {
             call_id: None,
             running: false,
             delivery_id: None,
+            identity: dx_core::event::HistoryIdentity::default(),
+            facts: None,
+            skill: None,
         }
     }
 
@@ -1687,6 +1747,7 @@ mod tests {
         let services = Services {
             clipboard: std::sync::Arc::new(NeverCopiesClipboard),
             notifier: std::sync::Arc::new(RecordingNotifier::default()),
+            browser: std::sync::Arc::new(NeverOpensBrowser),
         };
         let task = tokio::spawn(async move {
             let mut screen = PromptCountScreen { prompts: prompt_tx };
@@ -1783,5 +1844,425 @@ mod tests {
 
         let _ = driver_tx.send(DriverEnd::Finished);
         let _ = task.await;
+    }
+    struct RecordingBrowser {
+        opened: std::sync::Mutex<Vec<String>>,
+        fail_first: std::sync::atomic::AtomicBool,
+        notify: tokio::sync::Notify,
+    }
+
+    impl RecordingBrowser {
+        fn new(fail_first: bool) -> Self {
+            Self {
+                opened: std::sync::Mutex::new(Vec::new()),
+                fail_first: std::sync::atomic::AtomicBool::new(fail_first),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn opened(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::session::BrowserOpener for RecordingBrowser {
+        async fn open(&self, url: &str) -> std::io::Result<()> {
+            self.opened.lock().unwrap().push(url.to_owned());
+            self.notify.notify_waiters();
+            if self
+                .fail_first
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(std::io::Error::other("no browser available"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct LoginProbe {
+        modal_open: bool,
+        modal_url: Option<String>,
+        modal_buffer_len: usize,
+        picker_open: bool,
+        info: Vec<String>,
+        input: String,
+    }
+
+    struct LoginProbingScreen {
+        tx: mpsc::UnboundedSender<LoginProbe>,
+    }
+
+    impl Screen for LoginProbingScreen {
+        fn draw(
+            &mut self,
+            state: &mut AppState,
+            _layout: &mut TranscriptLayout,
+        ) -> std::io::Result<()> {
+            let info = state
+                .transcript
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    crate::state::Entry::Info(text) | crate::state::Entry::Error(text) => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let _ = self.tx.send(LoginProbe {
+                modal_open: state.login.modal.is_some(),
+                modal_url: state
+                    .login
+                    .modal
+                    .as_ref()
+                    .and_then(|modal| modal.authorization_url.as_ref())
+                    .map(|url| url.expose().to_owned()),
+                modal_buffer_len: state
+                    .login
+                    .modal
+                    .as_ref()
+                    .map_or(0, |modal| modal.buffer.expose().len()),
+                picker_open: state.login.picker.is_some(),
+                info,
+                input: state.input(),
+            });
+
+            Ok(())
+        }
+    }
+
+    struct RunningInterface {
+        input_tx: mpsc::UnboundedSender<Event>,
+        probes: mpsc::UnboundedReceiver<LoginProbe>,
+        endpoints: crate::bridge::TuiEndpoints,
+        driver_tx: oneshot::Sender<DriverEnd>,
+        task: tokio::task::JoinHandle<Result<(), TuiError>>,
+    }
+
+    fn spawn_probing_interface(
+        browser: std::sync::Arc<dyn crate::session::BrowserOpener>,
+    ) -> RunningInterface {
+        let (bridge, endpoints) = crate::bridge::bridge();
+        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (driver_tx, driver_rx) = oneshot::channel();
+        let (probe_tx, probes) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut screen = LoginProbingScreen { tx: probe_tx };
+            run_interface(
+                interface_config(),
+                bridge,
+                Services {
+                    clipboard: std::sync::Arc::new(NeverCopiesClipboard),
+                    notifier: std::sync::Arc::new(RecordingNotifier::default()),
+                    browser,
+                },
+                driver_rx,
+                TranscriptLayout::default(),
+                crate::input::EventReader::from_channel(input_rx),
+                &mut screen,
+            )
+            .await
+        });
+
+        RunningInterface {
+            input_tx,
+            probes,
+            endpoints,
+            driver_tx,
+            task,
+        }
+    }
+
+    fn send_key(
+        tx: &mpsc::UnboundedSender<Event>,
+        code: ratatui::crossterm::event::KeyCode,
+        mods: ratatui::crossterm::event::KeyModifiers,
+    ) {
+        tx.send(Event::Key(ratatui::crossterm::event::KeyEvent::new(
+            code, mods,
+        )))
+        .unwrap();
+    }
+
+    fn send_text(tx: &mpsc::UnboundedSender<Event>, text: &str) {
+        for ch in text.chars() {
+            send_key(
+                tx,
+                ratatui::crossterm::event::KeyCode::Char(ch),
+                ratatui::crossterm::event::KeyModifiers::NONE,
+            );
+        }
+    }
+
+    async fn wait_login_probe(
+        probes: &mut mpsc::UnboundedReceiver<LoginProbe>,
+        mut matches: impl FnMut(&LoginProbe) -> bool,
+    ) -> LoginProbe {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let probe = probes.recv().await.expect("probe channel stays open");
+                if matches(&probe) {
+                    return probe;
+                }
+            }
+        })
+        .await
+        .expect("expected interface state")
+    }
+
+    async fn wait_browser_opens(browser: &RecordingBrowser, count: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if browser.opened().len() >= count {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("browser opener called");
+    }
+
+    async fn start_chatgpt_login(run: &mut RunningInterface) -> u64 {
+        use crate::bridge::TuiCommand;
+
+        send_text(&run.input_tx, "/login chatgpt");
+        send_key(
+            &run.input_tx,
+            ratatui::crossterm::event::KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::NONE,
+        );
+        match next_ui_command(&mut run.endpoints.command_rx).await {
+            TuiCommand::ChatGptLogin { generation } => generation,
+            other => panic!("expected ChatGptLogin, got {other:?}"),
+        }
+    }
+
+    fn login_update(
+        generation: u64,
+        update: crate::bridge::ChatGptLoginUpdate,
+    ) -> crate::bridge::ChatGptLoginSnapshot {
+        crate::bridge::ChatGptLoginSnapshot {
+            attempt: crate::bridge::ChatGptLoginAttempt {
+                epoch: 1,
+                generation,
+            },
+            update,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_login_update_opens_only_current_attempt_once() {
+        use crate::bridge::{ChatGptLoginUpdate, TuiCommand, UiEvent};
+        use dx_core::event::AgentEvent;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+        let browser = std::sync::Arc::new(RecordingBrowser::new(false));
+        let trait_browser: std::sync::Arc<dyn crate::session::BrowserOpener> = browser.clone();
+        let mut run = spawn_probing_interface(trait_browser);
+
+        let generation_a = start_chatgpt_login(&mut run).await;
+        send_key(&run.input_tx, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(matches!(
+            next_ui_command(&mut run.endpoints.command_rx).await,
+            TuiCommand::ChatGptCancel { generation } if generation == generation_a
+        ));
+        let generation_b = start_chatgpt_login(&mut run).await;
+        assert!(generation_b > generation_a);
+
+        let url_a = "https://auth.example/attempt-a".to_owned();
+        let url_b = "https://auth.example/attempt-b".to_owned();
+        // Coalesced updates: A's link, A's cancellation and B's link sent
+        // before the watch consumer runs must leave only B opening.
+        run.endpoints
+            .chatgpt_login_tx
+            .send(Some(login_update(
+                generation_a,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url_a.clone())),
+            )))
+            .unwrap();
+        run.endpoints
+            .chatgpt_login_tx
+            .send(Some(login_update(
+                generation_a,
+                ChatGptLoginUpdate::Cancelled,
+            )))
+            .unwrap();
+        run.endpoints
+            .chatgpt_login_tx
+            .send(Some(login_update(
+                generation_b,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url_b.clone())),
+            )))
+            .unwrap();
+        wait_browser_opens(&browser, 1).await;
+        let _probe = wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_open && probe.modal_url.as_deref() == Some(url_b.as_str())
+        })
+        .await;
+        assert_eq!(browser.opened(), vec![url_b.clone()]);
+
+        // Duplicate B updates, stale A link/result and redraws must neither
+        // reopen B nor close it. Yielding after each send lets the single
+        // current-thread event loop apply each watch snapshot before the next.
+        let stale_updates = [
+            login_update(
+                generation_b,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url_b.clone())),
+            ),
+            login_update(
+                generation_b,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url_b.clone())),
+            ),
+            login_update(
+                generation_a,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url_a)),
+            ),
+            login_update(generation_a, ChatGptLoginUpdate::Result),
+        ];
+        for update in stale_updates {
+            run.endpoints.chatgpt_login_tx.send(Some(update)).unwrap();
+            tokio::task::yield_now().await;
+        }
+        while run.probes.try_recv().is_ok() {}
+        for _ in 0..3 {
+            run.input_tx.send(Event::Resize(80, 24)).unwrap();
+        }
+        let probe = wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_open && probe.modal_url.as_deref() == Some(url_b.as_str())
+        })
+        .await;
+        assert!(probe.modal_open);
+        assert_eq!(browser.opened(), vec![url_b.clone()]);
+
+        // A real credential failure is not suppressed.
+        let real_error = "ChatGPT sign-in was denied; approve ChatGPT plan use to connect";
+        run.endpoints
+            .event_tx
+            .send(UiEvent::Agent(AgentEvent::Warning {
+                message: real_error.to_owned(),
+            }))
+            .await
+            .unwrap();
+        wait_login_probe(&mut run.probes, |probe| {
+            probe
+                .info
+                .iter()
+                .any(|message| message.contains(real_error))
+        })
+        .await;
+
+        let _ = run.driver_tx.send(DriverEnd::Finished);
+        let _ = run.task.await;
+    }
+
+    #[tokio::test]
+    async fn stale_login_opener_failure_keeps_url_and_ctrl_o_retry() {
+        use crate::bridge::ChatGptLoginUpdate;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+        let browser = std::sync::Arc::new(RecordingBrowser::new(true));
+        let trait_browser: std::sync::Arc<dyn crate::session::BrowserOpener> = browser.clone();
+        let mut run = spawn_probing_interface(trait_browser);
+        let generation = start_chatgpt_login(&mut run).await;
+        let url = "https://auth.example/retry".to_owned();
+        run.endpoints
+            .chatgpt_login_tx
+            .send(Some(login_update(
+                generation,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url.clone())),
+            )))
+            .unwrap();
+        wait_browser_opens(&browser, 1).await;
+        let probe = wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_open && probe.modal_url.as_deref() == Some(url.as_str())
+        })
+        .await;
+        assert!(
+            probe.info.iter().all(|message| {
+                !message.to_ascii_lowercase().contains("browser")
+                    && !message.to_ascii_lowercase().contains("window")
+            }),
+            "auto-open failure must be silent: {:?}",
+            probe.info
+        );
+
+        // Ctrl+O retries manually with the same URL, exactly once per press.
+        send_key(&run.input_tx, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        wait_browser_opens(&browser, 2).await;
+        while run.probes.try_recv().is_ok() {}
+        tokio::task::yield_now().await;
+        run.input_tx.send(Event::Resize(80, 24)).unwrap();
+        let probe = wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_open && probe.modal_url.as_deref() == Some(url.as_str())
+        })
+        .await;
+        assert_eq!(browser.opened(), vec![url.clone(), url.clone()]);
+        assert!(
+            probe
+                .info
+                .iter()
+                .all(|message| { !message.to_ascii_lowercase().contains("could not launch") }),
+            "the retry produced a warning: {:?}",
+            probe.info
+        );
+
+        let _ = run.driver_tx.send(DriverEnd::Finished);
+        let _ = run.task.await;
+    }
+
+    #[tokio::test]
+    async fn stale_login_session_reset_clears_form_and_picker() {
+        use crate::bridge::{ChatGptLoginUpdate, UiControl, UiEvent};
+
+        let browser = std::sync::Arc::new(RecordingBrowser::new(false));
+        let trait_browser: std::sync::Arc<dyn crate::session::BrowserOpener> = browser.clone();
+        let mut run = spawn_probing_interface(trait_browser);
+        let generation = start_chatgpt_login(&mut run).await;
+        let url = "https://auth.example/reset".to_owned();
+        run.endpoints
+            .chatgpt_login_tx
+            .send(Some(login_update(
+                generation,
+                ChatGptLoginUpdate::Link(dx_core::Secret::new(url.clone())),
+            )))
+            .unwrap();
+        wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_open && probe.modal_url.as_deref() == Some(url.as_str())
+        })
+        .await;
+        let callback = "private-callback";
+        send_text(&run.input_tx, callback);
+        wait_login_probe(&mut run.probes, |probe| {
+            probe.modal_buffer_len == callback.len()
+        })
+        .await;
+
+        run.endpoints
+            .event_tx
+            .send(UiEvent::Control(UiControl::SessionChanged {
+                session_id: "session-2".to_owned(),
+            }))
+            .await
+            .unwrap();
+        let probe = wait_login_probe(&mut run.probes, |probe| {
+            !probe.modal_open && !probe.picker_open && probe.modal_buffer_len == 0
+        })
+        .await;
+        assert!(
+            probe
+                .info
+                .iter()
+                .all(|message| !message.contains("private-callback")),
+            "{:?}",
+            probe.info
+        );
+        assert!(probe.input.is_empty(), "input={:?}", probe.input);
+
+        let _ = run.driver_tx.send(DriverEnd::Finished);
+        let _ = run.task.await;
     }
 }

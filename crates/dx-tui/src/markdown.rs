@@ -5,6 +5,8 @@
 //! never emits a line wider than the requested width, and tolerates incomplete
 //! markdown while a response is still streaming.
 
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -33,8 +35,20 @@ fn parser_options() -> Options {
     options
 }
 
-/// Render markdown for a terminal of `width` columns.
+/// Render committed markdown for a terminal of `width` columns.
+///
+/// The result is content-keyed (fingerprint, length, width, and theme) and kept
+/// in a bounded thread-local cache, so re-entering a member, recreating a
+/// layout, or reopening the board reader reuses the parsed and highlighted
+/// rows instead of running pulldown-cmark and syntect again. Streaming
+/// renderers deliberately bypass this cache: their text changes every delta and
+/// would evict committed blocks for results that are never shown twice.
 pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+    RENDER_CACHE.with(|cache| cache.borrow_mut().render(text, width, theme))
+}
+
+/// Render markdown without consulting the committed-block cache.
+fn render_uncached(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     let width = width.max(1);
     let mut renderer = Renderer::new(width, theme);
 
@@ -43,6 +57,253 @@ pub fn render(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     }
 
     renderer.finish()
+}
+
+const MAX_RENDERED_ENTRIES: usize = 64;
+const MAX_RENDERED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RENDERED_ROWS: usize = 16_384;
+
+/// Entry identity: content fingerprint and length plus the layout inputs that
+/// change wrapped rows or colors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderKey {
+    hash: u64,
+    len: usize,
+    width: usize,
+    theme: Theme,
+}
+
+impl RenderKey {
+    fn new(text: &str, width: usize, theme: &Theme) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+
+        text.hash(&mut hasher);
+
+        Self {
+            hash: hasher.finish(),
+            len: text.len(),
+            width,
+            theme: *theme,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RenderEntry {
+    key: RenderKey,
+    lines: Vec<RenderedLine>,
+    bytes: usize,
+    rows: usize,
+    last_used: u64,
+}
+
+fn rendered_lines_bytes(lines: &[RenderedLine]) -> usize {
+    lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.len() + std::mem::size_of::<Span<'static>>())
+                .sum::<usize>()
+                + std::mem::size_of::<RenderedLine>()
+        })
+        .sum::<usize>()
+        + std::mem::size_of::<Vec<RenderedLine>>()
+}
+
+/// Bounded cache of committed markdown renderings.
+///
+/// Entries are keyed by content fingerprint, length, width, and theme, so a
+/// change to any of them misses instead of serving stale lines. The cache is
+/// bounded by entry count, estimated bytes, and rendered rows; the least
+/// recently used entry is evicted first when a new entry would exceed a cap.
+/// A single rendering larger than a cap is returned without being retained.
+#[derive(Debug)]
+pub(crate) struct RenderedMarkdownCache {
+    entries: Vec<RenderEntry>,
+    bytes: usize,
+    rows: usize,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+    max_rows: usize,
+    #[cfg(test)]
+    renders: usize,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl Default for RenderedMarkdownCache {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            bytes: 0,
+            rows: 0,
+            clock: 0,
+            max_entries: MAX_RENDERED_ENTRIES,
+            max_bytes: MAX_RENDERED_BYTES,
+            max_rows: MAX_RENDERED_ROWS,
+            #[cfg(test)]
+            renders: 0,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+}
+
+impl RenderedMarkdownCache {
+    pub(crate) fn render(&mut self, text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
+        let width = width.max(1);
+        let key = RenderKey::new(text, width, theme);
+
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+            let entry = &mut self.entries[index];
+
+            entry.last_used = now;
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+
+            return entry.lines.clone();
+        }
+
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let lines = render_uncached(text, width, theme);
+        let bytes = rendered_lines_bytes(&lines);
+        let rows = lines.len();
+
+        if bytes <= self.max_bytes && rows <= self.max_rows {
+            self.evict_for(bytes, rows);
+            self.entries.push(RenderEntry {
+                key,
+                lines: lines.clone(),
+                bytes,
+                rows,
+                last_used: now,
+            });
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.rows = self.rows.saturating_add(rows);
+        }
+
+        lines
+    }
+
+    fn evict_for(&mut self, incoming_bytes: usize, incoming_rows: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.bytes.saturating_add(incoming_bytes) > self.max_bytes
+                || self.rows.saturating_add(incoming_rows) > self.max_rows)
+        {
+            let Some((index, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_used)
+            else {
+                break;
+            };
+            let removed = self.entries.remove(index);
+
+            self.bytes = self.bytes.saturating_sub(removed.bytes);
+            self.rows = self.rows.saturating_sub(removed.rows);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.rows = 0;
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_entries: usize, max_bytes: usize, max_rows: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            max_rows,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    fn entries_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn byte_len(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    fn row_len(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg(test)]
+    fn renders(&self) -> usize {
+        self.renders
+    }
+
+    #[cfg(test)]
+    fn hits(&self) -> usize {
+        self.hits
+    }
+}
+
+thread_local! {
+    static RENDER_CACHE: RefCell<RenderedMarkdownCache> =
+        RefCell::new(RenderedMarkdownCache::default());
+}
+
+/// Drop every cached committed rendering, for a session switch or history
+/// replacement where the previous conversation's content must not linger.
+pub(crate) fn clear_render_cache() {
+    RENDER_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RenderCacheStats {
+    pub(crate) entries: usize,
+    pub(crate) bytes: usize,
+    pub(crate) rows: usize,
+    pub(crate) renders: usize,
+    pub(crate) hits: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn render_cache_stats() -> RenderCacheStats {
+    RENDER_CACHE.with(|cache| {
+        let cache = cache.borrow();
+
+        RenderCacheStats {
+            entries: cache.entries_len(),
+            bytes: cache.byte_len(),
+            rows: cache.row_len(),
+            renders: cache.renders(),
+            hits: cache.hits(),
+        }
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_render_cache_for_tests() {
+    RENDER_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+
+        cache.clear();
+        cache.renders = 0;
+        cache.hits = 0;
+    });
 }
 
 /// Render a prefix that ends at a block boundary, keeping the blank separator
@@ -167,7 +428,7 @@ impl StreamingRenderer {
             {
                 self.parsed_bytes += text.len();
             }
-            self.rows = rows(render(text, width, &self.theme));
+            self.rows = rows(render_uncached(text, width, &self.theme));
             self.rendered.clear();
             self.rendered.push_str(text);
             self.stable_rows = self.rows.len();
@@ -419,7 +680,7 @@ fn render_tail(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine> {
     }
 
     let Some((before, language, body)) = split_open_fence(text) else {
-        return render(text, width, theme);
+        return render_uncached(text, width, theme);
     };
 
     let mut rendered = render_prefix(before, width, theme);
@@ -1526,6 +1787,107 @@ pub(crate) fn highlight_preview(
         .collect()
 }
 
+/// Bounded cache of wrapped, syntax-highlighted preview rows.
+///
+/// The key carries the content fingerprint, language, requested width and
+/// theme, so callers may rebuild a growing card without re-highlighting an
+/// unchanged file or script source. Width and theme changes clear the cache;
+/// entry count and estimated bytes are both bounded.
+#[derive(Debug)]
+struct HighlightEntry {
+    key: (u64, usize, Option<String>),
+    rows: Vec<Vec<Span<'static>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct HighlightCache {
+    width: usize,
+    theme: Theme,
+    entries: Vec<HighlightEntry>,
+    bytes: usize,
+}
+
+const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_CACHE_BYTES: usize = 512 * 1024;
+
+fn rows_bytes(rows: &[Vec<Span<'static>>]) -> usize {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|span| span.content.len() + std::mem::size_of::<Span<'static>>())
+                .sum::<usize>()
+                + std::mem::size_of::<Vec<Span<'static>>>()
+        })
+        .sum::<usize>()
+        + std::mem::size_of::<Vec<Vec<Span<'static>>>>()
+}
+
+impl Default for HighlightCache {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            theme: Theme::fixed(),
+            entries: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl HighlightCache {
+    pub(crate) fn highlight(
+        &mut self,
+        text: &str,
+        language: Option<&str>,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Vec<Span<'static>>> {
+        let width = width.max(1);
+        if self.width != width || self.theme != *theme {
+            self.width = width;
+            self.theme = *theme;
+            self.entries.clear();
+            self.bytes = 0;
+        }
+
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key = (hasher.finish(), text.len(), language.map(str::to_owned));
+
+        if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
+            return entry.rows.clone();
+        }
+
+        let rows = highlight_preview(text, language, width, theme);
+        let bytes = rows_bytes(&rows);
+        if bytes <= MAX_CACHE_BYTES {
+            while !self.entries.is_empty()
+                && (self.entries.len() >= MAX_CACHE_ENTRIES
+                    || self.bytes.saturating_add(bytes) > MAX_CACHE_BYTES)
+            {
+                let removed = self.entries.remove(0);
+                self.bytes = self.bytes.saturating_sub(rows_bytes(&removed.rows));
+            }
+            self.entries.push(HighlightEntry {
+                key,
+                rows: rows.clone(),
+            });
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+
+        rows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Resolve the syntax for a preview, from the most explicit hint to the
 /// weakest guess: the tool-supplied language token, then a file extension, then
 /// the document's first line (a shebang or mode line).
@@ -2326,5 +2688,163 @@ Unicode: héllo → wörld\n";
 
             assert!(length <= 12, "{length} > 12: {line:?}");
         }
+    }
+
+    const COMMITTED: &str = "# Heading\n\nA paragraph with `inline code`, **bold**, and a \
+[link](https://example.test).\n\n```rust\nfn main() {\n    let value = 42; // note\n    println!(\"hi\");\n}\n```\n\n\
+| a | b |\n|---|---|\n| 1 | 2 |\n\nUnicode: héllo → wörld\n";
+
+    #[test]
+    fn rendered_markdown_cache_matches_uncached_output() {
+        let theme = Theme::fixed();
+
+        for width in [12, 40, 80] {
+            let mut cache = super::RenderedMarkdownCache::default();
+            let cached = cache.render(COMMITTED, width, &theme);
+            let uncached = super::render_uncached(COMMITTED, width, &theme);
+
+            assert_eq!(cached, uncached, "width {width}");
+            assert_fits(&cached, width);
+            assert_eq!(cache.renders(), 1);
+            assert_eq!(cache.hits(), 0);
+
+            let again = cache.render(COMMITTED, width, &theme);
+
+            assert_eq!(
+                again, uncached,
+                "cached clone changed output at width {width}"
+            );
+            assert_eq!(cache.renders(), 1);
+            assert_eq!(cache.hits(), 1);
+        }
+    }
+
+    #[test]
+    fn rendered_markdown_cache_invalidates_on_content_width_and_theme() {
+        let theme = Theme::fixed();
+        let mut other_theme = theme;
+
+        other_theme.fg = ratatui::style::Color::Red;
+        let mut cache = super::RenderedMarkdownCache::default();
+        let first = cache.render(COMMITTED, 40, &theme);
+
+        assert_eq!(cache.renders(), 1);
+        assert_eq!(cache.render(COMMITTED, 40, &theme), first);
+        assert_eq!(cache.renders(), 1, "same content, width, and theme missed");
+        assert_eq!(cache.hits(), 1);
+
+        let narrow = cache.render(COMMITTED, 20, &theme);
+
+        assert_ne!(narrow, first, "a narrower width reused wider rows");
+        assert_eq!(cache.renders(), 2);
+        assert_fits(&narrow, 20);
+
+        let recolored = cache.render(COMMITTED, 40, &other_theme);
+
+        assert_ne!(recolored, first, "a different theme reused old colors");
+        assert_eq!(cache.renders(), 3);
+
+        assert_eq!(
+            cache.render(COMMITTED, 40, &theme),
+            first,
+            "returning to the original width and theme did not reuse its entry"
+        );
+        assert_eq!(cache.renders(), 3);
+        assert_eq!(cache.hits(), 2);
+
+        let changed = cache.render("# Different\n\nchanged body\n", 40, &theme);
+
+        assert_ne!(changed, first);
+        assert_eq!(cache.renders(), 4);
+        assert!(
+            changed[0]
+                .spans
+                .iter()
+                .any(|span| span.content.contains("Different"))
+        );
+    }
+
+    #[test]
+    fn rendered_markdown_cache_evicts_by_entry_byte_and_row_caps() {
+        let theme = Theme::fixed();
+        let mut entries = super::RenderedMarkdownCache::with_limits(2, 1024 * 1024, 1024);
+        let first = entries.render("# one\n", 40, &theme);
+
+        entries.render("# two\n", 40, &theme);
+        assert_eq!(entries.render("# one\n", 40, &theme), first);
+        assert_eq!(entries.renders(), 2, "the recent entry was not reused");
+
+        entries.render("# three\n", 40, &theme);
+        assert_eq!(entries.entries_len(), 2);
+
+        entries.render("# two\n", 40, &theme);
+        assert_eq!(
+            entries.renders(),
+            4,
+            "the least recently used entry was not evicted on the entry cap"
+        );
+
+        let one_bytes = super::rendered_lines_bytes(&super::render_uncached("one", 20, &theme));
+        let two_bytes = super::rendered_lines_bytes(&super::render_uncached("two", 20, &theme));
+        let byte_limit = one_bytes.max(two_bytes) + one_bytes.min(two_bytes) - 1;
+        let mut bytes = super::RenderedMarkdownCache::with_limits(8, byte_limit, 1024);
+
+        bytes.render("one", 20, &theme);
+        bytes.render("two", 20, &theme);
+        assert_eq!(bytes.entries_len(), 1);
+        assert!(
+            bytes.byte_len() <= byte_limit,
+            "{} > {byte_limit}",
+            bytes.byte_len()
+        );
+
+        let first_doc = "# first\n";
+        let second_doc = "# second\n";
+        let first_rows = super::render_uncached(first_doc, 40, &theme).len();
+        let second_rows = super::render_uncached(second_doc, 40, &theme).len();
+        let row_limit = first_rows.max(second_rows) + first_rows.min(second_rows) - 1;
+        let mut rows = super::RenderedMarkdownCache::with_limits(8, 1024 * 1024, row_limit);
+
+        rows.render(first_doc, 40, &theme);
+        rows.render(second_doc, 40, &theme);
+        assert_eq!(rows.entries_len(), 1);
+        assert!(
+            rows.row_len() <= row_limit,
+            "{} > {row_limit}",
+            rows.row_len()
+        );
+
+        let mut single = super::RenderedMarkdownCache::with_limits(8, 1024 * 1024, first_rows - 1);
+
+        single.render(first_doc, 40, &theme);
+        assert_eq!(single.entries_len(), 0, "an oversized render was retained");
+        assert_eq!(single.row_len(), 0);
+    }
+
+    #[test]
+    fn committed_render_uses_the_thread_cache_and_clears_on_request() {
+        super::reset_render_cache_for_tests();
+
+        let theme = Theme::fixed();
+        let text = "# thread cache unique\n\ncommitted body\n";
+        let first = super::render(text, 40, &theme);
+        let after_first = super::render_cache_stats();
+
+        assert_eq!(after_first.renders, 1);
+        assert_eq!(after_first.hits, 0);
+        assert_eq!(after_first.entries, 1);
+
+        assert_eq!(super::render(text, 40, &theme), first);
+        let after_second = super::render_cache_stats();
+
+        assert_eq!(after_second.renders, 1);
+        assert_eq!(after_second.hits, 1);
+
+        super::clear_render_cache();
+        let cleared = super::render_cache_stats();
+
+        assert_eq!(cleared.entries, 0);
+        assert_eq!(cleared.rows, 0);
+        assert_eq!(cleared.bytes, 0);
     }
 }

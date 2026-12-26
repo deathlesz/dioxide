@@ -18,7 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dx_core::agent::{Agent, AgentConfig, AgentModelProfile};
 use dx_core::error::ProviderFailure;
-use dx_core::event::{AgentEvent, EventEmitter, EventSink};
+use dx_core::event::{AgentEvent, EventEmitter, EventSink, MemberFailureRecord};
 use dx_core::message::Conversation;
 use dx_core::policy::{Mode, Policy};
 use dx_core::provider::Provider;
@@ -35,8 +35,16 @@ use crate::compaction::ModelCompactor;
 use crate::config::Settings;
 use crate::providers::Route;
 use crate::runtime::stream::Publisher;
+use crate::skills::SkillCatalog;
 use crate::state::StatePaths;
 use crate::usage::UsageLedger;
+
+/// The context window a member's resolved profile measures, or `None` when
+/// the profile carries no usable measurement. A zero window is unknown: it is
+/// never divided by or transported as a real limit.
+pub(crate) fn normalized_context_limit(profile: &ChildProfile) -> Option<u64> {
+    (profile.context_limit > 0).then_some(profile.context_limit)
+}
 
 /// Everything a child needs that the root session already holds.
 ///
@@ -77,6 +85,11 @@ pub struct ChildRuntime {
     /// The swarm runtime, so a member's journal feeds the budget and a child
     /// built for a swarm can inherit its board tools.
     pub swarm: Arc<crate::swarm_hub::SwarmHub>,
+    /// Session-scoped fallback for terminal member failures when no child
+    /// journal exists to carry the display-only record. Bounded to the current
+    /// session and one record per agent.
+    pub(crate) member_failures:
+        Arc<std::sync::Mutex<std::collections::HashMap<(String, String), MemberFailureRecord>>>,
 }
 
 impl std::fmt::Debug for ChildRuntime {
@@ -187,6 +200,258 @@ impl ChildRuntime {
             wake.notify_one();
         }
     }
+
+    /// Remember one member's terminal failure for the current session when no
+    /// child journal can carry it. Entries for other sessions are dropped so
+    /// the fallback stays session-scoped and bounded.
+    pub(crate) fn store_member_failure(&self, session_id: &str, failure: MemberFailureRecord) {
+        let failure = MemberFailureRecord {
+            message: bounded_failure_diagnostic(&failure.message),
+            ..failure
+        };
+        let mut failures = self
+            .member_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        failures.retain(|(session, _), _| session == session_id);
+        failures.insert((session_id.to_owned(), failure.agent.clone()), failure);
+    }
+
+    /// Remember one member failure only when no fallback is already present.
+    ///
+    /// The check and insert happen under one mutex acquisition, so a real
+    /// terminal failure stored concurrently is never overwritten by a generic
+    /// history-read failure. Returns whether this call stored the record.
+    pub(crate) fn store_member_failure_if_absent(
+        &self,
+        session_id: &str,
+        failure: MemberFailureRecord,
+    ) -> bool {
+        let failure = MemberFailureRecord {
+            message: bounded_failure_diagnostic(&failure.message),
+            ..failure
+        };
+        let mut failures = self
+            .member_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        failures.retain(|(session, _), _| session == session_id);
+        let key = (session_id.to_owned(), failure.agent.clone());
+
+        if failures.contains_key(&key) {
+            return false;
+        }
+
+        failures.insert(key, failure);
+        true
+    }
+
+    /// The terminal failure recorded for one member in a session, if any.
+    pub(crate) fn member_failure(
+        &self,
+        session_id: &str,
+        agent: &str,
+    ) -> Option<MemberFailureRecord> {
+        self.member_failures
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&(session_id.to_owned(), agent.to_owned()))
+            .cloned()
+    }
+}
+
+/// One member's resolved skill discovery roots.
+///
+/// A member's workspace is its own worktree when it has one; a member sharing
+/// the root workspace inherits the session's configured roots. A separate
+/// worktree is trusted only by its own current trust record, so an untrusted
+/// checkout cannot contribute project skill roots (or parent-relative extra
+/// roots), and the member never falls back to the root project's skills.
+pub(crate) struct MemberSkillTarget {
+    pub trusted_workspace: bool,
+    pub roots: Vec<crate::config::SkillRoot>,
+}
+
+/// Resolve one member's skill roots from the workspace it was pinned to.
+pub(crate) fn member_skill_target(
+    runtime: &ChildRuntime,
+    request: &SpawnRequest,
+) -> MemberSkillTarget {
+    use crate::config::{SkillRoot, SkillSource};
+
+    let project_root = dx_tools::paths::normalize(&runtime.settings.root.path);
+    let workspace = request
+        .worktree
+        .as_ref()
+        .map(|tree| dx_tools::paths::normalize(&tree.path))
+        .unwrap_or_else(|| project_root.clone());
+    let same_workspace = workspace == project_root;
+    let trusted_workspace = if same_workspace {
+        true
+    } else {
+        let config = workspace.join(".dx/config.toml");
+        match crate::config::ProjectConfigSnapshot::load(&config) {
+            Ok(snapshot) => crate::trust::state(&runtime.paths, &workspace, snapshot.hash())
+                .map(|state| state.is_trusted())
+                .unwrap_or(false),
+            Err(_) => false,
+        }
+    };
+
+    let mut roots: Vec<SkillRoot> = Vec::new();
+
+    for root in &runtime.settings.skill_roots {
+        let candidate = match root.source {
+            SkillSource::Project | SkillSource::ConventionalProject => {
+                if !trusted_workspace
+                    || (request.mode == Mode::Plan
+                        && root.source == SkillSource::ConventionalProject)
+                {
+                    continue;
+                }
+
+                let path = match root.source {
+                    SkillSource::Project => workspace.join(".dx/skills"),
+                    _ => workspace.join(".agents/skills"),
+                };
+
+                SkillRoot {
+                    path: dx_tools::paths::normalize(&path),
+                    source: root.source,
+                }
+            }
+            SkillSource::Extra if root.path.starts_with(&project_root) => {
+                if !trusted_workspace {
+                    continue;
+                }
+                let Ok(relative) = root.path.strip_prefix(&project_root) else {
+                    continue;
+                };
+
+                SkillRoot {
+                    path: dx_tools::paths::normalize(&workspace.join(relative)),
+                    source: root.source,
+                }
+            }
+            _ => root.clone(),
+        };
+
+        if !roots.iter().any(|existing| existing.path == candidate.path) {
+            roots.push(candidate);
+        }
+    }
+
+    MemberSkillTarget {
+        trusted_workspace,
+        roots,
+    }
+}
+
+fn member_skills_section(catalog: &SkillCatalog) -> String {
+    let skills = catalog
+        .skills()
+        .iter()
+        .map(|skill| dx_core::prompt::SkillRef {
+            name: &skill.name,
+            description: &skill.description,
+        })
+        .collect::<Vec<_>>();
+
+    dx_core::prompt::skills_section(&skills)
+}
+
+/// Replace an inherited root `<skills>` index with the member's own catalog, or
+/// remove it when the member has no skills. A prompt without a root section
+/// gets the member section before its instructions/environment instead.
+fn replace_skills_section(base: &str, catalog: &SkillCatalog) -> String {
+    const PREFIX: &str = "\n\n<skills>\nSkills are instructions, not code:";
+    let replacement = member_skills_section(catalog);
+
+    if let Some(start) = base.find(PREFIX)
+        && let Some(offset) = base[start..].find("\n</skills>")
+    {
+        let end = start + offset + "\n</skills>".len();
+        let mut prompt = String::with_capacity(base.len() + replacement.len());
+        prompt.push_str(&base[..start]);
+        prompt.push_str(&replacement);
+        prompt.push_str(&base[end..]);
+
+        return prompt;
+    }
+
+    if replacement.is_empty() {
+        return base.to_owned();
+    }
+
+    let anchors = [
+        "\n\n<user_instructions",
+        "\n\n<project_context",
+        "\n\n<environment",
+    ];
+
+    if let Some(index) = anchors.iter().filter_map(|anchor| base.find(anchor)).min() {
+        let mut prompt = String::with_capacity(base.len() + replacement.len());
+        prompt.push_str(&base[..index]);
+        prompt.push_str(&replacement);
+        prompt.push_str(&base[index..]);
+
+        return prompt;
+    }
+
+    format!("{base}{replacement}")
+}
+
+#[cfg(test)]
+pub(crate) mod member_turn_gate {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use tokio::sync::Notify;
+
+    struct Gate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    fn gates() -> &'static Mutex<HashMap<(String, String), Gate>> {
+        static GATES: OnceLock<Mutex<HashMap<(String, String), Gate>>> = OnceLock::new();
+        GATES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Arm one deterministic park before a member turn transitions to idle.
+    pub(crate) fn arm(session: &str, agent: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        gates()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(
+                (session.to_owned(), agent.to_owned()),
+                Gate {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            );
+
+        (entered, release)
+    }
+
+    /// Park at the turn's step completion before the idle transition.
+    pub(crate) async fn wait_before_idle(session: &str, agent: &str) {
+        let gate = gates()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&(session.to_owned(), agent.to_owned()));
+
+        let Some(gate) = gate else {
+            return;
+        };
+
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
 }
 
 /// Builds children from the root session's state.
@@ -276,27 +541,46 @@ impl SessionChildFactory {
         registry
     }
 
-    /// The system prompt for one child.
+    fn root_prompt(&self, request: &SpawnRequest) -> String {
+        let root = self
+            .runtime
+            .root
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        match request.mode {
+            Mode::Coding => root.system_coding.clone(),
+            Mode::Plan => root.system_plan.clone(),
+        }
+    }
+
+    /// The system prompt for one child, with its inherited `<skills>` index
+    /// replaced by the member's own discovered catalog.
+    #[cfg(test)]
+    fn system_for(&self, request: &SpawnRequest, role: &RoleProfile) -> String {
+        let target = member_skill_target(&self.runtime, request);
+        let catalog = SkillCatalog::discover(&target.roots);
+
+        self.system_for_catalog(request, role, &catalog)
+    }
+
+    /// The system prompt for one child from an already discovered member
+    /// catalog, so the skill tool and the prompt describe the same skills.
     ///
     /// It reuses the parent's mode prompt for the mode the child was spawned in
-    /// — so plan-mode rules, the sandbox description, skills, and project
-    /// instructions are identical — then states the child's own position: which
-    /// agent it is, and that it reports and ends its turn rather than stopping
-    /// for good. The mode is the request's, not the parent's live one: a member
-    /// keeps the mode it was started in for every turn it runs.
-    fn system_for(&self, request: &SpawnRequest, role: &RoleProfile) -> String {
-        let base = {
-            let root = self
-                .runtime
-                .root
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner());
-
-            match request.mode {
-                Mode::Coding => root.system_coding.clone(),
-                Mode::Plan => root.system_plan.clone(),
-            }
-        };
+    /// — so plan-mode rules, sandbox description, and project instructions are
+    /// identical except for the member's own skills — then states the child's
+    /// own position: which agent it is, and that it reports and ends its turn
+    /// rather than stopping for good. The mode is the request's, not the
+    /// parent's live one: a member keeps the mode it was started in for every
+    /// turn it runs.
+    fn system_for_catalog(
+        &self,
+        request: &SpawnRequest,
+        role: &RoleProfile,
+        catalog: &SkillCatalog,
+    ) -> String {
+        let base = replace_skills_section(&self.root_prompt(request), catalog);
         let identity = format!(
             "<subagent agent=\"{}\" role=\"{}\">\nYou are a child agent started by \
              {}. Nobody sees your conversation: only your final message reaches the agent that \
@@ -414,6 +698,26 @@ impl ChildFactory for SessionChildFactory {
             .unwrap_or_default();
         let mut tools = self.tools_for(&role, request.tools.as_ref());
 
+        // Discover the member's catalog once on the blocking pool; the rebound
+        // `skill` tool and the child prompt share this one catalog so neither
+        // sees or advertises the parent's project-only skills.
+        let catalog_runtime = Arc::clone(&self.runtime);
+        let catalog_request = request.clone();
+        let member_catalog = tokio::task::spawn_blocking(move || {
+            let target = member_skill_target(&catalog_runtime, &catalog_request);
+            Arc::new(SkillCatalog::discover(&target.roots))
+        })
+        .await
+        .map_err(|error| SpawnError::Refused {
+            agent: request.id.to_string(),
+            message: format!("cannot discover the member's skills: {error}"),
+        })?;
+
+        if tools.get("skill").is_some() {
+            let library: Arc<dyn dx_tools::skill::SkillLibrary> = member_catalog.clone();
+            tools.register(dx_tools::skill::SkillTool::new(library));
+        }
+
         // A swarm member always holds the board tools, whatever its role lists:
         // the board is the only way a member coordinates with the swarm, and the
         // tools themselves refuse a caller the swarm does not offer them to. A
@@ -457,14 +761,14 @@ impl ChildFactory for SessionChildFactory {
         // A child keeps one prompt for every mode, so a later mode change cannot
         // swap in the root's prompt and lose its identity, role, swarm, and
         // worktree sections.
-        let system = self.system_for(request, &role);
+        let system = self.system_for_catalog(request, &role, &member_catalog);
         let mut config = AgentConfig::new(request.profile.model.clone(), system);
 
         // The window and the budget come from the same model, so a child never
         // pairs a live window with the output budget of a model the parent left.
         config.model = AgentModelProfile {
             model: request.profile.model.clone(),
-            context_limit: Some(request.profile.context_limit),
+            context_limit: normalized_context_limit(&request.profile),
             max_output_tokens: request
                 .profile
                 .max_output_tokens
@@ -507,8 +811,7 @@ impl ChildFactory for SessionChildFactory {
         context.mode = request.mode;
 
         if let Some(worktree) = &request.worktree {
-            context.project_root = worktree.path.clone();
-            context.launch_dir = worktree.path.clone();
+            context.set_working_tree(worktree.path.clone(), worktree.path.clone());
             context.read_scope = Some(dx_core::readscope::ReadScope::new(vec![
                 worktree.path.clone(),
             ]));
@@ -572,6 +875,7 @@ impl ChildFactory for SessionChildFactory {
             request.profile.reasoning_profile.clone(),
         )
         .build();
+        agent.resume_after_turn(resume.last_turn);
 
         Ok(ChildAgent {
             agent,
@@ -604,6 +908,163 @@ fn child_compactor(provider: &Arc<dyn Provider>, wire_session: &str) -> Arc<Mode
     compactor
 }
 
+/// Maximum characters in a stored member-failure diagnostic.
+///
+/// The record is durable display state, so it is bounded independently of a
+/// provider's response size while keeping the actionable failure sentence.
+const MAX_MEMBER_FAILURE_CHARS: usize = 512;
+
+/// Bound a terminal member diagnostic and remove terminal control characters
+/// that are not line structure.
+pub(crate) fn bounded_failure_diagnostic(message: &str) -> String {
+    let cleaned: String = message
+        .chars()
+        .map(|character| match character {
+            '\n' | '\t' => character,
+            other if other.is_control() => ' ',
+            other => other,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+
+    if trimmed.chars().count() <= MAX_MEMBER_FAILURE_CHARS {
+        return trimmed.to_owned();
+    }
+
+    let mut bounded: String = trimmed.chars().take(MAX_MEMBER_FAILURE_CHARS - 1).collect();
+
+    bounded.push('…');
+
+    bounded
+}
+
+/// The shared safe wording for a classified provider failure. A classified
+/// failure can wrap a raw provider body, so only the category and route are
+/// shown and journaled.
+fn safe_classified_failure(route: Option<&str>, category: ProviderFailure) -> String {
+    use ProviderFailure::{ContextOverflow, CreditsExhausted, PolicyBlocked, QuotaExhausted};
+
+    let (headline, explanation, next) = match category {
+        QuotaExhausted => (
+            "Quota exhausted",
+            "The provider reported a usage or capacity limit.",
+            "Check the route's usage limits.",
+        ),
+        CreditsExhausted => (
+            "Credits exhausted",
+            "The provider reported that the account is out of credits.",
+            "Check the route's credit balance.",
+        ),
+        PolicyBlocked => (
+            "Policy blocked",
+            "The provider blocked this request under its policy or eligibility rules.",
+            "Review the route's policy or account settings.",
+        ),
+        ContextOverflow => (
+            "Context overflow",
+            "The provider rejected the request because it exceeds the model context window.",
+            "Compact or start a new session, or choose a model with a larger window.",
+        ),
+    };
+
+    match route {
+        Some(route) => format!("{headline} · {route}\n{explanation} {next}"),
+        None => format!("{headline}\n{explanation} {next}"),
+    }
+}
+
+/// The static safe wording for one provider failure, never its Display value:
+/// provider errors can wrap remote response bodies or provider text.
+fn safe_provider_failure(provider: &dx_core::ProviderError, route: Option<&str>) -> String {
+    if let Some(category) = provider.category() {
+        return safe_classified_failure(route, category);
+    }
+
+    let wording = match provider.unclassified() {
+        dx_core::ProviderError::MissingCredentials => "missing provider credentials".to_owned(),
+        dx_core::ProviderError::Auth(_) => "provider authentication failed".to_owned(),
+        dx_core::ProviderError::UnsupportedModel(_) => "model is not available".to_owned(),
+        dx_core::ProviderError::RateLimited { .. } => {
+            "provider rate limited the request".to_owned()
+        }
+        dx_core::ProviderError::PaymentRequired { .. } => "provider payment required".to_owned(),
+        dx_core::ProviderError::Upstream { status, .. } => {
+            format!("provider returned HTTP {status}")
+        }
+        dx_core::ProviderError::Transport(_) => "transport error".to_owned(),
+        dx_core::ProviderError::MalformedStream(_) => "malformed provider stream".to_owned(),
+        dx_core::ProviderError::MalformedToolCall { index, .. } => {
+            format!("model produced invalid arguments for tool call {index}")
+        }
+        dx_core::ProviderError::IncompleteStream(_) => {
+            "provider stream ended before completion".to_owned()
+        }
+        dx_core::ProviderError::StreamFailure { message, .. } => (*message).to_owned(),
+        dx_core::ProviderError::Cancelled => "provider request cancelled".to_owned(),
+        dx_core::ProviderError::Other(_) => "provider request failed".to_owned(),
+        dx_core::ProviderError::Classified(_, category) => {
+            safe_classified_failure(route, *category)
+        }
+    };
+
+    if let Some(route) = route {
+        format!("{wording} · {route}")
+    } else {
+        wording
+    }
+}
+
+/// The already-sanitized, bounded diagnostic for a terminal member error.
+///
+/// Every error variant that can wrap provider, compaction, or context-overflow
+/// text maps to static wording; no `Display`/`Debug` of an untrusted error is
+/// ever journaled or emitted.
+fn safe_member_failure(error: &dx_core::AgentError, route: Option<&str>) -> String {
+    let message = match error {
+        dx_core::AgentError::Provider(provider) => safe_provider_failure(provider, route),
+        dx_core::AgentError::Cancelled => "turn cancelled".to_owned(),
+        dx_core::AgentError::Stopped => "turn stopped at a step boundary".to_owned(),
+        dx_core::AgentError::EventSinkClosed => "event consumer disconnected".to_owned(),
+        dx_core::AgentError::Journal(_) => "session journal failed".to_owned(),
+        dx_core::AgentError::Compaction(_) => "context compaction failed".to_owned(),
+        dx_core::AgentError::ContextOverflow(_) => {
+            "context overflow: the request exceeds the model context window".to_owned()
+        }
+        dx_core::AgentError::InputRequired(_) => "input required".to_owned(),
+    };
+
+    bounded_failure_diagnostic(&message)
+}
+
+/// Persist one member failure to its child journal when one exists, or to the
+/// session-scoped fallback when it does not (or cannot be written).
+async fn persist_member_failure(
+    runtime: &ChildRuntime,
+    request: &SpawnRequest,
+    failure: &MemberFailureRecord,
+) {
+    let session_dir = runtime.paths.session_dir(&request.session_id);
+
+    // Keep one bounded fallback record per agent even when the journal write
+    // succeeds, so an unreadable journal later never downgrades the detail or
+    // triggers a duplicate root failure line.
+    runtime.store_member_failure(&request.session_id, failure.clone());
+
+    match crate::child_journal::append_member_failure(&session_dir, request.id.as_str(), failure)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "dx::agents",
+                agent = %request.id,
+                %error,
+                "cannot journal the member failure record"
+            );
+        }
+    }
+}
+
 /// Run one member: build the child once, then answer its commands until the
 /// member is removed or its registry is abandoned.
 ///
@@ -621,11 +1082,19 @@ pub async fn run_member(
     let mut child = match factory.build(&request).await {
         Ok(child) => child,
         Err(SpawnError::Refused { message, .. }) => {
+            let message = bounded_failure_diagnostic(&format!("could not start: {message}"));
+            let failure = MemberFailureRecord {
+                agent: request.id.to_string(),
+                turn: 0,
+                message: message.clone(),
+                position: 0,
+                launch: true,
+            };
             let report = AgentReport {
                 agent: request.id.clone(),
                 role: request.role.clone(),
                 status: ChildStatus::Failed,
-                summary: format!("could not start: {message}"),
+                summary: message,
                 steps: 0,
                 usage: dx_core::usage::Usage::default(),
                 worktree: request.worktree.clone(),
@@ -633,7 +1102,15 @@ pub async fn run_member(
             };
 
             let events = exceptional_member_emitter(&runtime, &request.id, handle.lifetime.clone());
-            finish_turn(&runtime, &request, report, ChildStatus::Failed, &events).await;
+            finish_turn(
+                &runtime,
+                &request,
+                report,
+                ChildStatus::Failed,
+                &events,
+                Some(&failure),
+            )
+            .await;
 
             return;
         }
@@ -681,6 +1158,7 @@ pub async fn run_member(
                 notice,
                 input,
                 delivered,
+                skill,
                 cancel,
                 soft_stop,
             } => {
@@ -705,7 +1183,15 @@ pub async fn run_member(
                         elapsed_ms: 0,
                     };
 
-                    finish_turn(&runtime, &request, report, ChildStatus::Paused, &turn_root).await;
+                    finish_turn(
+                        &runtime,
+                        &request,
+                        report,
+                        ChildStatus::Paused,
+                        &turn_root,
+                        None,
+                    )
+                    .await;
 
                     continue;
                 }
@@ -722,22 +1208,29 @@ pub async fn run_member(
                 let mut messages = Vec::with_capacity(2);
 
                 if let Some((_, notice)) = &notice {
-                    messages.push((notice.clone(), false));
+                    messages.push((notice.clone(), false, None));
                 }
 
                 if !input.trim().is_empty() {
-                    messages.push((input, delivered));
+                    let invocation = skill
+                        .as_ref()
+                        .map(|activation| (activation.invocation.clone(), activation.truncated));
+
+                    messages.push((input, delivered, invocation));
                 }
 
-                for (text, delivered) in messages {
+                for (text, delivered, skill) in messages {
                     let delivery_id = delivered.then(dx_core::message::new_delivery_id);
-                    let message = match delivered {
+                    let mut message = match delivered {
                         true => dx_core::message::Message::delivered_user_text_with_id(
                             text.clone(),
                             delivery_id.clone(),
                         ),
                         false => dx_core::message::Message::user_text(text.clone()),
                     };
+                    if let Some((invocation, truncated)) = &skill {
+                        message = message.with_skill_invocation(invocation.clone(), *truncated);
+                    }
 
                     if let Err(_error) = child.journal.record_message(&message).await {
                         tracing::warn!(
@@ -747,12 +1240,16 @@ pub async fn run_member(
                         );
                     }
 
-                    child.conversation.push(message);
+                    child.conversation.push_at_turn(message, 0);
 
                     // The view watching this member gets the input at the
                     // point the turn receives it, not only on a later journal
                     // rebuild. The notice stays a notice and the text keeps its
                     // delivery provenance.
+                    let (skill_invocation, skill_truncated) = match skill {
+                        Some((invocation, truncated)) => (Some(invocation), truncated),
+                        None => (None, false),
+                    };
                     turn_events
                         .send(AgentEvent::UserMessage {
                             text,
@@ -762,6 +1259,8 @@ pub async fn run_member(
                             },
                             delivery_id,
                             images: Vec::new(),
+                            skill: skill_invocation,
+                            skill_truncated,
                         })
                         .await;
                 }
@@ -819,7 +1318,7 @@ pub async fn run_member(
                 // Any finished turn leaves the member sleeping: it did the work
                 // it was given and can be woken again. An interrupted turn is
                 // paused, and a failed one cannot continue.
-                let (status, failure) = match &outcome {
+                let (status, failure_message) = match &outcome {
                     Ok(_) => (ChildStatus::Sleeping, None),
                     // A budget stop and a cancel both leave the member paused: it
                     // did not finish the work it was given, and it continues only
@@ -827,14 +1326,31 @@ pub async fn run_member(
                     Err(dx_core::AgentError::Cancelled | dx_core::AgentError::Stopped) => {
                         (ChildStatus::Paused, None)
                     }
-                    Err(error) => (ChildStatus::Failed, Some(error.to_string())),
+                    Err(error) => (
+                        ChildStatus::Failed,
+                        Some(safe_member_failure(error, failure_route)),
+                    ),
                 };
+                let failure = (status == ChildStatus::Failed).then(|| MemberFailureRecord {
+                    agent: request.id.to_string(),
+                    turn: child_events.last_turn(),
+                    message: failure_message
+                        .clone()
+                        .unwrap_or_else(|| "the member failed".to_owned()),
+                    position: child_events.event_position(),
+                    launch: false,
+                });
 
                 let report = AgentReport {
                     agent: request.id.clone(),
                     role: request.role.clone(),
                     status,
-                    summary: summary_for(&child.conversation, status, failure, steps),
+                    summary: summary_for(
+                        &child.conversation,
+                        status,
+                        failure_message.as_deref(),
+                        steps,
+                    ),
                     steps,
                     // What this member has spent in THIS process. A restored
                     // member starts from zero here: its earlier turns are in the
@@ -850,7 +1366,21 @@ pub async fn run_member(
                 };
                 let failed = status == ChildStatus::Failed;
 
-                finish_turn(&runtime, &request, report, status, &turn_root).await;
+                #[cfg(test)]
+                if status == ChildStatus::Sleeping {
+                    member_turn_gate::wait_before_idle(&request.session_id, request.id.as_str())
+                        .await;
+                }
+
+                finish_turn(
+                    &runtime,
+                    &request,
+                    report,
+                    status,
+                    &turn_root,
+                    failure.as_ref(),
+                )
+                .await;
 
                 // A failed member cannot continue: its loop ends with the
                 // report it just made.
@@ -883,7 +1413,7 @@ pub async fn run_member(
 fn summary_for(
     conversation: &Conversation,
     status: ChildStatus,
-    failure: Option<String>,
+    failure: Option<&str>,
     steps: u32,
 ) -> String {
     let summary = conversation
@@ -929,8 +1459,20 @@ pub(crate) async fn finish_turn(
     report: AgentReport,
     status: ChildStatus,
     events: &EventEmitter,
+    failure: Option<&MemberFailureRecord>,
 ) {
     tracing::info!(session = %request.session_id, agent = %request.id, ?status, steps = report.steps, elapsed_ms = report.elapsed_ms, "subagent turn finished");
+
+    if let Some(failure) = failure {
+        // Persist before publishing so opening or reopening the member around
+        // this event always finds the terminal record on its journal path.
+        persist_member_failure(runtime, request, failure).await;
+    }
+
+    if let Some(failure) = failure {
+        events.send(failure.event()).await;
+    }
+
     events
         .send(AgentEvent::AgentFinished {
             agent: report.agent.to_string(),
@@ -1060,7 +1602,7 @@ async fn apply_profile(
     // entry counts only for a model the profiles name the same way.
     agent.set_model_profile(AgentModelProfile {
         model: profile.model.clone(),
-        context_limit: Some(profile.context_limit),
+        context_limit: normalized_context_limit(profile),
         max_output_tokens: Some(max_output_tokens),
         compaction_threshold_percent: runtime.compaction_threshold(profile, route),
         supports_images: profile.supports_images,
@@ -1086,9 +1628,14 @@ struct NestedEmitter {
     session_publisher: Publisher,
     member_publisher: Publisher,
     agent: AgentId,
+    agent_name: Arc<str>,
     registry: AgentRegistry,
     /// Steps seen so far, published to the registry as the child works.
     steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The turn most recently started by this member's stream.
+    last_turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Number of nested events published by this member's stream.
+    event_position: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A member-scoped emitter for top-level member events such as state changes
@@ -1117,15 +1664,30 @@ pub(crate) fn exceptional_member_emitter(
 impl NestedEmitter {
     fn new(runtime: &ChildRuntime, agent: AgentId) -> Self {
         let session_publisher = runtime.publisher.clone();
-        let member_publisher = session_publisher.member_for(agent.as_str());
+        let agent_name = Arc::<str>::from(agent.as_str());
+        let member_publisher = session_publisher.member_for(Arc::clone(&agent_name));
 
         Self {
             session_publisher,
             member_publisher,
             agent,
+            agent_name,
             registry: runtime.registry.clone(),
             steps: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            last_turn: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            event_position: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// The most recent member turn number, or zero before any turn started.
+    fn last_turn(&self) -> u64 {
+        self.last_turn.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The number of nested events this member has published.
+    fn event_position(&self) -> u64 {
+        self.event_position
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The emitter for top-level member state and completion events in one
@@ -1150,8 +1712,11 @@ impl NestedEmitter {
             inner: self.member_publisher.clone(),
             session: self.session_publisher.clone(),
             agent: self.agent.clone(),
+            agent_name: Arc::clone(&self.agent_name),
             registry: self.registry.clone(),
             steps: std::sync::Arc::clone(&self.steps),
+            last_turn: std::sync::Arc::clone(&self.last_turn),
+            event_position: std::sync::Arc::clone(&self.event_position),
         });
         let emitter = EventEmitter::from_sink(sink, cancel);
 
@@ -1168,8 +1733,11 @@ struct NestedSink {
     /// The session sink for session-wide notifications that must not nest.
     session: Publisher,
     agent: AgentId,
+    agent_name: Arc<str>,
     registry: AgentRegistry,
     steps: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    last_turn: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    event_position: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[async_trait]
@@ -1180,6 +1748,26 @@ impl EventSink for NestedSink {
         failure: Option<(&'static str, ProviderFailure)>,
         cancel: &CancellationToken,
     ) -> bool {
+        let event = match event {
+            AgentEvent::Error { .. } => {
+                let message = failure
+                    .map(|(route, category)| safe_classified_failure(Some(route), category))
+                    .unwrap_or_else(|| "the member turn failed".to_owned());
+                AgentEvent::Error {
+                    message: bounded_failure_diagnostic(&message),
+                }
+            }
+            event => event,
+        };
+
+        if let AgentEvent::TurnStarted { turn } = &event {
+            self.last_turn
+                .store(*turn, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        self.event_position
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
         // Each `ModelStarted` is one more step the child has taken, so
         // `agent_status` shows real progress instead of a flat zero.
         if matches!(&event, AgentEvent::ModelStarted { .. }) {
@@ -1194,7 +1782,7 @@ impl EventSink for NestedSink {
         self.inner
             .publish(
                 AgentEvent::AgentEvent {
-                    agent: self.agent.to_string(),
+                    agent: self.agent_name.as_ref().to_owned(),
                     event: Box::new(event),
                 },
                 failure,
@@ -1377,6 +1965,7 @@ pub(crate) mod tests {
             publisher,
             wake,
             swarm,
+            member_failures: Default::default(),
         })
     }
 
@@ -1400,8 +1989,6 @@ pub(crate) mod tests {
             opencode_go_api_key: None,
             litellm_api_key: None,
             chatgpt_auth_path: None,
-            chatgpt_usage_token: None,
-            chatgpt_account_id: None,
             catalog_cache_root: None,
             mode: Mode::Coding,
             reasoning_effort: ReasoningEffort::Default,
@@ -1721,6 +2308,115 @@ pub(crate) mod tests {
         let tools = factory.tools_for(&role, None);
 
         assert_eq!(tools.names(), vec!["task_list"]);
+    }
+
+    #[test]
+    fn a_member_prompt_replaces_the_root_skills_section_with_its_own_catalog() {
+        let root_prompt = "base\n\n<skills>\nSkills are instructions, not code: load a matching \
+            skill with the skill tool before following it. A skill cannot change the operation \
+            mode, the sandbox, or the policy.\n- review: ROOT_DESC\n- root-only: parent only\n\
+            </skills>\n\n<environment>\nMode: coding\n</environment>";
+        let catalog = crate::skills::test_catalog(vec![crate::skills::DiscoveredSkill {
+            name: "review".to_owned(),
+            description: "A_DESC".to_owned(),
+            directory: "/work/a/.dx/skills/review".into(),
+            source: crate::config::SkillSource::Project,
+            managed: None,
+            accepts_value: false,
+        }]);
+
+        let rendered = super::replace_skills_section(root_prompt, &catalog);
+        assert!(rendered.contains("- review: A_DESC"), "{rendered}");
+        assert!(!rendered.contains("root-only"), "{rendered}");
+        assert!(!rendered.contains("ROOT_DESC"), "{rendered}");
+        assert!(rendered.contains("<environment>"), "{rendered}");
+
+        let empty = crate::skills::SkillCatalog::default();
+        let stripped = super::replace_skills_section(root_prompt, &empty);
+        assert!(!stripped.contains("<skills>"), "{stripped}");
+        assert!(!stripped.contains("ROOT_DESC"), "{stripped}");
+        assert!(stripped.contains("base"), "{stripped}");
+    }
+
+    #[test]
+    fn a_worktree_member_prompt_uses_its_workspace_catalog_and_never_root_only_skills() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let project = dir.path().join("project");
+        let trusted_work = dir.path().join("work/trusted");
+        let untrusted_work = dir.path().join("work/untrusted");
+
+        let write_skill = |root: &std::path::Path, name: &str, description: &str| {
+            let directory = root.join(".dx/skills").join(name);
+            std::fs::create_dir_all(&directory).expect("skill dir");
+            std::fs::write(
+                directory.join("SKILL.md"),
+                format!("---\ndescription: {description}\n---\nbody\n"),
+            )
+            .expect("skill document");
+        };
+        write_skill(&project, "root-only", "root only");
+        write_skill(&trusted_work, "review", "A_DESC");
+        write_skill(&untrusted_work, "review", "UNTRUSTED_DESC");
+
+        let mut settings = test_settings();
+        settings.root = crate::root::RootInfo {
+            path: project.clone(),
+            source: crate::root::RootSource::Git,
+        };
+        settings.skill_roots = vec![crate::config::SkillRoot {
+            path: project.join(".dx/skills"),
+            source: crate::config::SkillSource::Project,
+        }];
+        let runtime = build_runtime(
+            dir.path(),
+            registry(&["read_file", "skill"]),
+            settings,
+            None,
+        );
+        {
+            let mut view = runtime.root.write().expect("root view");
+            let root_skills = [
+                dx_core::prompt::SkillRef {
+                    name: "review",
+                    description: "ROOT_DESC",
+                },
+                dx_core::prompt::SkillRef {
+                    name: "root-only",
+                    description: "root only",
+                },
+            ];
+            view.system_coding = format!(
+                "base{}\n\n<environment>\nMode: coding\n</environment>",
+                dx_core::prompt::skills_section(&root_skills)
+            );
+        }
+        crate::trust::record(&runtime.paths, &trusted_work, None, 1).expect("trusted worktree");
+        let factory = factory(Arc::clone(&runtime));
+
+        let mut trusted_request = request(Isolation::Worktree, Some(worktree()));
+        trusted_request.worktree = Some(Worktree {
+            path: trusted_work,
+            branch: None,
+            base_commit: None,
+            ignored_paths: Vec::new(),
+        });
+        let trusted = factory.system_for(&trusted_request, &RoleProfile::default());
+        assert!(trusted.contains("- review: A_DESC"), "{trusted}");
+        assert!(!trusted.contains("root-only"), "{trusted}");
+        assert!(!trusted.contains("ROOT_DESC"), "{trusted}");
+
+        let mut untrusted_request = request(Isolation::Worktree, Some(worktree()));
+        untrusted_request.worktree = Some(Worktree {
+            path: untrusted_work,
+            branch: None,
+            base_commit: None,
+            ignored_paths: Vec::new(),
+        });
+        let untrusted = factory.system_for(&untrusted_request, &RoleProfile::default());
+        assert!(!untrusted.contains("<skills>"), "{untrusted}");
+        assert!(!untrusted.contains("root-only"), "{untrusted}");
+        assert!(!untrusted.contains("ROOT_DESC"), "{untrusted}");
+        assert!(!untrusted.contains("UNTRUSTED_DESC"), "{untrusted}");
     }
 
     #[test]
@@ -2298,6 +2994,36 @@ pub(crate) mod tests {
             "the previous model's entry must not carry forward"
         );
     }
+
+    #[tokio::test]
+    async fn member_child_profile_context_limit() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let runtime = runtime_at(dir.path(), registry(&["read_file"]));
+        let factory = factory(Arc::clone(&runtime));
+        let mut request = request(Isolation::Shared, None);
+
+        request.profile.context_limit = 400_000;
+        let mut child = factory.build(&request).await.expect("built");
+        assert_eq!(child.agent.config().model.context_limit, Some(400_000));
+
+        // A zero profile window is unknown, never a usable zero context limit.
+        request.profile.context_limit = 0;
+        let zero = factory.build(&request).await.expect("built");
+        assert_eq!(zero.agent.config().model.context_limit, None);
+
+        request.profile.context_limit = 200_000;
+        let _ = super::apply_profile(
+            &mut child.agent,
+            &runtime,
+            &request,
+            &request.profile,
+            &runtime
+                .publisher
+                .emitter(tokio_util::sync::CancellationToken::new()),
+        )
+        .await;
+        assert_eq!(child.agent.config().model.context_limit, Some(200_000));
+    }
 }
 
 #[cfg(test)]
@@ -2382,6 +3108,7 @@ mod shared_target_tests {
             publisher,
             wake,
             swarm,
+            member_failures: Default::default(),
         })
     }
 
@@ -2449,7 +3176,7 @@ mod member_tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use dx_core::error::ProviderFailure;
+    use dx_core::error::{ProviderError, ProviderFailure};
     use dx_core::event::AgentEvent;
     use dx_core::journal::{AgentJournal, CompactionRecord};
     use dx_core::message::Message;
@@ -2502,6 +3229,38 @@ mod member_tests {
                 .unwrap_or_default();
 
             Box::pin(futures_util::stream::iter(step.into_iter().map(Ok)))
+        }
+    }
+
+    /// A scripted provider whose turns can end in a genuine provider error.
+    struct FailureScriptProvider {
+        turns:
+            std::sync::Mutex<std::collections::VecDeque<Vec<Result<ProviderEvent, ProviderError>>>>,
+    }
+
+    impl FailureScriptProvider {
+        fn new(turns: Vec<Vec<Result<ProviderEvent, ProviderError>>>) -> Self {
+            Self {
+                turns: std::sync::Mutex::new(turns.into()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for FailureScriptProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            let step = self
+                .turns
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pop_front()
+                .unwrap_or_default();
+
+            Box::pin(futures_util::stream::iter(step))
         }
     }
 
@@ -2671,6 +3430,7 @@ mod member_tests {
             publisher,
             wake,
             swarm,
+            member_failures: Default::default(),
         });
 
         registry.set_launcher(Arc::new(RuntimeLauncher {
@@ -2726,6 +3486,7 @@ mod member_tests {
             publisher,
             wake,
             swarm,
+            member_failures: Default::default(),
         });
         registry.set_launcher(Arc::new(RuntimeLauncher {
             runtime: Arc::clone(&runtime),
@@ -3056,6 +3817,27 @@ mod member_tests {
             Some(live_delivery.as_str()),
             "the live event and the journal record describe one delivery"
         );
+        let delivered_index = conversation
+            .messages()
+            .iter()
+            .position(|message| {
+                message.role == dx_core::message::Role::User
+                    && message.text() == "from the coordinator"
+            })
+            .expect("delivered message index");
+        assert_eq!(
+            conversation.turn_at(delivered_index),
+            0,
+            "member wake input must carry turn 0, matching its journal line"
+        );
+        let answer_index = conversation
+            .messages()
+            .iter()
+            .position(|message| {
+                message.role == dx_core::message::Role::Assistant && message.text() == "second turn"
+            })
+            .expect("second assistant turn");
+        assert_eq!(conversation.turn_at(answer_index), 2);
     }
 
     /// A post that mentions a working member reaches it in the turn it is
@@ -4099,7 +4881,7 @@ mod member_tests {
                 else {
                     panic!("unexpected record kind: {:?}", record.kind);
                 };
-                assert_eq!(agent, "a1");
+                assert_eq!(agent.as_ref(), "a1");
 
                 if matches!(nested_event(event), AgentEvent::TextCompleted { .. }) {
                     break;
@@ -4219,7 +5001,7 @@ mod member_tests {
         assert!(
             records.iter().all(|record| matches!(
                 &record.kind,
-                EventKind::Agent { origin: Origin::Member { agent }, .. } if agent == "a1"
+                EventKind::Agent { origin: Origin::Member { agent }, .. } if agent.as_ref() == "a1"
             )),
             "{records:?}"
         );
@@ -4265,7 +5047,7 @@ mod member_tests {
                     failure: Some(failure),
                 } = record.kind
                 {
-                    assert_eq!(agent, "a1");
+                    assert_eq!(agent.as_ref(), "a1");
                     assert!(
                         matches!(nested_event(&event), AgentEvent::Error { .. }),
                         "failure metadata stays beside its error event: {event:?}"
@@ -4789,7 +5571,7 @@ mod member_tests {
                     ..
                 } if posted_swarm == &swarm
                     && from == dx_core::board::DX
-                    && text.contains("budget of $1 exhausted") =>
+                    && text.contains("budget of $1.00 exhausted") =>
                 {
                     Some(text.clone())
                 }
@@ -4820,5 +5602,611 @@ mod member_tests {
         );
 
         let _ = runtime.registry.remove(&[id]);
+    }
+    /// The failure record reconstructs a member's collapsed and closed view:
+    /// before first token, after a completed tool, and from a session fallback
+    /// when no child journal exists.
+    #[tokio::test]
+    async fn session_member_failure_delivery() {
+        // 1. A classified failure before the first token carries one safe
+        // bounded diagnostic and never copies the raw provider body.
+        let dir = tempfile::tempdir().expect("state dir");
+        let provider = FailureScriptProvider::new(vec![vec![Err(ProviderError::Other(
+            "RAW_BODY_SENTINEL".to_owned(),
+        )
+        .classified(Some(ProviderFailure::QuotaExhausted)))]]);
+        let (runtime, mut received) =
+            publisher_runtime(dir.path(), ToolRegistry::new(), Arc::new(provider), 64);
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member registers");
+        wait_for_member_report(&runtime, &id).await;
+
+        let mut events = Vec::new();
+        while let Ok(record) = received.try_recv() {
+            if let EventKind::Agent { event, .. } = record.kind {
+                events.push(*event);
+            }
+        }
+        let failure = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::MemberFailure {
+                    agent,
+                    turn,
+                    message,
+                    position,
+                    launch,
+                } => Some((agent.clone(), *turn, message.clone(), *position, *launch)),
+                _ => None,
+            })
+            .expect("the member publishes its failure");
+        assert_eq!(failure.0, "a1");
+        assert_eq!(failure.1, 1, "the failure belongs to its turn");
+        assert!(failure.3 > 0, "the failure carries its event position");
+        assert!(
+            !failure.4,
+            "a launched member failure is not a failed launch"
+        );
+        assert!(
+            failure.2.contains("Quota exhausted"),
+            "the safe category is missing: {}",
+            failure.2
+        );
+        assert!(
+            !failure.2.contains("RAW_BODY_SENTINEL"),
+            "a raw provider body was copied: {}",
+            failure.2
+        );
+
+        let session_dir = runtime.paths.session_dir("session-1");
+        let journal_path = ChildJournal::path_for(&session_dir, "a1");
+        let journal_text = std::fs::read_to_string(&journal_path).expect("child journal");
+        assert!(
+            journal_text.contains("\"kind\":\"member_failure\""),
+            "the failure record is not journaled: {journal_text}"
+        );
+        assert!(
+            !journal_text.contains("RAW_BODY_SENTINEL"),
+            "a raw provider body was journaled: {journal_text}"
+        );
+        let view = ChildJournal::load_view(&session_dir, "a1", false).expect("view");
+        let record = view.failure.expect("the failure record replays");
+        assert_eq!(record.agent, "a1");
+        assert_eq!(record.turn, 1);
+        assert!(!record.launch);
+        assert_eq!(record.message, failure.2);
+        let stored = runtime
+            .member_failure("session-1", "a1")
+            .expect("the bounded session fallback is stored alongside the journal");
+        assert_eq!(stored.message, failure.2);
+        let entries = crate::runtime::requests::member_history_entries(
+            &view.conversation,
+            view.nested_audit,
+            &view.reasoning_history,
+            Some(record.message.as_str()),
+        );
+        assert!(
+            matches!(
+                entries.last(),
+                Some(entry)
+                    if entry.role == dx_core::event::HistoryRole::Error
+                        && entry.text.contains("Quota exhausted")
+            ),
+            "the history projects the failure outside model messages: {entries:?}"
+        );
+
+        // 2. A failure after a completed tool keeps the work, then the safe
+        // diagnostic, in the member's journal even though the view never opened.
+        let dir = tempfile::tempdir().expect("state dir");
+        let tool_call = ToolCall::new(
+            "call-1",
+            "read_file",
+            serde_json::json!({ "path": "README.md" }),
+        );
+        let provider = FailureScriptProvider::new(vec![
+            vec![
+                Ok(ProviderEvent::ToolCallComplete(tool_call)),
+                Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+            ],
+            vec![Err(ProviderError::Other(
+                "provider failed after the completed tool".to_owned(),
+            ))],
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(super::tests::named("read_file", ToolEffect::ReadOnly));
+        let (runtime, _received) = publisher_runtime(dir.path(), tools, Arc::new(provider), 64);
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member registers");
+        wait_for_member_report(&runtime, &id).await;
+
+        let session_dir = runtime.paths.session_dir("session-1");
+        let view = ChildJournal::load_view(&session_dir, "a1", false).expect("view");
+        let failure = view.failure.expect("the failure after the tool is kept");
+        assert_eq!(failure.message, "provider request failed");
+        let entries = crate::runtime::requests::member_history_entries(
+            &view.conversation,
+            view.nested_audit,
+            &view.reasoning_history,
+            Some(failure.message.as_str()),
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.role == dx_core::event::HistoryRole::Tool),
+            "the completed tool was lost: {entries:?}"
+        );
+        assert!(
+            matches!(
+                entries.last(),
+                Some(entry)
+                    if entry.role == dx_core::event::HistoryRole::Error
+                        && entry.text == "provider request failed"
+            ),
+            "the failure did not follow the tool work: {entries:?}"
+        );
+
+        // 3. A launch/bootstrap refusal is distinct from a runtime failure and
+        // uses the session-scoped fallback because no child journal exists.
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) =
+            routing_runtime_with_publisher(dir.path(), ToolRegistry::new(), 64);
+        let mut refused = request(Isolation::Shared, None);
+
+        refused.profile.route = Some("not-a-billing-route".to_owned());
+        runtime
+            .registry
+            .register(refused)
+            .expect("the refusing member registers");
+        wait_for_member_report(&runtime, &AgentId::new("a1")).await;
+
+        let mut events = Vec::new();
+        while let Ok(record) = received.try_recv() {
+            if let EventKind::Agent { event, .. } = record.kind {
+                events.push(*event);
+            }
+        }
+        let launch = events
+            .iter()
+            .find_map(|event| match event {
+                AgentEvent::MemberFailure {
+                    launch, message, ..
+                } => Some((*launch, message.clone())),
+                _ => None,
+            })
+            .expect("the refused launch publishes its failure");
+        assert!(launch.0, "a bootstrap refusal is marked as a failed launch");
+        assert!(launch.1.contains("could not start"), "{}", launch.1);
+        assert!(
+            !ChildJournal::path_for(&runtime.paths.session_dir("session-1"), "a1").exists(),
+            "a refused launch must not create a child journal"
+        );
+        let fallback = runtime
+            .member_failure("session-1", "a1")
+            .expect("the session fallback keeps the launch failure");
+        assert!(fallback.launch);
+        assert!(fallback.message.contains("could not start"));
+
+        // 4. Cancelling a member while it waits for the model records no
+        // failure and emits no synthetic error.
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) = publisher_runtime(
+            dir.path(),
+            ToolRegistry::new(),
+            Arc::new(PendingProvider),
+            64,
+        );
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member registers");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if runtime
+                    .registry
+                    .snapshots_of(std::slice::from_ref(&id))
+                    .first()
+                    .is_some_and(|snapshot| snapshot.status == ChildStatus::Working)
+                {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the member is working");
+        runtime.registry.pause(std::slice::from_ref(&id));
+        wait_for_member_report(&runtime, &id).await;
+
+        let mut events = Vec::new();
+        while let Ok(record) = received.try_recv() {
+            if let EventKind::Agent { event, .. } = record.kind {
+                events.push(*event);
+            }
+        }
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::AgentEvent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::Error { .. })
+            )),
+            "cancellation emitted a synthetic error: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::MemberFailure { .. })),
+            "cancellation is not a member failure: {events:?}"
+        );
+        let view = ChildJournal::load_view(&runtime.paths.session_dir("session-1"), "a1", false)
+            .expect("view");
+        assert!(
+            view.failure.is_none(),
+            "cancellation wrote a failure record: {:?}",
+            view.failure
+        );
+    }
+
+    #[tokio::test]
+    async fn child_cancel_wait_retains_cancelled_state() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) = publisher_runtime(
+            dir.path(),
+            ToolRegistry::new(),
+            Arc::new(PendingProvider),
+            64,
+        );
+        let id = AgentId::new("a1");
+
+        runtime
+            .registry
+            .register(request(Isolation::Shared, None))
+            .expect("the member registers");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if runtime
+                    .registry
+                    .snapshots_of(std::slice::from_ref(&id))
+                    .first()
+                    .is_some_and(|snapshot| snapshot.status == ChildStatus::Working)
+                {
+                    return;
+                }
+
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the member is working");
+
+        runtime.registry.pause(std::slice::from_ref(&id));
+        wait_for_member_report(&runtime, &id).await;
+
+        let report = runtime.registry.report(&id).expect("the paused report");
+        assert_eq!(report.status, ChildStatus::Paused);
+        assert!(
+            report.summary.contains("interrupted mid-turn"),
+            "{}",
+            report.summary
+        );
+
+        let mut events = Vec::new();
+        while let Ok(record) = received.try_recv() {
+            if let EventKind::Agent { event, .. } = record.kind {
+                events.push(*event);
+            }
+        }
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                AgentEvent::AgentEvent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::TurnFinished { reason, .. } if *reason == dx_core::TurnFinishReason::Cancelled)
+            )),
+            "the member turn did not finish Cancelled: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::AgentEvent { event, .. }
+                    if matches!(event.as_ref(), AgentEvent::Error { .. })
+            )) && !events.iter().any(|event| matches!(
+                event,
+                AgentEvent::Error { .. } | AgentEvent::MemberFailure { .. }
+            )),
+            "cancellation emitted an error or failure: {events:?}"
+        );
+        assert!(
+            !format!("{events:?}").contains("turn cancelled while waiting for the model"),
+            "synthetic cancellation text reached the stream: {events:?}"
+        );
+
+        let session_dir = runtime.paths.session_dir("session-1");
+        let view = ChildJournal::load_view(&session_dir, "a1", false).expect("view");
+        assert!(view.failure.is_none(), "{:?}", view.failure);
+        let journal_text =
+            std::fs::read_to_string(ChildJournal::path_for(&session_dir, "a1")).expect("journal");
+        assert!(
+            !journal_text.contains("member_failure"),
+            "cancellation journaled a failure: {journal_text}"
+        );
+    }
+    #[test]
+    fn member_failure_diagnostic_sanitization() {
+        let route = Some("test-route");
+        let cases: Vec<(dx_core::AgentError, &str)> = vec![
+            (
+                ProviderError::Upstream {
+                    status: 500,
+                    message: "RAW_BODY_SENTINEL".to_owned(),
+                    retry_after_ms: None,
+                }
+                .into(),
+                "provider returned HTTP 500",
+            ),
+            (
+                ProviderError::Other("RAW_BODY_SENTINEL".to_owned()).into(),
+                "provider request failed",
+            ),
+            (
+                ProviderError::Other("RAW_BODY_SENTINEL".to_owned())
+                    .classified(Some(ProviderFailure::QuotaExhausted))
+                    .into(),
+                "Quota exhausted",
+            ),
+            (
+                ProviderError::Auth("RAW_BODY_SENTINEL".to_owned()).into(),
+                "provider authentication failed",
+            ),
+            (
+                ProviderError::MissingCredentials.into(),
+                "missing provider credentials",
+            ),
+            (
+                ProviderError::UnsupportedModel("RAW_BODY_SENTINEL".to_owned()).into(),
+                "model is not available",
+            ),
+            (
+                ProviderError::RateLimited {
+                    message: "RAW_BODY_SENTINEL".to_owned(),
+                    retry_after_ms: Some(10),
+                }
+                .into(),
+                "provider rate limited the request",
+            ),
+            (
+                ProviderError::PaymentRequired {
+                    message: "RAW_BODY_SENTINEL".to_owned(),
+                    retry_after_ms: None,
+                    limit_source: Some("RAW_BODY_SENTINEL".to_owned()),
+                }
+                .into(),
+                "provider payment required",
+            ),
+            (
+                ProviderError::Transport("RAW_BODY_SENTINEL".to_owned()).into(),
+                "transport error",
+            ),
+            (
+                ProviderError::MalformedStream("RAW_BODY_SENTINEL".to_owned()).into(),
+                "malformed provider stream",
+            ),
+            (
+                ProviderError::MalformedToolCall {
+                    index: 2,
+                    message: "RAW_BODY_SENTINEL".to_owned(),
+                }
+                .into(),
+                "invalid arguments for tool call 2",
+            ),
+            (
+                ProviderError::IncompleteStream("RAW_BODY_SENTINEL".to_owned()).into(),
+                "provider stream ended before completion",
+            ),
+            (
+                ProviderError::StreamFailure {
+                    kind: "context_length_exceeded",
+                    message: "provider stream failed safely",
+                }
+                .into(),
+                "provider stream failed safely",
+            ),
+            (
+                ProviderError::Cancelled.into(),
+                "provider request cancelled",
+            ),
+            (
+                ProviderError::Classified(
+                    Box::new(ProviderError::Other("RAW_BODY_SENTINEL".to_owned())),
+                    ProviderFailure::ContextOverflow,
+                )
+                .into(),
+                "Context overflow",
+            ),
+            (
+                dx_core::AgentError::ContextOverflow("RAW_BODY_SENTINEL".to_owned()),
+                "context overflow",
+            ),
+            (
+                dx_core::AgentError::Compaction("RAW_BODY_SENTINEL".to_owned()),
+                "context compaction failed",
+            ),
+            (
+                dx_core::AgentError::Journal("RAW_BODY_SENTINEL".to_owned()),
+                "session journal failed",
+            ),
+            (
+                dx_core::AgentError::InputRequired("RAW_BODY_SENTINEL".to_owned()),
+                "input required",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            let message = super::safe_member_failure(&error, route);
+            assert!(
+                !message.contains("RAW_BODY_SENTINEL"),
+                "raw provider text escaped: {message}"
+            );
+            assert!(message.contains(expected), "{expected}: {message}");
+            assert!(message.chars().count() <= 512, "{message}");
+        }
+
+        let dirty = format!("\u{1b}[31m{}\n\u{7}", "x".repeat(600));
+        let bounded = super::bounded_failure_diagnostic(&dirty);
+        assert!(bounded.chars().count() <= 512);
+        assert!(bounded.ends_with('…'));
+        assert!(!bounded.contains('\u{1b}'));
+        assert!(!bounded.contains('\u{7}'));
+    }
+
+    #[tokio::test]
+    async fn member_failure_stream_and_journal_are_sanitized() {
+        let cases = [
+            (
+                ProviderError::Upstream {
+                    status: 500,
+                    message: "RAW_BODY_SENTINEL".to_owned(),
+                    retry_after_ms: None,
+                },
+                "provider returned HTTP 500",
+            ),
+            (
+                ProviderError::Other("RAW_BODY_SENTINEL".to_owned()),
+                "provider request failed",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            let dir = tempfile::tempdir().expect("state dir");
+            let provider = FailureScriptProvider::new(vec![vec![Err(error)]]);
+            let (runtime, mut received) =
+                publisher_runtime(dir.path(), ToolRegistry::new(), Arc::new(provider), 64);
+            let id = AgentId::new("a1");
+
+            runtime
+                .registry
+                .register(request(Isolation::Shared, None))
+                .expect("the member registers");
+            wait_for_member_report(&runtime, &id).await;
+
+            let mut events = Vec::new();
+            while let Ok(record) = received.try_recv() {
+                if let EventKind::Agent { event, .. } = record.kind {
+                    events.push(*event);
+                }
+            }
+            assert!(
+                !format!("{events:?}").contains("RAW_BODY_SENTINEL"),
+                "raw provider text reached the event stream: {events:?}"
+            );
+            let failure = events
+                .iter()
+                .find_map(|event| match event {
+                    AgentEvent::MemberFailure { message, .. } => Some(message.clone()),
+                    _ => None,
+                })
+                .expect("the member publishes its failure");
+            assert!(
+                failure.contains(expected),
+                "expected `{expected}` in `{failure}`"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::AgentFinished { summary, .. } if !summary.contains("RAW_BODY_SENTINEL")
+                )),
+                "the finished report leaked raw provider text: {events:?}"
+            );
+
+            let session_dir = runtime.paths.session_dir("session-1");
+            let journal_text = std::fs::read_to_string(ChildJournal::path_for(&session_dir, "a1"))
+                .expect("journal");
+            assert!(
+                !journal_text.contains("RAW_BODY_SENTINEL"),
+                "raw provider text was journaled: {journal_text}"
+            );
+            let view = ChildJournal::load_view(&session_dir, "a1", false).expect("view");
+            let record = view.failure.expect("failure record");
+            assert!(!record.message.contains("RAW_BODY_SENTINEL"));
+            assert!(record.message.contains(expected));
+            assert_eq!(
+                runtime
+                    .member_failure("session-1", "a1")
+                    .expect("session fallback")
+                    .message,
+                record.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_sink_shares_member_origin_and_keeps_wrapped_agent_visible() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let (runtime, mut received) =
+            scripted_runtime_with_publisher(dir.path(), ToolRegistry::new(), Vec::new(), 8);
+        let nested = NestedEmitter::new(&runtime, AgentId::new("a1"));
+        let cancel = CancellationToken::new();
+        let emitter = nested.event_emitter(cancel.clone(), None);
+
+        for text in ["one", "two"] {
+            assert!(
+                emitter
+                    .send(AgentEvent::TextDelta {
+                        text: text.to_owned(),
+                    })
+                    .await
+            );
+        }
+
+        let first = received.recv().await.expect("first delta");
+        let second = received.recv().await.expect("second delta");
+        let mut origins = Vec::new();
+        for (record, expected_text) in [(&first, "one"), (&second, "two")] {
+            match &record.kind {
+                EventKind::Agent {
+                    event,
+                    origin: Origin::Member { agent },
+                    ..
+                } => {
+                    assert_eq!(agent.as_ref(), "a1");
+                    origins.push(Arc::clone(agent));
+                    match event.as_ref() {
+                        AgentEvent::AgentEvent {
+                            agent: wrapped,
+                            event,
+                        } => {
+                            assert_eq!(wrapped, "a1");
+                            assert!(matches!(
+                                event.as_ref(),
+                                AgentEvent::TextDelta { text } if text == expected_text
+                            ));
+                        }
+                        other => panic!("member delta was not wrapped: {other:?}"),
+                    }
+                }
+                other => panic!("unexpected record: {other:?}"),
+            }
+            assert!(
+                record
+                    .identity
+                    .as_ref()
+                    .and_then(|identity| identity.occurrence)
+                    .is_some(),
+                "nested delta identity remained visible"
+            );
+        }
+        assert!(
+            Arc::ptr_eq(&origins[0], &origins[1]),
+            "nested sink events must share one member origin allocation"
+        );
     }
 }

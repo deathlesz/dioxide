@@ -872,6 +872,102 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ledger_copy_with_empty_request_id_merges_once() {
+        let (_dir, paths) = state();
+        let mut journal_with_cache = usage(
+            "",
+            "vendor/old",
+            "root",
+            4,
+            1,
+            Some("0.4"),
+            Some("reported_usd"),
+            "gen-journal-cache",
+            Some(1797206400),
+        );
+
+        journal_with_cache["record"]["usage"]["cache_read_tokens"] = json!(3);
+        journal_with_cache["record"]["usage"]["cache_write_tokens"] = json!(2);
+
+        let journal_without_cache = usage(
+            "",
+            "vendor/old",
+            "root",
+            6,
+            2,
+            Some("0.6"),
+            Some("reported_usd"),
+            "gen-ledger-cache",
+            Some(1797206401),
+        );
+
+        write(
+            &paths.root,
+            "sessions/session-a/journal.jsonl",
+            &lines(vec![
+                header("session-a", 1797206400),
+                journal_with_cache,
+                journal_without_cache,
+            ]),
+        );
+
+        let ledger_entry =
+            |generation: &str, input: u64, output: u64, cost: &str, cache: Option<(u64, u64)>| {
+                let mut value = json!({
+                    "v": 1,
+                    "session_id": "session-a",
+                    "request_id": "",
+                    "generation_id": generation,
+                    "model": "vendor/old",
+                    "agent": "root",
+                    "kind": "turn",
+                    "input_tokens": input,
+                    "output_tokens": output,
+                    "cost_usd": cost,
+                    "charge_source": "reported_usd",
+                    "recorded_at": 1900000000
+                });
+
+                if let Some((read, write)) = cache {
+                    value["cache_read_tokens"] = json!(read);
+                    value["cache_write_tokens"] = json!(write);
+                }
+
+                value
+            };
+
+        // The journal line carries cache tokens while its legacy ledger copy
+        // lacks them; the reverse holds for the second record.
+        write(
+            &paths.root,
+            "usage/ledger.jsonl",
+            &lines(vec![
+                ledger_entry("gen-journal-cache", 4, 1, "0.4", None),
+                ledger_entry("gen-ledger-cache", 6, 2, "0.6", Some((5, 1))),
+            ]),
+        );
+
+        let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
+
+        assert_eq!(snapshot.totals.logical_requests, 2);
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(10));
+        assert_eq!(snapshot.totals.output_tokens.value(), Some(3));
+        assert_eq!(snapshot.totals.cache_read_tokens.value(), Some(8));
+        assert_eq!(snapshot.totals.cache_write_tokens.value(), Some(3));
+        assert!(!snapshot.totals.cache_read_tokens.is_partial());
+        assert!(!snapshot.totals.cache_write_tokens.is_partial());
+        assert_eq!(
+            snapshot
+                .totals
+                .charges
+                .reported_usd
+                .value()
+                .map(dx_core::usage::Decimal::render),
+            Some("1".to_owned())
+        );
+    }
+
+    #[test]
     fn metrics_export_malformed_ledger_line_is_a_gap_without_losing_journal_totals() {
         let (_dir, paths) = state();
         single_session_journal(&paths, "session-a", 10);

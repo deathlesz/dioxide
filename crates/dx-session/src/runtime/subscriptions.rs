@@ -70,6 +70,8 @@ pub struct AgentSnapshot {
     pub status: ChildStatus,
     pub queued: bool,
     pub model: String,
+    /// The context window normalized for that model and route, when known.
+    pub context_limit: Option<u64>,
     pub turns: u64,
     pub elapsed_ms: u128,
     pub steps: u32,
@@ -139,16 +141,71 @@ pub enum CatalogSnapshot {
     },
 }
 
-/// One configured MCP server, as the `/mcp` report shows it.
+/// A lifecycle action the session can take for one MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpAction {
+    Stop,
+    Resume,
+}
+
+/// Typed lifecycle of one configured MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpLifecycle {
+    /// A connection is being prepared or resumed.
+    Starting,
+    /// The server is connected and admitting calls.
+    Running,
+    /// Admission is closed and admitted calls are draining before disconnect.
+    Stopping { active_calls: usize },
+    /// Stopped for this session; `actions.resume` says whether it can restart.
+    Stopped,
+    /// Configuration or trust rules kept the server from starting.
+    Skipped,
+    /// Startup, handshake, or discovery failed.
+    Failed,
+}
+
+impl McpLifecycle {
+    /// The status word shown in the drawer.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Running => "running",
+            Self::Stopping { .. } => "stopping",
+            Self::Stopped => "stopped",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for McpLifecycle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Which lifecycle controls the drawer currently offers for one server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpActions {
+    pub stop: bool,
+    pub resume: bool,
+}
+
+/// One configured MCP server, as the `/mcp` drawer shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerRow {
     pub name: String,
-    /// `ready`, `skipped`, `failed`, or `stopped`.
-    pub state: String,
+    /// The typed lifecycle state, never parsed from the detail text.
+    pub state: McpLifecycle,
     /// Model-visible tool names this server contributed, sorted.
     pub tools: Vec<String>,
-    /// Why it is not ready; empty when it is.
+    /// Why it is not ready; empty while running.
     pub detail: String,
+    /// Identity of this row's generation, captured by actions before async work.
+    pub generation: u64,
+    /// Actions currently available for this row.
+    pub actions: McpActions,
 }
 
 /// MCP startup and retirement state.
@@ -240,6 +297,38 @@ pub enum LimitsView {
     },
 }
 
+/// Identity of one ChatGPT sign-in attempt.
+///
+/// The session epoch keeps a publication from an earlier session from being
+/// mistaken for the current one, and the generation is assigned by the
+/// interface so a cancelled attempt's late updates can never match a newer
+/// form.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChatGptLoginAttempt {
+    pub epoch: u64,
+    pub generation: u64,
+}
+
+/// One tagged update of the current ChatGPT sign-in attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatGptLoginUpdate {
+    /// The runtime accepted the attempt and is preparing its authorize link.
+    Started,
+    /// The trusted authorize URL is ready for this attempt.
+    Link(dx_core::Secret),
+    /// The attempt was cancelled before it could complete.
+    Cancelled,
+    /// The attempt completed, whether it succeeded or reported a real error.
+    Result,
+}
+
+/// A ChatGPT login publication carrying its session epoch and attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatGptLoginSnapshot {
+    pub attempt: ChatGptLoginAttempt,
+    pub update: ChatGptLoginUpdate,
+}
+
 /// One limits answer tagged with the opaque request generation it belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitsSnapshot {
@@ -271,7 +360,7 @@ pub(crate) struct WatchHub {
     catalog: SnapshotSender<CatalogSnapshot>,
     mcp: SnapshotSender<McpSnapshot>,
     auth: SnapshotSender<AuthSnapshot>,
-    chatgpt_login: SnapshotSender<Option<dx_core::Secret>>,
+    chatgpt_login: SnapshotSender<Option<ChatGptLoginSnapshot>>,
     limits: SnapshotSender<LimitsSnapshot>,
     btw: SnapshotSender<SideAnswerSnapshot>,
     pub(crate) notify: Arc<Notify>,
@@ -501,7 +590,7 @@ impl WatchHub {
 
     pub(crate) fn subscribe_chatgpt_login(
         &self,
-    ) -> watch::Receiver<Versioned<Option<dx_core::Secret>>> {
+    ) -> watch::Receiver<Versioned<Option<ChatGptLoginSnapshot>>> {
         Self::subscribe(&self.chatgpt_login, self.epoch.load(Ordering::Acquire))
     }
 
@@ -586,14 +675,8 @@ impl WatchHub {
         }
     }
 
-    pub(crate) fn publish_chatgpt_login(&self, value: Option<dx_core::Secret>) {
-        Self::publish(
-            &self.chatgpt_login,
-            &self.epoch,
-            self.epoch.load(Ordering::Acquire),
-            value,
-            true,
-        );
+    pub(crate) fn publish_chatgpt_login(&self, epoch: u64, value: Option<ChatGptLoginSnapshot>) {
+        Self::publish(&self.chatgpt_login, &self.epoch, epoch, value, true);
     }
 
     pub(crate) fn current_epoch(&self) -> u64 {
@@ -635,5 +718,61 @@ impl WatchHub {
 
     pub(crate) fn publish_context(&self, epoch: u64, value: ContextSnapshot, force: bool) {
         Self::publish(&self.context, &self.epoch, epoch, value, force);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(context_limit: Option<u64>) -> AgentSnapshot {
+        AgentSnapshot {
+            id: "a1".to_owned(),
+            name: Some("ui".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            status: dx_core::subagent::ChildStatus::Sleeping,
+            queued: false,
+            model: "vendor/member".to_owned(),
+            context_limit,
+            turns: 1,
+            elapsed_ms: 1_000,
+            steps: 1,
+            swarm: None,
+            worktree: None,
+            branch: None,
+            report: None,
+        }
+    }
+
+    #[test]
+    fn member_snapshot_publishes_limit_with_its_model() {
+        let hub = WatchHub::new(1);
+        let mut receiver = hub.subscribe_agents();
+
+        hub.publish_agents(
+            1,
+            AgentsSnapshot {
+                agents: vec![agent(Some(400_000))],
+            },
+            false,
+        );
+        let first = receiver.borrow_and_update().clone();
+        assert_eq!(first.value.agents[0].model, "vendor/member");
+        assert_eq!(first.value.agents[0].context_limit, Some(400_000));
+
+        hub.publish_agents(
+            1,
+            AgentsSnapshot {
+                agents: vec![agent(None)],
+            },
+            false,
+        );
+        let second = receiver.borrow_and_update().clone();
+        assert!(
+            second.version > first.version,
+            "a changed limit republishes"
+        );
+        assert_eq!(second.value.agents[0].context_limit, None);
     }
 }

@@ -402,6 +402,7 @@ fn transcript() -> AppState {
                 duration: None,
                 placement: Default::default(),
                 images: Vec::new(),
+                facts: None,
             },
             _ => Entry::User(
                 format!("prompt {index} with a little more text to wrap"),
@@ -422,9 +423,9 @@ fn toggle_expanded_20k(bencher: Bencher) {
             let mut layout = TranscriptLayout::default();
 
             {
-                let view = state.view();
+                let mut view = state.view();
 
-                layout.sync(&view, WIDTH);
+                layout.sync(&mut view, WIDTH);
             }
 
             (state, layout)
@@ -432,9 +433,9 @@ fn toggle_expanded_20k(bencher: Bencher) {
         .bench_local_values(|(mut state, mut layout)| {
             state.toggle_expanded();
 
-            let view = state.view();
+            let mut view = state.view();
 
-            layout.sync(&view, WIDTH);
+            layout.sync(&mut view, WIDTH);
             black_box(layout.total_lines())
         });
 }
@@ -450,9 +451,9 @@ fn toggle_expanded_20k_before(bencher: Bencher) {
 
             let mut layout = TranscriptLayout::default();
 
-            let view = state.view();
+            let mut view = state.view();
 
-            layout.sync(&view, WIDTH);
+            layout.sync(&mut view, WIDTH);
             black_box(layout.total_lines())
         });
 }
@@ -491,6 +492,7 @@ fn root_entries() -> Vec<Entry> {
                 duration: None,
                 placement: Default::default(),
                 images: Vec::new(),
+                facts: None,
             },
             _ => Entry::Assistant(reply.clone()),
         })
@@ -518,6 +520,7 @@ fn bench_agent(index: usize) -> AgentView {
         group: None,
         role: "worker".to_owned(),
         model: "vendor/model".to_owned(),
+        context_limit: None,
         turns: u64::try_from(index).unwrap_or(0),
         queued: false,
         status,
@@ -565,7 +568,11 @@ fn swarm_frame() -> (Terminal<TestBackend>, AppState, TranscriptLayout) {
     let mut state = swarm_state();
     let mut layout = TranscriptLayout::default();
 
-    layout.sync(&state.view(), WIDTH);
+    {
+        let mut view = state.view();
+
+        layout.sync(&mut view, WIDTH);
+    }
 
     (terminal, state, layout)
 }
@@ -655,6 +662,7 @@ fn swarm_nested_burst_frame(bencher: Bencher) {
                         truncated: false,
                         process_id: None,
                         images: Vec::new(),
+                        facts: None,
                     },
                     _ => AgentEvent::TextDelta {
                         text: "streamed member prose again and again ".to_owned(),
@@ -725,6 +733,7 @@ fn swarm_member_view_burst_frame(bencher: Bencher) {
                                 truncated: false,
                                 process_id: None,
                                 images: Vec::new(),
+                                facts: None,
                             },
                             _ => AgentEvent::TextDelta {
                                 text: "streamed member prose again and again ".to_owned(),

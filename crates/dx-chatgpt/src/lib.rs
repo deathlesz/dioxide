@@ -1,8 +1,6 @@
 //! ChatGPT subscription inference using the public Responses API.
 mod request;
 mod response;
-mod usage;
-pub use usage::UsageWindow;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -23,7 +21,7 @@ use dx_openai::{
 use futures_util::StreamExt;
 use serde::Deserialize;
 
-pub const PROVIDER_ID: &str = "chatgpt";
+pub use request::PROVIDER_ID;
 const ORIGIN: &str = "https://api.openai.com";
 pub const CATALOG_ENDPOINT: &str = "https://api.openai.com/v1/models";
 type Sender = tokio::sync::mpsc::Sender<Result<ProviderEvent, ProviderError>>;
@@ -172,17 +170,18 @@ impl ChatGptClient {
         sender: &Sender,
         output: &mut ReplayGuard,
     ) -> Result<(), AttemptFailure> {
-        let response = tokio::time::timeout(
-            self.stream_idle_timeout,
-            self.http
-                .post(url)
-                .bearer_auth(token.expose())
-                .json(body)
-                .send(),
-        )
-        .await
-        .map_err(|_| AttemptFailure::rejected(stalled(self.stream_idle_timeout)))?
-        .map_err(|error| AttemptFailure::rejected(transport_error(error)))?;
+        let mut builder = self.http.post(url).bearer_auth(token.expose()).json(body);
+        if let Some(session_id) = request::session_id(request)
+            && let Ok(value) = reqwest::header::HeaderValue::from_str(session_id)
+        {
+            builder = builder
+                .header("session-id", value.clone())
+                .header("x-client-request-id", value);
+        }
+        let response = tokio::time::timeout(self.stream_idle_timeout, builder.send())
+            .await
+            .map_err(|_| AttemptFailure::rejected(stalled(self.stream_idle_timeout)))?
+            .map_err(|error| AttemptFailure::rejected(transport_error(error)))?;
 
         if !response.status().is_success() {
             return Err(AttemptFailure::rejected(rejection(response).await));
@@ -190,7 +189,7 @@ impl ChatGptClient {
 
         let mut bytes = response.bytes_stream();
         let mut decoder = SseDecoder::new();
-        let mut state = response::Assembler::default();
+        let mut state = response::Assembler::new(&request.model);
 
         loop {
             let chunk = tokio::time::timeout(self.stream_idle_timeout, bytes.next())
@@ -418,8 +417,8 @@ mod tests {
     use std::time::Duration;
 
     use dx_core::{
-        Content, FinishReason, Message, Provider, ProviderError, ProviderEvent, ProviderRequest,
-        ReasoningEffort,
+        Content, Continuation, FinishReason, Message, Provider, ProviderError, ProviderEvent,
+        ProviderRequest, ReasoningEffort,
     };
     use dx_http::ProxyPolicy;
     use dx_openai::RetryPolicy;
@@ -537,6 +536,7 @@ mod tests {
         let [
             ProviderEvent::ReasoningDelta(summary),
             ProviderEvent::ToolCallComplete(call),
+            ProviderEvent::Continuation(continuation),
             ProviderEvent::Usage(usage),
             ProviderEvent::Finished(FinishReason::ToolCalls),
         ] = events.as_slice()
@@ -544,6 +544,8 @@ mod tests {
             panic!("unexpected events: {events:?}")
         };
         assert_eq!(summary, "Thinking");
+        assert_eq!(continuation.provider, "chatgpt");
+        assert_eq!(continuation.model, "gpt-5-mini");
         assert_eq!(usage.cache_read_tokens, Some(4));
         assert_eq!(usage.cache_write_tokens, Some(6));
         assert_eq!(usage.reasoning_tokens, Some(3));
@@ -569,20 +571,215 @@ mod tests {
         assert_eq!(records[0].authorization.as_deref(), Some("Bearer test-key"));
         let body = &records[1].body;
         assert_eq!(body["store"], false);
-        assert_eq!(body["reasoning"], json!({"effort": "low"}));
+        assert!(body.get("instructions").is_none());
+        assert_eq!(
+            body["input"][0],
+            json!({"role":"developer","content":"instructions"})
+        );
+        assert_eq!(
+            body["reasoning"],
+            json!({"effort": "low", "summary": "auto"})
+        );
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert!(body.get("max_output_tokens").is_none());
         assert_eq!(body["tools"][0]["type"], "namespace");
         assert_eq!(body["tools"][0]["name"], "dx");
         assert_eq!(body["tools"][0]["tools"][0]["strict"], false);
-        assert_eq!(body["input"][1]["call_id"], "call_openai");
-        assert_eq!(body["input"][1]["call_id"], body["input"][2]["call_id"]);
-        assert_ne!(body["input"][3]["call_id"], "legacy/1");
-        assert_eq!(body["input"][3]["call_id"], body["input"][4]["call_id"]);
+        assert_eq!(body["input"][2]["call_id"], "call_openai");
+        assert_eq!(body["input"][2]["call_id"], body["input"][3]["call_id"]);
+        assert_ne!(body["input"][4]["call_id"], "legacy/1");
+        assert_eq!(body["input"][4]["call_id"], body["input"][5]["call_id"]);
         assert_eq!(
-            body["input"][5],
+            body["input"][6],
             json!({"role":"assistant","content":"previous assistant text"})
         );
         assert!(!body.to_string().contains("Thinking"));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_summary_once_dedupes_streamed_and_completed() {
+        struct Case {
+            name: &'static str,
+            events: Vec<Value>,
+            reasoning: Vec<&'static str>,
+            text: &'static str,
+        }
+
+        let cases = [
+            Case {
+                name: "split summary followed by the same completed item",
+                events: vec![
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":0,"summary_index":0,"delta":""}),
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":0,"summary_index":0,"delta":"Fi"}),
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":0,"summary_index":0,"delta":"rst"}),
+                    json!({"type":"response.output_text.delta","delta":"answer"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_split","type":"reasoning","summary":[{"type":"summary_text","text":"First"}]},
+                        {"id":"msg_1","type":"message","content":[{"type":"output_text","text":"answer"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["Fi", "rst"],
+                text: "answer",
+            },
+            Case {
+                name: "completed item only, repeated in the terminal output",
+                events: vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"id":"rs_done","type":"reasoning","summary":[{"type":"summary_text","text":"Completed only"}]}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_done","type":"reasoning","summary":[{"type":"summary_text","text":"Completed only"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["Completed only"],
+                text: "",
+            },
+            Case {
+                name: "summary text and part done events, with a duplicate",
+                events: vec![
+                    json!({"type":"response.reasoning_summary_text.done","item_id":"rs_text","output_index":1,"summary_index":0,"text":"Done text"}),
+                    json!({"type":"response.reasoning_summary_part.done","item_id":"rs_text","output_index":1,"summary_index":0,"part":{"type":"summary_text","text":"Done text"}}),
+                    json!({"type":"response.reasoning_summary_part.done","item_id":"rs_part","output_index":2,"summary_index":1,"part":{"type":"summary_text","text":"Part done"}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ],
+                reasoning: vec!["Done text", "Part done"],
+                text: "",
+            },
+            Case {
+                name: "output item, text done, part done and completed agree once",
+                events: vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"id":"rs_combo","type":"reasoning","summary":[{"type":"summary_text","text":"Combined"}]}}),
+                    json!({"type":"response.reasoning_summary_text.done","item_id":"rs_combo","output_index":0,"summary_index":0,"text":"Combined"}),
+                    json!({"type":"response.reasoning_summary_part.done","item_id":"rs_combo","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"Combined"}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_combo","type":"reasoning","summary":[{"type":"summary_text","text":"Combined"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["Combined"],
+                text: "",
+            },
+            Case {
+                name: "two distinct reasoning items with identical summary text",
+                events: vec![
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_same_a","type":"reasoning","summary":[{"type":"summary_text","text":"same thought"}]},
+                        {"id":"rs_same_b","type":"reasoning","summary":[{"type":"summary_text","text":"same thought"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["same thought", "same thought"],
+                text: "",
+            },
+            Case {
+                name: "delta missing item_id matches the completed item by output index",
+                events: vec![
+                    json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"First"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_from_delta","type":"reasoning","summary":[{"type":"summary_text","text":"First"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["First"],
+                text: "",
+            },
+            Case {
+                name: "events without item id or output index share the reasoning fallback",
+                events: vec![
+                    json!({"type":"response.reasoning_summary_text.delta","summary_index":0,"delta":"Only"}),
+                    json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"Only"}]}}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+                ],
+                reasoning: vec!["Only"],
+                text: "",
+            },
+            Case {
+                name: "two summary parts and multiple completed items",
+                events: vec![
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_multi","type":"reasoning","summary":[
+                            {"type":"summary_text","text":"part zero"},
+                            {"type":"summary_text","text":"part one"}
+                        ]},
+                        {"id":"rs_second","type":"reasoning","summary":[{"type":"summary_text","text":"other item"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["part zero", "part one", "other item"],
+                text: "",
+            },
+            Case {
+                name: "completed item supplies only the unstreamed suffix",
+                events: vec![
+                    json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_ext","output_index":0,"summary_index":0,"delta":"Com"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_ext","type":"reasoning","summary":[{"type":"summary_text","text":"Completed"}]}
+                    ]}}),
+                ],
+                reasoning: vec!["Com", "pleted"],
+                text: "",
+            },
+            Case {
+                name: "no summary",
+                events: vec![
+                    json!({"type":"response.output_text.delta","delta":"just answer"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"msg_1","type":"message","content":[{"type":"output_text","text":"just answer"}]}
+                    ]}}),
+                ],
+                reasoning: Vec::new(),
+                text: "just answer",
+            },
+            Case {
+                name: "encrypted and raw reasoning only",
+                events: vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":{"id":"rs_secret","type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"RAW-REASONING-SENTINEL"}],"encrypted_content":"ENCRYPTED-SENTINEL","opaque":"OPAQUE-SENTINEL"}}),
+                    json!({"type":"response.output_text.delta","delta":"visible answer"}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"id":"rs_secret","type":"reasoning","content":[{"type":"reasoning_text","text":"RAW-REASONING-SENTINEL"}],"encrypted_content":"ENCRYPTED-SENTINEL","opaque":"OPAQUE-SENTINEL"}
+                    ]}}),
+                ],
+                reasoning: Vec::new(),
+                text: "visible answer",
+            },
+        ];
+        let replies = cases.iter().map(|case| sse(&case.events)).collect();
+        let server = FakeServer::start(replies).await;
+        let client = client(&server);
+
+        for case in &cases {
+            let events: Vec<_> = client.stream(request()).collect().await;
+            let reasoning: Vec<String> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(ProviderEvent::ReasoningDelta(text)) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(reasoning, case.reasoning, "{}", case.name);
+            assert_eq!(streamed_text(&events), case.text, "{}", case.name);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Ok(ProviderEvent::Finished(FinishReason::Stop)))),
+                "{} did not finish as a stop: {events:?}",
+                case.name
+            );
+            let concatenated = reasoning.concat();
+            let visible = format!("{concatenated}{}", case.text);
+            let debug = format!("{events:?}");
+            for sentinel in [
+                "RAW-REASONING-SENTINEL",
+                "ENCRYPTED-SENTINEL",
+                "OPAQUE-SENTINEL",
+            ] {
+                assert!(
+                    !visible.contains(sentinel),
+                    "{} displayed hidden reasoning: {visible:?}",
+                    case.name
+                );
+                assert!(
+                    !debug.contains(sentinel),
+                    "{} leaked hidden payload through event Debug: {debug}",
+                    case.name
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1207,92 +1404,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metrics_limits_chatgpt_reads_only_reported_windows() {
-        let server = FakeServer::start(vec![Reply::json(r#"{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":30,"limit_window_seconds":18000,"reset_at":1900000000},"secondary_window":{"used_percent":0,"limit_window_seconds":604800}}}"#)]).await;
-        let windows = client(&server)
-            .read_limits(
-                &server.base_url(),
-                &dx_core::Secret::new("usage-only"),
-                Some("workspace"),
-            )
-            .await
-            .unwrap();
-        assert_eq!(windows.len(), 2);
-        assert_eq!(
-            (
-                windows[0].name,
-                windows[0].percent_used,
-                windows[0].reset_at
-            ),
-            ("rolling", 30, Some(1900000000))
-        );
-        assert_eq!(
-            (
-                windows[1].name,
-                windows[1].percent_used,
-                windows[1].reset_at
-            ),
-            ("weekly", 0, None)
-        );
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].path, "/backend-api/wham/usage");
-        assert_eq!(
-            requests[0].authorization.as_deref(),
-            Some("Bearer usage-only")
-        );
-        assert_eq!(requests[0].header("chatgpt-account-id"), Some("workspace"));
-    }
-
-    #[tokio::test]
-    async fn metrics_limits_chatgpt_monthly_and_backoff() {
-        let server = FakeServer::start(vec![
-            Reply::json(r#"{"rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":2592000},"secondary_window":null}}"#),
-            Reply::status(429, "private").with_header("Retry-After","7"),
-        ]).await;
-        let token = dx_core::Secret::new("usage-only");
-        let client = client(&server);
-        let windows = client
-            .read_limits(&server.base_url(), &token, None)
-            .await
-            .unwrap();
-        assert_eq!(windows.len(), 1);
-        assert!(windows[0].limited && windows[0].name == "monthly");
-        assert!(matches!(
-            client.read_limits(&server.base_url(), &token, None).await,
-            Err(dx_core::ProviderError::RateLimited {
-                retry_after_ms: Some(7000),
-                ..
-            })
-        ));
-    }
-
-    #[tokio::test]
-    async fn metrics_limits_chatgpt_rejects_bad_data_and_redirects() {
-        for reply in [
-            Reply::json("{}"),
-            Reply::json(
-                r#"{"rate_limit":{"primary_window":{"used_percent":101,"limit_window_seconds":18000}}}"#,
-            ),
-            Reply::status(307, "private").with_header("Location", "/other"),
-            Reply::status(403, "private"),
-        ] {
-            let server = FakeServer::start(vec![reply, Reply::json("{}")]).await;
-            let error = client(&server)
-                .read_limits(
-                    &server.base_url(),
-                    &dx_core::Secret::new("usage-only"),
-                    None,
-                )
-                .await
-                .unwrap_err();
-            assert!(!error.to_string().contains("private"));
-            assert_eq!(server.requests().len(), 1);
-        }
-    }
-
-    #[tokio::test]
     async fn catalog_capabilities_come_from_the_subscription_response() {
         let body = json!({
             "models": [
@@ -1385,33 +1496,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_selected_effort_is_the_only_reasoning_field_on_the_wire() {
+    async fn the_selected_effort_and_summary_are_the_only_reasoning_fields_on_the_wire() {
         // (effort, mapped provider value, expected `reasoning` object)
-        let cases: Vec<(ReasoningEffort, Option<&str>, Option<Value>)> = vec![
-            (ReasoningEffort::Default, None, None),
-            (ReasoningEffort::Off, None, Some(json!({"effort": "none"}))),
+        let cases: Vec<(ReasoningEffort, Option<&str>, Value)> = vec![
+            (ReasoningEffort::Default, None, json!({"summary": "auto"})),
+            (ReasoningEffort::Off, None, json!({"effort": "none"})),
             (
                 ReasoningEffort::Minimal,
                 None,
-                Some(json!({"effort": "minimal"})),
+                json!({"effort": "minimal", "summary": "auto"}),
             ),
-            (ReasoningEffort::Low, None, Some(json!({"effort": "low"}))),
+            (
+                ReasoningEffort::Low,
+                None,
+                json!({"effort": "low", "summary": "auto"}),
+            ),
             (
                 ReasoningEffort::Medium,
                 None,
-                Some(json!({"effort": "medium"})),
+                json!({"effort": "medium", "summary": "auto"}),
             ),
-            (ReasoningEffort::High, None, Some(json!({"effort": "high"}))),
+            (
+                ReasoningEffort::High,
+                None,
+                json!({"effort": "high", "summary": "auto"}),
+            ),
             (
                 ReasoningEffort::XHigh,
                 None,
-                Some(json!({"effort": "xhigh"})),
+                json!({"effort": "xhigh", "summary": "auto"}),
             ),
-            (ReasoningEffort::Max, None, Some(json!({"effort": "max"}))),
+            (
+                ReasoningEffort::Max,
+                None,
+                json!({"effort": "max", "summary": "auto"}),
+            ),
             (
                 ReasoningEffort::High,
                 Some("catalog-spelling"),
-                Some(json!({"effort": "catalog-spelling"})),
+                json!({"effort": "catalog-spelling", "summary": "auto"}),
             ),
         ];
         let replies = cases
@@ -1438,23 +1561,26 @@ mod tests {
         assert_eq!(records.len(), cases.len());
 
         for (record, (effort, value, expected)) in records.iter().zip(&cases) {
-            match expected {
-                None => assert!(
-                    record.body.get("reasoning").is_none(),
-                    "{effort:?} with {value:?} sent {}",
-                    record.body["reasoning"]
-                ),
-                Some(expected) => assert_eq!(
-                    &record.body["reasoning"], expected,
-                    "{effort:?} with {value:?} sent the wrong reasoning field"
-                ),
-            }
+            assert_eq!(
+                &record.body["reasoning"], expected,
+                "{effort:?} with {value:?} sent the wrong reasoning field"
+            );
 
+            if *effort == ReasoningEffort::Off {
+                assert!(record.body.get("include").is_none());
+            } else {
+                assert_eq!(
+                    record.body["include"],
+                    json!(["reasoning.encrypted_content"]),
+                    "{effort:?} forgot encrypted reasoning"
+                );
+            }
             assert!(
                 record.body.get("max_output_tokens").is_none(),
                 "the output budget stays local on this route"
             );
             assert_eq!(record.body["store"], false);
+            assert!(record.body.get("instructions").is_none());
         }
     }
 
@@ -1473,9 +1599,19 @@ mod tests {
         req.session_id = Some("  sess-abc  ".into());
         assert_eq!(
             crate::request::body(&req).unwrap()["prompt_cache_key"],
-            json!("dx:sess-abc")
+            json!("sess-abc")
         );
 
+        req.session_id = Some("   ".into());
+        assert!(
+            crate::request::body(&req)
+                .unwrap()
+                .get("prompt_cache_key")
+                .is_none(),
+            "blank session id omits prompt_cache_key"
+        );
+
+        req.session_id = Some("  sess-abc  ".into());
         req.cache_policy = dx_core::CachePolicy::Disable;
         assert!(
             crate::request::body(&req)
@@ -1487,17 +1623,18 @@ mod tests {
     }
 
     #[test]
-    fn prompt_cache_key_is_capped_to_256_bytes_on_a_char_boundary() {
+    fn prompt_cache_key_is_capped_to_64_chars_on_a_char_boundary() {
         let mut req = request();
-        // A multi-byte tail proves the cap cuts on a boundary instead of panicking.
-        req.session_id = Some(format!("{}{}", "a".repeat(250), "\u{00e9}".repeat(10)));
+        // A multi-byte tail proves the cap counts chars and cuts UTF-8 safely.
+        req.session_id = Some(format!("{}{}", "a".repeat(60), "\u{00e9}".repeat(10)));
         req.cache_policy = dx_core::CachePolicy::Default;
 
         let body = crate::request::body(&req).unwrap();
         let key = body["prompt_cache_key"].as_str().unwrap();
 
-        assert!(key.len() <= 256, "{key:?} is {} bytes", key.len());
-        assert!(key.starts_with("dx:aaa"), "{key:?}");
+        assert_eq!(key.chars().count(), 64, "{key:?}");
+        assert!(key.starts_with("aaaa"), "{key:?}");
+        assert!(!key.starts_with("dx:"), "{key:?}");
         assert!(key.is_char_boundary(key.len()), "{key:?}");
     }
     #[tokio::test]
@@ -1606,6 +1743,370 @@ mod tests {
             assert_eq!(measurement.context, Some(expected_context));
             assert_eq!(measurement.route.as_deref(), Some(crate::PROVIDER_ID));
             assert!(measurement.first_delta_ms.is_some());
+        }
+    }
+    #[tokio::test]
+    async fn chatgpt_cache_request_headers_and_wire_body() {
+        let server = FakeServer::start(vec![success_reply("ok")]).await;
+        let session = "  session-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV  ";
+        let mut req = request();
+
+        req.session_id = Some(session.into());
+        req.system = "stable system\nwith exact bytes".into();
+        req.reasoning = ReasoningEffort::High;
+
+        let events: Vec<_> = client(&server).stream(req).collect().await;
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+        let records = server.requests();
+        let record = &records[0];
+        let trimmed = session.trim();
+
+        assert_eq!(record.header("session-id"), Some(trimmed));
+        assert_eq!(record.header("x-client-request-id"), Some(trimmed));
+        assert!(record.body.get("instructions").is_none());
+        assert_eq!(
+            record.body["input"][0],
+            json!({"role":"developer","content":"stable system\nwith exact bytes"})
+        );
+        assert_eq!(
+            record.body["include"],
+            json!(["reasoning.encrypted_content"])
+        );
+        let key = record.body["prompt_cache_key"].as_str().unwrap();
+
+        assert_eq!(key.chars().count(), 64);
+        assert_eq!(key, trimmed.chars().take(64).collect::<String>());
+        assert!(!key.starts_with("dx:"));
+    }
+
+    #[tokio::test]
+    async fn chatgpt_cache_headers_apply_every_attempt_and_omit_invalid_values() {
+        let server = FakeServer::start(vec![
+            Reply::status(
+                429,
+                r#"{"error":{"code":"rate_limit_exceeded","message":"private"}}"#,
+            )
+            .with_header("Retry-After", "0"),
+            success_reply("done"),
+        ])
+        .await;
+        let mut req = request();
+
+        req.session_id = Some("session-retry".into());
+        let events: Vec<_> = retrying_client(&server).stream(req).collect().await;
+
+        assert_eq!(streamed_text(&events), "done", "{events:?}");
+        let records = server.requests();
+
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert_eq!(record.header("session-id"), Some("session-retry"));
+            assert_eq!(record.header("x-client-request-id"), Some("session-retry"));
+        }
+
+        let server = FakeServer::start(vec![success_reply("ok")]).await;
+        let mut req = request();
+
+        req.session_id = Some("invalid\nheader-value".into());
+        let events: Vec<_> = client(&server).stream(req).collect().await;
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        let record = &server.requests()[0];
+
+        assert_eq!(record.header("session-id"), None);
+        assert_eq!(record.header("x-client-request-id"), None);
+    }
+
+    #[tokio::test]
+    async fn chatgpt_reasoning_continuity_capture_replay_and_resume() {
+        let reasoning = json!({
+            "type":"reasoning","id":"rs_1","status":"completed",
+            "summary":[{"type":"summary_text","text":"plan"}],
+            "content":[{"type":"reasoning_text","text":"RAW-REASONING-SENTINEL"}],
+            "encrypted_content":"ENCRYPTED-SENTINEL",
+            "opaque":"OPAQUE-SENTINEL"
+        });
+        let message = json!({
+            "type":"message","id":"msg_1","phase":"commentary","status":"completed",
+            "content":[{"type":"output_text","text":"answer","annotations":[]}]
+        });
+        let call_item = json!({
+            "type":"function_call","id":"fc_1","call_id":"call_1","namespace":"dx",
+            "name":"read_file","arguments":"{\"path\":\"a\"}","status":"completed"
+        });
+        let server = FakeServer::start(vec![sse(&[
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning.clone()}),
+            json!({"type":"response.output_item.done","output_index":1,"item":message.clone()}),
+            json!({"type":"response.output_item.added","output_index":2,"item":call_item.clone()}),
+            json!({"type":"response.output_item.done","output_index":2,"item":call_item.clone()}),
+            json!({"type":"response.output_text.delta","delta":"answer"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,message,call_item],"usage":{"input_tokens":10,"output_tokens":5}}}),
+        ])])
+        .await;
+        let events: Vec<_> = client(&server).stream(request()).collect().await;
+
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+        assert_eq!(streamed_text(&events), "answer");
+
+        let continuations: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Ok(ProviderEvent::Continuation(continuation)) => Some(continuation.clone()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(continuations.len(), 1, "{events:?}");
+        let continuation = &continuations[0];
+        let continuation_position = events
+            .iter()
+            .position(|event| matches!(event, Ok(ProviderEvent::Continuation(_))))
+            .unwrap();
+        let finished_position = events
+            .iter()
+            .position(|event| matches!(event, Ok(ProviderEvent::Finished(_))))
+            .unwrap();
+        assert!(continuation_position < finished_position);
+        assert_eq!(continuation.provider, "chatgpt");
+        assert_eq!(continuation.model, "gpt-5-mini");
+
+        let debug = format!("{events:?}");
+        let continuation_debug = format!("{continuation:?}");
+        for sentinel in [
+            "RAW-REASONING-SENTINEL",
+            "OPAQUE-SENTINEL",
+            "ENCRYPTED-SENTINEL",
+        ] {
+            assert!(!debug.contains(sentinel), "{debug}");
+            assert!(!continuation_debug.contains(sentinel));
+        }
+
+        let items = continuation.payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["type"], json!("reasoning"));
+        assert_eq!(items[0]["id"], json!("rs_1"));
+        assert_eq!(items[0]["encrypted_content"], json!("ENCRYPTED-SENTINEL"));
+        assert_eq!(
+            items[0]["summary"],
+            json!([{"type":"summary_text","text":"plan"}])
+        );
+        assert_eq!(items[0]["status"], json!("completed"));
+        assert!(items[0].get("content").is_none());
+        assert!(items[0].get("opaque").is_none());
+        assert!(!items[0].to_string().contains("RAW-REASONING-SENTINEL"));
+        assert_eq!(items[1]["type"], json!("message"));
+        assert_eq!(items[1]["id"], json!("msg_1"));
+        assert_eq!(items[1]["phase"], json!("commentary"));
+        assert_eq!(items[1]["status"], json!("completed"));
+        assert_eq!(items[1]["text"], json!("answer"));
+        assert_eq!(items[2]["type"], json!("function_call"));
+        assert_eq!(items[2]["id"], json!("fc_1"));
+        assert_eq!(items[2]["call_id"], json!("call_1"));
+        assert_eq!(items[2]["name"], json!("read_file"));
+        assert_eq!(items[2]["arguments"], json!("{\"path\":\"a\"}"));
+        assert_eq!(items[2]["status"], json!("completed"));
+        assert_eq!(items[2]["namespace"], json!("dx"));
+
+        let call = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(ProviderEvent::ToolCallComplete(call)) => Some(call.clone()),
+                _ => None,
+            })
+            .expect("tool call");
+        let assistant = Message::assistant(vec![
+            Content::text("answer"),
+            Content::ToolCall(call.clone()),
+            Content::continuation(continuation.clone()),
+        ]);
+        assert!(!format!("{assistant:?}").contains("ENCRYPTED-SENTINEL"));
+
+        // Journal encoding is the resume path: the same state survives a
+        // round-trip and still replays on the original model.
+        let encoded = serde_json::to_string(&assistant).expect("encode assistant");
+        let resumed: Message = serde_json::from_str(&encoded).expect("decode assistant");
+        let mut next = request();
+
+        next.messages = vec![
+            Message::user_text("go"),
+            resumed,
+            Message::tool_results([ToolResult::new(&call, ToolStatus::Ok, "read", false)]),
+            Message::user_text("next"),
+        ]
+        .into();
+        let body = crate::request::body(&next).unwrap();
+
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(
+            input[0],
+            json!({"role":"developer","content":"instructions"})
+        );
+        assert_eq!(input[1]["role"], json!("user"));
+        assert_eq!(input[2]["type"], json!("reasoning"));
+        assert_eq!(input[2]["id"], json!("rs_1"));
+        assert_eq!(input[2]["encrypted_content"], json!("ENCRYPTED-SENTINEL"));
+        assert_eq!(
+            input[2]["summary"],
+            json!([{"type":"summary_text","text":"plan"}])
+        );
+        assert_eq!(input[2]["status"], json!("completed"));
+        assert!(input[2].get("content").is_none());
+        assert!(input[2].get("opaque").is_none());
+        assert_eq!(
+            input[3],
+            json!({
+                "type":"message","role":"assistant",
+                "content":[{"type":"output_text","text":"answer","annotations":[]}],
+                "status":"completed","id":"msg_1","phase":"commentary"
+            })
+        );
+        assert_eq!(
+            input[4],
+            json!({
+                "type":"function_call","id":"fc_1","call_id":"call_1",
+                "status":"completed","namespace":"dx","name":"read_file",
+                "arguments":"{\"path\":\"a\"}"
+            })
+        );
+        assert_eq!(input[5]["type"], json!("function_call_output"));
+        assert_eq!(input[5]["call_id"], json!("call_1"));
+        assert_eq!(input[6]["role"], json!("user"));
+        assert!(!body.to_string().contains("RAW-REASONING-SENTINEL"));
+        assert!(!body.to_string().contains("OPAQUE-SENTINEL"));
+
+        // A stale continuation from another model is dropped and the history
+        // replays through the simplified easy-input shape.
+        let mut changed = next.clone();
+
+        changed.model = "gpt-6.2-sol".into();
+        let body = crate::request::body(&changed).unwrap();
+        let rendered = body.to_string();
+
+        assert!(!rendered.contains("ENCRYPTED-SENTINEL"));
+        assert!(!rendered.contains("rs_1"));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[2], json!({"role":"assistant","content":"answer"}));
+        assert_eq!(input[3]["type"], json!("function_call"));
+        assert_eq!(input[3]["call_id"], json!("call_1"));
+        assert!(input[3].get("id").is_none());
+        assert_eq!(input[4]["type"], json!("function_call_output"));
+        assert_eq!(input[4]["call_id"], json!("call_1"));
+    }
+
+    #[test]
+    fn chatgpt_continuation_rejects_cross_provider_and_malformed() {
+        let call = ToolCall::new("call_1", "read_file", json!({"path":"a"}));
+        let valid_payload = json!({
+            "v": 1,
+            "items": [
+                {"type":"reasoning","id":"rs_cross","encrypted_content":"CROSS-ENCRYPTED-SENTINEL","summary":[],"status":"completed"},
+                {"type":"message","id":"msg_cross","phase":"final_answer","status":"completed","text":"answer"},
+                {"type":"function_call","id":"fc_cross","call_id":"call_1","status":"completed","namespace":"dx","name":"read_file","arguments":"{\"path\":\"a\"}"}
+            ]
+        });
+        let cases = vec![
+            Continuation::new("openai", "gpt-5-mini", valid_payload.clone()),
+            Continuation::new("chatgpt", "other-model", valid_payload.clone()),
+            Continuation::new("chatgpt", "gpt-5-mini", json!({})),
+            Continuation::new("chatgpt", "gpt-5-mini", json!({"v":2,"items":[]})),
+            Continuation::new(
+                "chatgpt",
+                "gpt-5-mini",
+                json!({"v":1,"items":[{"type":"bogus","opaque":"CONTINUATION-SENTINEL"}]}),
+            ),
+            Continuation::new(
+                "chatgpt",
+                "gpt-5-mini",
+                json!({
+                    "v":1,
+                    "items":[
+                        {"type":"reasoning","id":"rs_mal","encrypted_content":"MALFORMED-ENCRYPTED-SENTINEL","summary":[],"status":"completed"},
+                        {"type":"message","id":"msg_mal","status":"completed","text":"wrong answer"}
+                    ]
+                }),
+            ),
+            Continuation::new(
+                "chatgpt",
+                "gpt-5-mini",
+                json!({
+                    "v":1,
+                    "items":[
+                        {"type":"message","id":"msg_mal","status":"completed","text":"answer"},
+                        {"type":"function_call","id":"fc_mal","call_id":"other_call","status":"completed","namespace":"dx","name":"read_file","arguments":"{\"path\":\"a\"}"}
+                    ]
+                }),
+            ),
+            Continuation::new(
+                "chatgpt",
+                "gpt-5-mini",
+                json!({
+                    "v":1,
+                    "items":[
+                        {"type":"message","id":"msg_mal","status":"completed","text":"answer"},
+                        {"type":"function_call","id":"fc_mal","call_id":"call_1","status":"completed","namespace":"other","name":"read_file","arguments":"{\"path\":\"a\"}"}
+                    ]
+                }),
+            ),
+        ];
+
+        for (index, continuation) in cases.into_iter().enumerate() {
+            let mut req = request();
+
+            req.messages = vec![
+                Message::user_text("go"),
+                Message::assistant(vec![
+                    Content::text("answer"),
+                    Content::ToolCall(call.clone()),
+                    Content::continuation(continuation),
+                ]),
+                Message::tool_results([ToolResult::new(&call, ToolStatus::Ok, "read", false)]),
+            ]
+            .into();
+            let body = crate::request::body(&req).unwrap_or_else(|error| {
+                panic!("case {index} broke tool pairing: {error}");
+            });
+            let rendered = body.to_string();
+
+            for sentinel in [
+                "CONTINUATION-SENTINEL",
+                "CROSS-ENCRYPTED-SENTINEL",
+                "MALFORMED-ENCRYPTED-SENTINEL",
+                "rs_cross",
+                "msg_cross",
+                "fc_cross",
+                "rs_mal",
+                "msg_mal",
+                "fc_mal",
+            ] {
+                assert!(
+                    !rendered.contains(sentinel),
+                    "case {index} leaked {sentinel}: {rendered}"
+                );
+            }
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(
+                input[0],
+                json!({"role":"developer","content":"instructions"}),
+                "case {index}"
+            );
+            assert_eq!(input[1]["role"], json!("user"), "case {index}");
+            assert_eq!(
+                input[2],
+                json!({"role":"assistant","content":"answer"}),
+                "case {index}"
+            );
+            assert_eq!(input[3]["type"], json!("function_call"), "case {index}");
+            assert_eq!(input[3]["call_id"], json!("call_1"), "case {index}");
+            assert!(input[3].get("id").is_none(), "case {index}");
+            assert_eq!(
+                input[4]["type"],
+                json!("function_call_output"),
+                "case {index}"
+            );
+            assert_eq!(input[4]["call_id"], json!("call_1"), "case {index}");
         }
     }
 }

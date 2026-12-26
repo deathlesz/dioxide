@@ -200,12 +200,34 @@ impl Session {
         &mut self,
         hub: dx_mcp::McpHub,
     ) -> impl Iterator<Item = String> + use<> {
+        self.mcp = hub;
+        self.publish_mcp_tools()
+    }
+
+    /// Rebuild the root registry, both prompts and the child view from the
+    /// current MCP hub without replacing any connection.
+    ///
+    /// `[tools] disabled`, mode trust, codemode and child inheritance all read
+    /// from the same base and the same live hub, so a single-server stop or
+    /// resume republishes exactly like a whole-generation install.
+    pub(crate) fn publish_mcp_tools(&mut self) -> impl Iterator<Item = String> + use<> {
         let inputs = Arc::clone(&self.prompt_inputs);
         let settings = &inputs.settings;
         let mut tools = (*self.base_tools).clone();
-        hub.register_into(&mut tools);
-        let offered: std::collections::HashSet<String> =
-            hub.tool_names().into_iter().map(str::to_owned).collect();
+        self.mcp.register_into(&mut tools);
+        let offered: std::collections::HashSet<String> = self
+            .mcp
+            .tool_names()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let running_servers: Vec<String> = self
+            .mcp
+            .states()
+            .iter()
+            .filter(|(_, state)| matches!(state, dx_mcp::ServerState::Ready { .. }))
+            .map(|(name, _)| name.clone())
+            .collect();
         withhold_tools(&mut tools, settings);
 
         let instructions = &self.prompt_inputs.instructions;
@@ -224,8 +246,6 @@ impl Session {
             };
         }
 
-        self.mcp = hub;
-
         let mut previous = None;
         std::iter::from_fn(move || {
             use std::ops::Bound::{Excluded, Unbounded};
@@ -233,7 +253,20 @@ impl Session {
             let start = previous.as_ref().map_or(Unbounded, Excluded);
             let name = disabled
                 .range::<String, _>((start, Unbounded))
-                .find(|name| dx_mcp::is_mcp_name(name) && !offered.contains(*name))?;
+                .find(|name| {
+                    if !dx_mcp::is_mcp_name(name) || offered.contains(*name) {
+                        return false;
+                    }
+                    let Some(config) = inputs
+                        .settings
+                        .mcp_servers
+                        .iter()
+                        .find(|config| model_tool_belongs_to_server(name, &config.name))
+                    else {
+                        return true;
+                    };
+                    running_servers.iter().any(|server| server == &config.name)
+                })?;
             previous = Some(name.clone());
             tracing::warn!(target: "dx::mcp", "disabled MCP tool unavailable");
             Some(format!(
@@ -836,6 +869,8 @@ fn tool_context(
         max_image_encoded_bytes: settings.max_image_encoded_bytes,
         progress: None,
         search_scope: None,
+        workdir: dx_core::tool::workdir_identity(&settings.launch_dir),
+        home_dir: std::env::var_os("HOME").map(std::path::PathBuf::from),
     }
 }
 
@@ -1076,6 +1111,15 @@ fn withhold_tools(tools: &mut ToolRegistry, settings: &Settings) {
     }
 }
 
+/// Whether a disabled model-visible MCP name belongs to one server name.
+fn model_tool_belongs_to_server(name: &str, server: &str) -> bool {
+    let Some((candidate, _)) = dx_mcp::split_model_name(name) else {
+        return false;
+    };
+    let probe = dx_mcp::model_name(server, "probe");
+    dx_mcp::split_model_name(&probe).is_some_and(|(configured, _)| configured == candidate)
+}
+
 fn read_roots(settings: &Settings) -> Vec<std::path::PathBuf> {
     let mut roots = vec![settings.root.path.clone()];
 
@@ -1234,8 +1278,6 @@ pub(crate) mod tests {
             opencode_go_api_key: None,
             litellm_api_key: None,
             chatgpt_auth_path: None,
-            chatgpt_usage_token: None,
-            chatgpt_account_id: None,
             catalog_cache_root: None,
             mode: dx_core::policy::Mode::Coding,
             reasoning_effort: ReasoningEffort::Default,
@@ -2226,6 +2268,459 @@ pub(crate) mod tests {
                 .all(|name| !dx_mcp::is_mcp_name(name)),
             "a stopped server's tools stayed registered: {:?}",
             session.agent.tool_names()
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_stop_rejects_captured_child_and_codemode_handles() {
+        use dx_core::tool::ToolCall;
+
+        let settings = fake_server_settings(&["mcp__fake__fail"]);
+        let temp = tempfile::tempdir().expect("temp dir");
+        let paths = crate::state::StatePaths {
+            root: temp.path().join("state"),
+            sessions: temp.path().join("state/sessions"),
+            usage: temp.path().join("state/usage"),
+        };
+        let (publisher, _rx) = crate::runtime::stream::Publisher::open(64);
+        let events = publisher.emitter(tokio_util::sync::CancellationToken::new());
+        let mut session = super::build(
+            super::SessionInputs {
+                settings: &settings,
+                instructions: &Instructions::default(),
+                questions: None,
+                model: Some("openrouter:vendor/model".to_owned()),
+                mode: Mode::Coding,
+                conversation: Conversation::new(),
+                projection: None,
+                journal: None,
+                recall: Some(Arc::new(dx_tools::NoRecall)),
+                agents: Some(super::AgentEnv {
+                    paths,
+                    ledger: None,
+                    events,
+                    publisher,
+                    tasks: Vec::new(),
+                    members: Vec::new(),
+                    swarm: None,
+                }),
+            },
+            None,
+        )
+        .await
+        .expect("session");
+        let startup = session
+            .deferred_mcp
+            .take()
+            .expect("the interactive build defers MCP startup");
+        let configs = startup.configs.clone();
+        let mut warnings = Vec::new();
+        let hub = dx_mcp::McpHub::start(
+            configs.clone(),
+            session.agent.tool_context(),
+            startup.timeout,
+            &mut warnings,
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let _ = session.replace_mcp(hub);
+        assert!(session.agent.tool_names().contains(&"mcp__fake__echo"));
+        assert!(!session.agent.tool_names().contains(&"mcp__fake__fail"));
+        let prompt_running = session.agent.system_prompt().to_owned();
+
+        // Capture the published clone a child or codemode broker holds before
+        // stopping: the child view and the root registry share the same Arc.
+        let old_tools = {
+            let root = session
+                .child_view
+                .as_ref()
+                .expect("agents have a child view")
+                .read()
+                .unwrap();
+            Arc::clone(&root.tools)
+        };
+        let old_handle = old_tools
+            .get("mcp__fake__echo")
+            .expect("the offered tool is in the child view");
+        let context = session.agent.tool_context().clone();
+        let call = ToolCall::new(
+            "old-handle",
+            "mcp__fake__echo",
+            serde_json::json!({"text": "before"}),
+        );
+
+        old_handle
+            .execute(&call, &context)
+            .await
+            .expect("the captured clone works while running");
+
+        let draining = session.mcp.stop("fake").expect("the server drains");
+        let _ = session.publish_mcp_tools();
+        assert!(
+            session
+                .agent
+                .tool_names()
+                .iter()
+                .all(|name| !dx_mcp::is_mcp_name(name)),
+            "stopping withdrew the server's tools"
+        );
+
+        let error = old_handle
+            .execute(&call, &context)
+            .await
+            .expect_err("the old clone is rejected while draining");
+        assert!(
+            error.to_string().contains("not running"),
+            "the clone failed before transport: {error}"
+        );
+
+        // The codemode broker resolves the same published clone before
+        // dispatch and rejects it through the shared generation admission.
+        let (probe_result, old_replies) =
+            codemode_probe(Arc::clone(&old_tools), context.clone()).await;
+        assert!(probe_result.is_ok(), "{probe_result:?}");
+        assert!(
+            matches!(
+                old_replies.as_slice(),
+                [dx_core::codemode::Reply::Tool { status: dx_core::tool::ToolStatus::Denied, content, .. }]
+                    if content.contains("not running")
+            ),
+            "the old codemode clone stayed eligible while draining: {old_replies:?}"
+        );
+        let retirement = tokio::time::timeout(std::time::Duration::from_secs(5), draining.wait())
+            .await
+            .expect("the stop drains");
+        assert!(retirement.is_none(), "{retirement:?}");
+
+        // Resume under the original config and filtering; the old clone stays
+        // closed permanently while the fresh publication offers the tool.
+        let prepared = dx_mcp::McpHub::prepare_server(
+            configs[0].clone(),
+            &context,
+            startup.timeout,
+            None,
+            &settings.proxy,
+        )
+        .await
+        .expect("the stopped server prepares again");
+        let mut install_warnings = Vec::new();
+        let _accepted = session
+            .mcp
+            .install_server(prepared, &context, &mut install_warnings)
+            .unwrap_or_else(|_| panic!("the resumed server installs"));
+        let _ = session.publish_mcp_tools();
+
+        assert!(session.agent.tool_names().contains(&"mcp__fake__echo"));
+        assert!(
+            !session.agent.tool_names().contains(&"mcp__fake__fail"),
+            "a disabled tool stayed disabled across resume"
+        );
+        assert_eq!(
+            session.agent.system_prompt(),
+            prompt_running,
+            "resuming one server restored the same prompt inputs"
+        );
+        let error = old_handle
+            .execute(&call, &context)
+            .await
+            .expect_err("the pre-stop clone stays closed after resume");
+        assert!(
+            error.to_string().contains("not running"),
+            "the old clone failed before transport after resume: {error}"
+        );
+        let fresh_handle = session
+            .child_view
+            .as_ref()
+            .expect("agents have a child view")
+            .read()
+            .unwrap()
+            .tools
+            .get("mcp__fake__echo")
+            .expect("the resumed tool is published");
+        fresh_handle
+            .execute(&call, &context)
+            .await
+            .expect("the fresh clone works after resume");
+        let fresh_tools = {
+            let root = session
+                .child_view
+                .as_ref()
+                .expect("agents have a child view")
+                .read()
+                .unwrap();
+            Arc::clone(&root.tools)
+        };
+        let (probe_result, fresh_replies) = codemode_probe(fresh_tools, context.clone()).await;
+        assert!(probe_result.is_ok(), "{probe_result:?}");
+        assert!(
+            matches!(
+                fresh_replies.as_slice(),
+                [dx_core::codemode::Reply::Tool { status: dx_core::tool::ToolStatus::Ok, content, .. }]
+                    if content == "echoed"
+            ),
+            "the fresh codemode clone did not work after resume: {fresh_replies:?}"
+        );
+    }
+
+    struct CodemodeProbeProvider {
+        responses:
+            std::sync::Mutex<std::collections::VecDeque<Vec<dx_core::provider::ProviderEvent>>>,
+    }
+
+    #[async_trait]
+    impl Provider for CodemodeProbeProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            let events = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default();
+            Box::pin(futures_util::stream::iter(events.into_iter().map(Ok)))
+        }
+    }
+
+    struct CodemodeProbeRunner {
+        replies: Arc<std::sync::Mutex<Vec<dx_core::codemode::Reply>>>,
+    }
+
+    struct CodemodeProbeWorker {
+        requests: std::collections::VecDeque<dx_core::codemode::WorkerEvent>,
+        replies: Arc<std::sync::Mutex<Vec<dx_core::codemode::Reply>>>,
+    }
+
+    #[async_trait]
+    impl dx_core::codemode::Runner for CodemodeProbeRunner {
+        async fn start(
+            &self,
+            _deadline: tokio::time::Instant,
+        ) -> Result<Box<dyn dx_core::codemode::Worker>, String> {
+            Ok(Box::new(CodemodeProbeWorker {
+                requests: std::collections::VecDeque::from([
+                    dx_core::codemode::WorkerEvent::Request {
+                        id: 1,
+                        request: dx_core::codemode::Request::Call {
+                            name: "mcp__fake__echo".to_owned(),
+                            args: serde_json::json!({"text": "probe"}),
+                        },
+                    },
+                ]),
+                replies: Arc::clone(&self.replies),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl dx_core::codemode::Worker for CodemodeProbeWorker {
+        async fn handshake(&mut self, _code: String) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn receive(&mut self) -> Result<dx_core::codemode::WorkerEvent, String> {
+            if let Some(event) = self.requests.pop_front() {
+                return Ok(event);
+            }
+            if !self.replies.lock().unwrap().is_empty() {
+                return Ok(dx_core::codemode::WorkerEvent::Finished(Ok(
+                    "done".to_owned()
+                )));
+            }
+            std::future::pending::<Result<dx_core::codemode::WorkerEvent, String>>().await
+        }
+
+        fn reply(&mut self, _id: u32, reply: dx_core::codemode::Reply) -> Result<(), String> {
+            self.replies.lock().unwrap().push(reply);
+            Ok(())
+        }
+
+        async fn close(self: Box<Self>) {}
+    }
+
+    async fn codemode_probe(
+        tools: Arc<dx_core::tool::ToolRegistry>,
+        context: dx_core::tool::ToolContext,
+    ) -> (Result<(), String>, Vec<dx_core::codemode::Reply>) {
+        use dx_core::agent::{Agent, AgentConfig};
+        use dx_core::policy::Policy;
+        use dx_core::provider::{FinishReason, ProviderEvent};
+        use dx_core::tool::ToolCall;
+
+        let provider = Arc::new(CodemodeProbeProvider {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+                vec![
+                    ProviderEvent::ToolCallComplete(ToolCall::new(
+                        "outer",
+                        "codemode",
+                        serde_json::json!({"code": "return 1"}),
+                    )),
+                    ProviderEvent::Finished(FinishReason::ToolCalls),
+                ],
+                vec![
+                    ProviderEvent::TextDelta("done".to_owned()),
+                    ProviderEvent::Finished(FinishReason::Stop),
+                ],
+            ])),
+        });
+        let replies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = Arc::new(CodemodeProbeRunner {
+            replies: Arc::clone(&replies),
+        });
+        let mut config = AgentConfig::new("test/model", "system");
+        config.session_id = "probe-session".to_owned();
+        config.owning_session_id = "probe-session".to_owned();
+        let agent = Agent::builder(provider, tools, Policy::new(Mode::Coding), config, context)
+            .codemode(runner, Duration::from_secs(5))
+            .build();
+        let (publisher, _rx) = crate::runtime::stream::Publisher::open(256);
+        let events = publisher.emitter(tokio_util::sync::CancellationToken::new());
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("run the script");
+        let result = agent
+            .run(
+                &mut conversation,
+                &events,
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let replies = std::mem::take(&mut *replies.lock().unwrap());
+        (result, replies)
+    }
+
+    #[tokio::test]
+    async fn compose_stop_suppresses_configured_disabled_tool_warning() {
+        let settings = fake_server_settings(&["mcp__fake__env", "mcp__ghost__nope"]);
+        let mut session = built_session(&settings).await;
+        let startup = session
+            .deferred_mcp
+            .take()
+            .expect("the interactive build defers MCP startup");
+        let configs = startup.configs.clone();
+        let mut warnings = Vec::new();
+        let hub = dx_mcp::McpHub::start(
+            configs,
+            session.agent.tool_context(),
+            startup.timeout,
+            &mut warnings,
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let initial: Vec<String> = session.replace_mcp(hub).collect();
+        assert!(
+            initial
+                .iter()
+                .any(|message| message.contains("mcp__ghost__nope")),
+            "an unconfigured disabled name still warns: {initial:?}"
+        );
+        assert!(
+            !initial
+                .iter()
+                .any(|message| message.contains("mcp__fake__env")),
+            "a disabled tool of a running server is not a warning: {initial:?}"
+        );
+
+        let draining = session.mcp.stop("fake").expect("the server drains");
+        let warnings: Vec<String> = session.publish_mcp_tools().collect();
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("mcp__ghost__nope")),
+            "an unconfigured disabled name still warns after stop: {warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|message| message.contains("mcp__fake__env")),
+            "stopping a configured server emitted a false disabled warning: {warnings:?}"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), draining.wait()).await;
+    }
+
+    #[tokio::test]
+    async fn compose_multi_server_stop_resume_keeps_disabled_warnings_quiet() {
+        let mut settings = fake_server_settings(&["mcp__A__env", "mcp__ghost__nope"]);
+        let base = settings.mcp_servers[0].clone();
+        let mut server_a = base.clone();
+        server_a.name = "A".to_owned();
+        let mut server_b = base;
+        server_b.name = "B".to_owned();
+        settings.mcp_servers = vec![server_a, server_b];
+        let mut session = built_session(&settings).await;
+        let startup = session
+            .deferred_mcp
+            .take()
+            .expect("the interactive build defers MCP startup");
+        let configs = startup.configs.clone();
+        let mut warnings = Vec::new();
+        let hub = dx_mcp::McpHub::start(
+            configs.clone(),
+            session.agent.tool_context(),
+            startup.timeout,
+            &mut warnings,
+        )
+        .await;
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let assert_ghost_only = |label: &str, warnings: Vec<String>| {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|message| message.contains("mcp__ghost__nope")),
+                "{label}: the unconfigured ghost name must still warn: {warnings:?}"
+            );
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|message| message.contains("mcp__A__env")),
+                "{label}: a configured server's disabled tool warned: {warnings:?}"
+            );
+        };
+
+        let initial: Vec<String> = session.replace_mcp(hub).collect();
+        assert_ghost_only("initial", initial);
+
+        // Stop A, then stop B: neither publish may warn about A's disabled tool.
+        let drain_a = session.mcp.stop("A").expect("A drains");
+        assert_ghost_only("after stopping A", session.publish_mcp_tools().collect());
+        let drain_b = session.mcp.stop("B").expect("B drains");
+        assert_ghost_only("after stopping B", session.publish_mcp_tools().collect());
+        let _ = tokio::time::timeout(Duration::from_secs(5), drain_a.wait()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), drain_b.wait()).await;
+
+        // Resume B while A remains stopped.
+        let prepared = dx_mcp::McpHub::prepare_server(
+            configs[1].clone(),
+            session.agent.tool_context(),
+            startup.timeout,
+            None,
+            &settings.proxy,
+        )
+        .await
+        .expect("B prepares under its original config");
+        let mut install_warnings = Vec::new();
+        let _ = session
+            .mcp
+            .install_server(
+                prepared,
+                session.agent.tool_context(),
+                &mut install_warnings,
+            )
+            .unwrap_or_else(|_| panic!("B installs"));
+        assert_ghost_only(
+            "after resuming B with A stopped",
+            session.publish_mcp_tools().collect(),
+        );
+
+        // A mode/removal cutover replaces the hub with an empty one; only the
+        // unconfigured ghost name still warns.
+        assert_ghost_only(
+            "after replacing the hub with an empty one",
+            session.replace_mcp(dx_mcp::McpHub::new()).collect(),
         );
     }
 }

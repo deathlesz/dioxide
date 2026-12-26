@@ -119,6 +119,7 @@ mod tests {
             content: "ok".to_owned(),
             truncated: false,
             images: Vec::new(),
+            facts: None,
         }]));
         assert_eq!(handoff_brief(&conversation, 1), None);
         conversation.push(assistant(""));
