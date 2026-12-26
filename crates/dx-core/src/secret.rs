@@ -105,15 +105,6 @@ mod tests {
     }
 
     #[test]
-    fn credentials_never_appear_in_debug_output() {
-        let secret = Secret::new("sk-or-very-secret");
-
-        assert!(!format!("{secret:?}").contains("secret"));
-        assert!(!format!("{secret}").contains("secret"));
-        assert_eq!(secret.expose(), "sk-or-very-secret");
-    }
-
-    #[test]
     fn no_formatting_surface_prints_the_credential() {
         let secret = Secret::new(VALUE);
         let rendered = [

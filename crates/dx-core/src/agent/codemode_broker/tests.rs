@@ -1694,7 +1694,7 @@ fn metrics_json(sink: &RecordingSink) -> String {
     serde_json::to_string(&records).expect("measurements serialize")
 }
 
-fn wrapper_step(_calls: Vec<Request>) -> Vec<Result<ProviderEvent, ProviderError>> {
+fn wrapper_step() -> Vec<Result<ProviderEvent, ProviderError>> {
     vec![
         Ok(ProviderEvent::ToolCallComplete(ToolCall::new(
             "outer",
@@ -1744,7 +1744,7 @@ async fn metrics_nested_outcomes() {
         events: Mutex::new(Vec::new()),
     });
     install_metrics(&mut agent, journal.clone(), sink.clone());
-    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
+    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step()])));
 
     let (events, _seen) = bounded_channel();
     let cancel = CancellationToken::new();
@@ -1826,7 +1826,7 @@ async fn metrics_nested_outcomes() {
     });
     install_metrics(&mut agent, journal, sink.clone());
     agent.set_provider(Arc::new(TurnProvider::new(vec![
-        wrapper_step(vec![]),
+        wrapper_step(),
         text_step(),
     ])));
     let (events, _seen) = bounded_channel();
@@ -1867,7 +1867,7 @@ async fn metrics_nested_outcomes() {
         events: Mutex::new(Vec::new()),
     });
     install_metrics(&mut agent, journal, sink.clone());
-    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step(vec![])])));
+    agent.set_provider(Arc::new(TurnProvider::new(vec![wrapper_step()])));
     let (events, _seen) = bounded_channel();
     let result = agent
         .run(
@@ -1897,7 +1897,7 @@ async fn metrics_nested_outcomes() {
     });
     install_metrics(&mut agent, journal, sink.clone());
     agent.set_provider(Arc::new(TurnProvider::new(vec![
-        wrapper_step(vec![]),
+        wrapper_step(),
         text_step(),
     ])));
     let (events, _seen) = bounded_channel();
