@@ -93,7 +93,7 @@ A live swarm keeps its mode. Plan swarms can't create or land worktrees. The bud
 
 ## D14 — Worktrees
 
-Isolated spawns require a Git commit and a clean checkout, including untracked files. Failure never falls back to shared access. Outside a swarm, dx leaves the branch and worktree for manual integration.
+Isolated spawns require a Git commit and never fall back to shared access. New worktrees, standalone or the swarm's integration branch, start at committed `HEAD`; staged, unstaged, untracked and ignored parent changes stay in the parent. Outside a swarm, dx leaves the branch and worktree for manual integration.
 
 In a swarm, `swarm_land` commits a member's changes, rebases onto the integration tip and fast-forwards the integration branch, not your checkout. A dirty integration tree blocks landing. A conflict aborts the rebase and preserves the member branch.
 

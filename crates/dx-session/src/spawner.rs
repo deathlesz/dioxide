@@ -4122,14 +4122,14 @@ mod member_tests {
             spawner as Arc<dyn dx_tools::agent_tools::AgentSpawner>,
         );
         let context = ToolContext::new(project.path().to_path_buf(), project.path().to_path_buf());
-        let spawn_isolated = || {
+        let spawn_isolated = |name: &str| {
             ToolCall::new(
                 "call-spawn",
                 "spawn_agents",
                 serde_json::json!({
                     "agents": [{
                         "prompt": "own the parser",
-                        "name": "worker-a",
+                        "name": name,
                         "isolation": "worktree"
                     }]
                 }),
@@ -4137,7 +4137,7 @@ mod member_tests {
         };
 
         let refused = tool
-            .execute(&spawn_isolated(), &context)
+            .execute(&spawn_isolated("worker-a"), &context)
             .await
             .expect_err("a directory outside Git has no worktree to offer");
 
@@ -4150,7 +4150,7 @@ mod member_tests {
         crate::worktrees::tests::git(project.path(), &["init", "--initial-branch=main"]);
 
         let refused = tool
-            .execute(&spawn_isolated(), &context)
+            .execute(&spawn_isolated("worker-a"), &context)
             .await
             .expect_err("an unborn HEAD has no worktree base");
 
@@ -4170,20 +4170,27 @@ mod member_tests {
         crate::worktrees::tests::git(project.path(), &["commit", "-m", "fixture"]);
         let head = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
-        // An isolated spawn from HEAD still refuses a tree whose work it would miss.
         std::fs::write(project.path().join("fixture.txt"), "uncommitted\n").expect("write");
-
-        let refused = tool
-            .execute(&spawn_isolated(), &context)
+        let started = tool
+            .execute(&spawn_isolated("worker-standalone"), &context)
             .await
-            .expect_err("a dirty tree is refused");
-
+            .expect("standalone");
         assert!(
-            refused.to_string().contains("local changes")
-                && refused.to_string().contains("fixture.txt"),
-            "the dirty-tree refusal is preserved: {refused}"
+            started.content.contains("local changes"),
+            "{}",
+            started.content
         );
-        crate::worktrees::tests::git(project.path(), &["checkout", "--", "fixture.txt"]);
+        let standalone = state
+            .registry
+            .snapshots()
+            .pop()
+            .expect("standalone")
+            .worktree
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(standalone.path.join("fixture.txt")).unwrap(),
+            "fixture\n"
+        );
 
         // The same session now has an isolated member and an integration base.
         let swarm_name = state
@@ -4195,7 +4202,7 @@ mod member_tests {
             .await
             .expect("the swarm starts");
 
-        tool.execute(&spawn_isolated(), &context)
+        tool.execute(&spawn_isolated("worker-a"), &context)
             .await
             .expect("the isolated spawn starts after the first commit");
 

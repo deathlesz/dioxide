@@ -14,7 +14,7 @@ use dx_core::worktree::{LandError, Landing, NoWorktrees, WorktreeError, Worktree
 /// Paths in the parent tree that a worktree from `HEAD` would not contain.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct TreeStatus {
-    /// Staged, unstaged, or untracked changes: these block the spawn.
+    /// Staged, unstaged or untracked changes block landing into this tree.
     blocked: Vec<String>,
     /// Ignored files: reported, but never a reason to refuse.
     ignored: Vec<String>,
@@ -53,21 +53,6 @@ fn summarize(paths: &[String]) -> String {
     match more {
         0 => shown,
         extra => format!("{shown} and {extra} more"),
-    }
-}
-
-/// The refusal a dirty tree produces, naming what a worktree would miss.
-fn dirty_error(status: &TreeStatus) -> WorktreeError {
-    let ignored = match status.ignored.is_empty() {
-        true => String::new(),
-        false => format!(
-            "; ignored paths are not copied either: {}",
-            summarize(&status.ignored)
-        ),
-    };
-
-    WorktreeError::Dirty {
-        paths: format!("{}{ignored}", summarize(&status.blocked)),
     }
 }
 
@@ -151,10 +136,7 @@ impl GitWorktrees {
 
     /// What the parent's working tree holds relative to `HEAD`.
     ///
-    /// A worktree starts from `HEAD`, so a blocked change would leave the
-    /// parent's work behind. Any ignored change is missing from the worktree
-    /// too, but a stale build directory is the ordinary state of a checkout, so
-    /// it is reported instead of refusing every spawn.
+    /// Only landing requires a clean integration tree. Spawns report ignored paths.
     async fn tree_status(&self) -> Result<TreeStatus, WorktreeError> {
         let output = tokio::process::Command::new("git")
             .arg("-C")
@@ -322,10 +304,6 @@ impl Worktrees for GitWorktrees {
     async fn create(&self, agent: &AgentId) -> Result<Worktree, WorktreeError> {
         let status = self.tree_status().await?;
 
-        if !status.blocked.is_empty() {
-            return Err(dirty_error(&status));
-        }
-
         let base_commit = git_output(&self.repo, &["rev-parse", "HEAD"])
             .map_err(|error| WorktreeError::Failed(format!("cannot resolve HEAD: {error}")))?;
         let branch = self.branch_for(agent);
@@ -375,10 +353,6 @@ impl Worktrees for GitWorktrees {
         }
 
         let status = self.tree_status().await?;
-
-        if !status.blocked.is_empty() {
-            return Err(dirty_error(&status));
-        }
 
         let base_commit = git_query(&self.repo, &["rev-parse", "HEAD"])
             .await
@@ -1402,45 +1376,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_dirty_tree_refuses_and_names_the_paths() {
-        let repo = repository();
-        let state = tempfile::tempdir().expect("state");
-
-        std::fs::write(repo.path().join("README.md"), "changed\n").expect("modify");
-        std::fs::write(repo.path().join("new.txt"), "untracked\n").expect("write");
-        build_output(repo.path());
-
-        let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
-        let error = trees
-            .create(&AgentId::new("a1"))
-            .await
-            .expect_err("refused");
-
-        match error {
-            WorktreeError::Dirty { paths } => {
-                assert!(paths.contains("README.md"), "{paths}");
-                assert!(paths.contains("new.txt"), "{paths}");
-                assert!(
-                    paths.contains("ignored paths are not copied either")
-                        && paths.contains("target"),
-                    "the refusal must report the ignored paths too: {paths}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-
-        // Nothing was stashed or committed on the parent's behalf.
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(repo.path())
-            .args(["status", "--porcelain"])
-            .output()
-            .expect("status");
-
-        assert!(String::from_utf8_lossy(&status.stdout).contains("README.md"));
-    }
-
-    #[tokio::test]
     async fn git_defaults_cannot_hide_untracked_worktree_inputs() {
         let repo = repository();
         let state = tempfile::tempdir().unwrap();
@@ -1451,17 +1386,9 @@ pub(crate) mod tests {
         let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").unwrap();
         let agent = AgentId::new("a1");
 
-        assert!(matches!(trees.create(&agent).await,
-        Err(WorktreeError::Dirty { paths }) if paths.contains("untracked.txt")));
-        assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 0);
-        assert!(
-            super::git_output(repo.path(), &["branch", "--list", "dx/s1/a1"])
-                .unwrap()
-                .is_empty()
-        );
-
-        std::fs::remove_file(untracked).unwrap();
         let worktree = trees.create(&agent).await.unwrap();
+        assert!(!worktree.path.join("untracked.txt").exists());
+        assert!(untracked.exists());
         assert!(
             worktree
                 .ignored_paths
@@ -1655,25 +1582,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_dirty_root_refuses_integration_creation_and_a_created_one_is_returned_again() {
+    async fn a_dirty_root_stays_untouched_when_worktrees_start_from_head() {
         let repo = repository();
         let state = tempfile::tempdir().expect("state");
         let trees = GitWorktrees::discover(repo.path(), state.path(), "s1").expect("discovered");
+        let head = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
 
+        std::fs::write(repo.path().join("README.md"), "staged\n").expect("write");
+        git(repo.path(), &["add", "README.md"]);
+        std::fs::write(repo.path().join("README.md"), "unstaged\n").expect("write");
         std::fs::write(repo.path().join("new.txt"), "untracked\n").expect("write");
-
-        match trees.integration("alpha").await {
-            Err(WorktreeError::Dirty { paths }) => assert!(paths.contains("new.txt"), "{paths}"),
-            other => panic!("a dirty root must refuse the integration worktree: {other:?}"),
-        }
-
-        assert!(!state.path().join("worktrees/s1/swarm-alpha").exists());
-
-        std::fs::remove_file(repo.path().join("new.txt")).expect("remove");
+        let before = checkout_snapshot(repo.path());
 
         let first = trees.integration("alpha").await.expect("created");
+        let child = trees
+            .create_from(&AgentId::new("a1"), &first)
+            .await
+            .expect("child");
 
-        std::fs::write(repo.path().join("README.md"), "dirty again\n").expect("write");
+        let standalone = trees.create(&AgentId::new("a2")).await.expect("standalone");
+        for tree in [&first, &child, &standalone] {
+            assert_eq!(git_stdout(&tree.path, &["rev-parse", "HEAD"]), head);
+            assert!(git_stdout(&tree.path, &["status", "--porcelain"]).is_empty());
+        }
+
+        assert_eq!(checkout_snapshot(repo.path()), before);
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "unstaged\n"
+        );
 
         let again = trees.integration("alpha").await.expect("idempotent");
 

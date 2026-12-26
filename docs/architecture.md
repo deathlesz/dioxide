@@ -88,7 +88,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 - `dx-session` owns child construction/execution (`children.rs`, `spawner.rs`) and journals. Children inherit a restricted subset of parent tools and permissions and cannot widen them.
 - Tasks (`dx-core/src/task.rs`) are dependency-tracked checklist items, not a scheduler. Task state is journaled separately from spawned agents.
 - Swarms (`dx-core/src/swarm.rs`, `dx_session::swarm_hub`) share a board, budget, phase, and watchdog; `SwarmHub` is the sole writer of swarm records and board notices. The TUI manages live swarms; headless refuses them.
-- Worktrees (`dx-core/src/worktree.rs`, `dx_session::worktrees`) require a clean Git checkout including untracked files and never silently fall back to shared access. In a swarm, `swarm_land` commits/rebase/fast-forwards an integration branch; outside it, worktrees are left for manual integration.
+- Worktrees (`dx-core/src/worktree.rs`, `dx_session::worktrees`) never silently fall back to shared access. Standalone worktrees and new swarm integration branches start at committed `HEAD`, leaving staged, unstaged, untracked and ignored changes in the parent checkout. Landing refuses a dirty integration tree. In a swarm, `swarm_land` commits/rebase/fast-forwards an integration branch; outside it, worktrees are left for manual integration.
 
 ## Invariants and starting points
 

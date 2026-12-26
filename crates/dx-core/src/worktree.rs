@@ -16,17 +16,6 @@ pub enum WorktreeError {
     #[error("{0}")]
     NotUsable(String),
 
-    /// The parent tree has local changes, so a worktree from `HEAD` would not
-    /// contain them.
-    ///
-    /// This is an error rather than a question: coding mode is autonomous and
-    /// has no approval surface to ask through.
-    #[error(
-        "the working tree has local changes that a worktree started from HEAD would not contain: \
-         {paths}. Commit, stash, or discard them first, or run this agent with isolation \"shared\""
-    )]
-    Dirty { paths: String },
-
     #[error("cannot create a worktree: {0}")]
     Failed(String),
 }
@@ -75,10 +64,8 @@ pub trait Worktrees: Send + Sync {
     /// Create, or return, the swarm's integration worktree.
     ///
     /// `<state>/worktrees/<session>/swarm-<name>` on branch
-    /// `dx/<session>/swarm-<name>`, based on the repository's `HEAD`. The
-    /// clean-tree rule applies the first time; afterwards the existing worktree
-    /// is returned untouched, so a later member can join an integration branch
-    /// that already holds work.
+    /// `dx/<session>/swarm-<name>`, based on the repository's `HEAD`. Local
+    /// changes stay in the parent. Later members reuse the integration tip.
     async fn integration(&self, _swarm: &str) -> Result<Worktree, WorktreeError> {
         Err(WorktreeError::NotUsable(
             "swarm integration worktrees are unavailable in this session; run the swarm with \
@@ -242,19 +229,6 @@ mod tests {
             matches!(landed, LandError::Failed(ref message) if message.contains("unavailable")),
             "{landed:?}"
         );
-    }
-
-    #[test]
-    fn a_dirty_tree_error_names_the_paths_and_the_escape_hatch() {
-        let error = WorktreeError::Dirty {
-            paths: "crates/dx/src/agent.rs".to_owned(),
-        };
-
-        let text = error.to_string();
-
-        assert!(text.contains("crates/dx/src/agent.rs"));
-        assert!(text.contains("isolation \"shared\""));
-        assert!(text.contains("Commit, stash, or discard"));
     }
 
     #[test]

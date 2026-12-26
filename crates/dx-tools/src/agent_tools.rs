@@ -380,7 +380,7 @@ impl Tool for SpawnAgentsTool {
                                 "isolation": {
                                     "type": "string",
                                     "enum": ["shared", "worktree", "integration"],
-                                    "description": "shared (default) edits the real tree; worktree gives the child its own checkout, cut from the swarm's integration branch while the child is a swarm member and from HEAD otherwise; integration runs the member inside the swarm's integration worktree itself, for a read-only checker that must see the assembled branch, and only works while a swarm is active"
+                                    "description": "shared (default) edits the real tree; worktree gives the child its own checkout, cut from the swarm integration branch for members and from committed HEAD otherwise, excluding parent edits; integration runs the member inside the swarm's integration worktree itself, for a read-only checker that must see the assembled branch, and only works while a swarm is active"
                                 },
                                 "model": {
                                     "type": "string",
@@ -759,6 +759,7 @@ impl Tool for SpawnAgentsTool {
                         ));
                     }
 
+                    line.push_str(", parent local changes not copied");
                     if !worktree.ignored_paths.is_empty() {
                         line.push_str(&format!(
                             ", ignored paths not copied: {}",

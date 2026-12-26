@@ -1012,8 +1012,7 @@ async fn an_isolated_child_works_in_a_worktree_without_touching_the_parent() {
          \"worktree\"\n",
     )
     .expect("write config");
-    // The worktree is created from HEAD, so the config has to be committed for
-    // the tree to count as clean.
+    // The worktree starts from HEAD, so commit the config for the child to see it.
     git_commit_all(dir.path());
 
     let project = Project {
@@ -1134,7 +1133,7 @@ async fn plan_mode_refuses_a_worktree_spawn_before_creating_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dirty_working_tree_refuses_a_worktree_child() {
+async fn a_dirty_working_tree_starts_a_worktree_child_from_head() {
     let server = FakeServer::start(vec![
         Reply::sse(chunked(
             tool_stream(
@@ -1143,8 +1142,10 @@ async fn a_dirty_working_tree_refuses_a_worktree_child() {
                 &json!({ "agents": [{ "prompt": "x", "isolation": "worktree" }] }),
             ),
             5,
-        )),
-        Reply::sse(chunked(text_stream("understood"), 4)),
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("child done"), 4)).for_child_agent(),
+        Reply::sse(chunked(text_stream("understood"), 4)).for_parent(),
     ])
     .await;
 
@@ -1180,18 +1181,31 @@ async fn a_dirty_working_tree_refuses_a_worktree_child() {
 
     let events = json_lines(&output.stdout);
     let results = events_of(&events, "tool_result");
-    let failed = results
+    let spawned_result = results
         .iter()
         .find(|result| result["event"]["call_id"] == json!("call-spawn"))
         .expect("a result");
-    let content = failed["event"]["content"].as_str().expect("content");
+    let content = spawned_result["event"]["content"]
+        .as_str()
+        .expect("content");
 
-    assert_eq!(failed["event"]["status"], json!("error"));
-    assert!(content.contains("README.md"), "{content}");
-    assert!(content.contains("isolation \"shared\""), "{content}");
+    assert_eq!(spawned_result["event"]["status"], json!("ok"));
     assert!(
-        events_of(&events, "agent_spawned").is_empty(),
-        "nothing started"
+        content.contains("parent local changes not copied"),
+        "{content}"
+    );
+    let spawned = events_of(&events, "agent_spawned");
+    assert_eq!(spawned.len(), 1, "the isolated child started");
+    assert_eq!(spawned[0]["event"]["isolation"], json!("worktree"));
+
+    let worktree = spawned[0]["event"]["worktree"]
+        .as_str()
+        .expect("a worktree path");
+
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(worktree).join("README.md")).expect("read"),
+        "hello\n",
+        "the child starts from committed HEAD"
     );
     // The parent's uncommitted work is still there and still uncommitted.
     assert_eq!(
@@ -1230,9 +1244,8 @@ async fn a_batch_that_fails_after_starting_reports_the_started_child_and_creates
     let dir = TempDir::new().expect("project dir");
     let home = TempDir::new().expect("home dir");
 
-    git_repository(dir.path());
-    // The uncommitted config makes the worktree creation for the second spec
-    // fail after the first shared child has already started.
+    // Without a Git repository the worktree creation for the second spec fails
+    // after the first shared child has already started.
     std::fs::create_dir_all(dir.path().join(".dx")).expect("config dir");
     std::fs::write(
         dir.path().join(".dx/config.toml"),
@@ -1867,8 +1880,7 @@ async fn a_builtin_implementer_works_in_a_worktree_on_a_clean_repository() {
         "[provider]\nmodel = \"litellm:vendor/test-model\"\n",
     )
     .expect("write config");
-    // The worktree is created from HEAD, so the config has to be committed for
-    // the tree to count as clean.
+    // The worktree starts from HEAD, so commit the config for the child to see it.
     git_commit_all(dir.path());
 
     let project = Project {
@@ -1905,10 +1917,10 @@ async fn a_builtin_implementer_works_in_a_worktree_on_a_clean_repository() {
     );
 }
 
-/// The implementer's worktree default never falls back to the shared tree: a
-/// dirty repository refuses the spawn and preserves the parent's work.
+/// The implementer's worktree default starts at committed HEAD and leaves a
+/// dirty parent checkout untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_builtin_implementer_refuses_a_dirty_working_tree_without_falling_back() {
+async fn a_builtin_implementer_starts_from_head_with_a_dirty_working_tree() {
     let server = FakeServer::start(vec![
         Reply::sse(chunked(
             tool_stream(
@@ -1917,8 +1929,10 @@ async fn a_builtin_implementer_refuses_a_dirty_working_tree_without_falling_back
                 &json!({ "agents": [{ "role": "implementer", "prompt": "add a file" }] }),
             ),
             5,
-        )),
-        Reply::sse(chunked(text_stream("understood"), 4)),
+        ))
+        .for_parent(),
+        Reply::sse(chunked(text_stream("child done"), 4)).for_child_agent(),
+        Reply::sse(chunked(text_stream("understood"), 4)).for_parent(),
     ])
     .await;
 
@@ -1953,23 +1967,21 @@ async fn a_builtin_implementer_refuses_a_dirty_working_tree_without_falling_back
     );
 
     let events = json_lines(&output.stdout);
-    let results = events_of(&events, "tool_result");
-    let failed = results
-        .iter()
-        .find(|result| result["event"]["call_id"] == json!("call-spawn"))
-        .expect("a result");
-    let content = failed["event"]["content"].as_str().expect("content");
+    let spawned = events_of(&events, "agent_spawned");
 
-    assert_eq!(failed["event"]["status"], json!("error"));
-    assert!(content.contains("README.md"), "{content}");
-    assert!(
-        content.contains("isolation \"shared\""),
-        "the error names the way out: {content}"
+    assert_eq!(spawned.len(), 1, "the implementer started");
+    assert_eq!(spawned[0]["event"]["isolation"], json!("worktree"));
+
+    let worktree = spawned[0]["event"]["worktree"]
+        .as_str()
+        .expect("a worktree path");
+
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(worktree).join("README.md")).expect("read"),
+        "hello\n",
+        "the child starts from committed HEAD"
     );
-    assert!(
-        events_of(&events, "agent_spawned").is_empty(),
-        "nothing fell back to the shared tree"
-    );
+    // The parent's uncommitted work is still there and still uncommitted.
     assert_eq!(
         std::fs::read_to_string(project.path("README.md")).expect("read"),
         "uncommitted change\n"
