@@ -22,7 +22,7 @@ use crate::context::{
 };
 use crate::continuation::Continuation;
 use crate::error::{AgentError, ProviderError};
-use crate::event::{AgentEvent, EventEmitter, PendingSteer, SkillActivation, UsageKind};
+use crate::event::{AgentEvent, EventEmitter, PendingSteer, SkillActivation};
 use crate::journal::{AgentJournal, CompactionRecord, ModelAttempt, NullJournal, UsageRecord};
 use crate::message::{Conversation, Message};
 use crate::metrics::{
@@ -364,7 +364,7 @@ impl<'a> CompactionAccounting for JournalCompactionAccounting<'a> {
             self.events.send_notification(event).await;
         }
 
-        self.events.send(usage_event(usage)).await;
+        self.events.send(AgentEvent::from(usage)).await;
 
         Ok(())
     }
@@ -2453,7 +2453,7 @@ impl Agent {
                         events.send_notification(event).await;
                     }
 
-                    events.send(usage_event(&record)).await;
+                    events.send(AgentEvent::from(&record)).await;
                 }
                 Ok(ProviderEvent::Finished(reason)) => finish = Some(reason),
             }
@@ -2482,7 +2482,7 @@ impl Agent {
                 events.send_notification(event).await;
             }
 
-            events.send(usage_event(&record)).await;
+            events.send(AgentEvent::from(&record)).await;
         }
 
         let Some(finish) = finish else {
@@ -3628,26 +3628,6 @@ fn first_sentence(description: &str) -> String {
     match description.find(". ") {
         Some(cut) => description[..=cut].to_owned(),
         None => description.to_owned(),
-    }
-}
-
-fn usage_event(record: &UsageRecord) -> AgentEvent {
-    AgentEvent::UsageRecorded {
-        request_id: record.request_id.clone(),
-        model: record.model.clone(),
-        agent: record.agent.clone(),
-        kind: UsageKind::parse(&record.kind),
-        input_tokens: record.usage.input_tokens,
-        output_tokens: record.usage.output_tokens,
-        cost_usd: record.usage.cost_usd.clone(),
-        generation_id: record
-            .usage
-            .generation_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned()),
-        cache_read_tokens: record.usage.cache_read_tokens,
-        cache_write_tokens: record.usage.cache_write_tokens,
-        reasoning_tokens: record.usage.reasoning_tokens,
     }
 }
 

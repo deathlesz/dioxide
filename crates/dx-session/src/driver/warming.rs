@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use dx_core::event::{EventEmitter, UsageKind};
+use dx_core::event::{AgentEvent, EventEmitter, UsageKind};
 use dx_core::journal::{AgentJournal, ModelAttempt, UsageRecord};
 use dx_core::metrics::{Outcome as MetricOutcome, Purpose, RequestTracker};
 use dx_core::provider::{Provider, ProviderEvent, ProviderRequest};
@@ -18,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::compose::Session;
 use crate::config::WarmingSettings;
-use crate::runtime::requests::usage_event;
 use crate::session::{SessionId, SessionJournal};
 
 /// Result of one background warming call.
@@ -365,7 +364,7 @@ async fn run_warming_request(
         if recorded.is_some() {
             emitter
                 .scoped(cancel.clone())
-                .send(usage_event(&record))
+                .send(AgentEvent::from(&record))
                 .await;
         }
     }

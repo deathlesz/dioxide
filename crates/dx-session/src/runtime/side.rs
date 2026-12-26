@@ -14,7 +14,7 @@ use dx_core::usage::Usage;
 use futures_util::StreamExt;
 use tokio_util::sync::CancellationToken;
 
-use super::requests::{SideAnswerUpdate, usage_event};
+use super::requests::SideAnswerUpdate;
 use super::stream::{Origin, Publisher};
 use super::subscriptions::WatchHub;
 use crate::compose::Session;
@@ -304,7 +304,9 @@ async fn run_side_question(
                         let _ = scoped.publish_agent(event, &cancel).await;
                     }
 
-                    let _ = scoped.publish_agent(usage_event(&record), &cancel).await;
+                    let _ = scoped
+                        .publish_agent(AgentEvent::from(&record), &cancel)
+                        .await;
                 }
                 Err(error) => {
                     let _ = scoped
@@ -318,7 +320,9 @@ async fn run_side_question(
                 }
             },
             None => {
-                let _ = scoped.publish_agent(usage_event(&record), &cancel).await;
+                let _ = scoped
+                    .publish_agent(AgentEvent::from(&record), &cancel)
+                    .await;
             }
         }
     }

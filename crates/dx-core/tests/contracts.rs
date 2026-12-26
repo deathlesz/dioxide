@@ -1,4 +1,6 @@
 use dx_core::event::{AgentEvent, InputKind, UsageKind};
+use dx_core::ids::GenerationId;
+use dx_core::journal::UsageRecord;
 use dx_core::tool::{FileFacts, LineRange, ToolDisplayFacts, ToolStatus};
 use dx_core::usage::Usage;
 use serde_json::json;
@@ -161,21 +163,27 @@ fn tool_result_facts_are_optional_display_metadata() {
 
 #[test]
 fn usage_recorded_serializes_known_cache_and_reasoning_counts() {
-    let event = AgentEvent::UsageRecorded {
+    let event = AgentEvent::from(&UsageRecord {
         request_id: "request-1".to_owned(),
         model: "openrouter/test".to_owned(),
         agent: "root".to_owned(),
-        kind: UsageKind::Turn,
-        input_tokens: Some(10),
-        output_tokens: Some(4),
-        cost_usd: None,
-        generation_id: None,
-        cache_read_tokens: Some(6),
-        cache_write_tokens: Some(2),
-        reasoning_tokens: Some(3),
-    };
+        kind: "compaction".to_owned(),
+        usage: Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(4),
+            cost_usd: Some("0.01".to_owned()),
+            generation_id: Some(GenerationId::new("gen-1")),
+            cache_read_tokens: Some(6),
+            cache_write_tokens: Some(2),
+            reasoning_tokens: Some(3),
+            ..Usage::default()
+        },
+    });
     let encoded = serde_json::to_value(&event).expect("event serializes");
 
+    assert_eq!(encoded["kind"], json!("compaction"));
+    assert_eq!(encoded["cost_usd"], json!("0.01"));
+    assert_eq!(encoded["generation_id"], json!("gen-1"));
     assert_eq!(encoded["cache_read_tokens"], json!(6));
     assert_eq!(encoded["cache_write_tokens"], json!(2));
     assert_eq!(encoded["reasoning_tokens"], json!(3));

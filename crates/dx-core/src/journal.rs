@@ -64,6 +64,24 @@ impl UsageRecord {
     }
 }
 
+impl From<&UsageRecord> for AgentEvent {
+    fn from(record: &UsageRecord) -> Self {
+        Self::UsageRecorded {
+            request_id: record.request_id.clone(),
+            model: record.model.clone(),
+            agent: record.agent.clone(),
+            kind: crate::event::UsageKind::parse(&record.kind),
+            input_tokens: record.usage.input_tokens,
+            output_tokens: record.usage.output_tokens,
+            cost_usd: record.usage.cost_usd.clone(),
+            generation_id: record.generation_id().map(str::to_owned),
+            cache_read_tokens: record.usage.cache_read_tokens,
+            cache_write_tokens: record.usage.cache_write_tokens,
+            reasoning_tokens: record.usage.reasoning_tokens,
+        }
+    }
+}
+
 /// Display-only provider reasoning retained for transcript replay.
 ///
 /// The agent emits it as [`crate::event::AgentEvent::ReasoningDelta`] and

@@ -7,8 +7,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use dx_core::event::{
-    AgentEvent, HistoryEntry, HistoryIdentity, HistoryReasoning, HistoryRole, OccurrenceId,
-    ScopedCallId, SnapshotBoundary, UsageKind,
+    HistoryEntry, HistoryIdentity, HistoryReasoning, HistoryRole, OccurrenceId, ScopedCallId,
+    SnapshotBoundary,
 };
 use dx_core::journal::UsageRecord;
 use dx_core::metrics::UsageScope;
@@ -634,27 +634,6 @@ pub(crate) fn skill_invocation_occurrence(
         .count() as u64;
 
     OccurrenceId::new(turn, HistoryRole::Skill, ordinal.max(1))
-}
-
-/// One journaled usage record as the event the footer already understands.
-pub(crate) fn usage_event(record: &UsageRecord) -> AgentEvent {
-    AgentEvent::UsageRecorded {
-        request_id: record.request_id.clone(),
-        model: record.model.clone(),
-        agent: record.agent.clone(),
-        kind: UsageKind::parse(&record.kind),
-        input_tokens: record.usage.input_tokens,
-        output_tokens: record.usage.output_tokens,
-        cost_usd: record.usage.cost_usd.clone(),
-        generation_id: record
-            .usage
-            .generation_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned()),
-        cache_read_tokens: record.usage.cache_read_tokens,
-        cache_write_tokens: record.usage.cache_write_tokens,
-        reasoning_tokens: record.usage.reasoning_tokens,
-    }
 }
 
 #[cfg(test)]

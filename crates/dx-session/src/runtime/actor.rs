@@ -31,7 +31,7 @@ use super::processes::ProgressControl;
 use super::requests::{
     AttachmentInput, MemberHistory, MemberHistoryContext, ProcessDetail, ProcessOutput,
     SessionSummary, SkillCatalogSnapshot, SkillSummary, UsageSnapshotReply,
-    skill_invocation_occurrence, usage_event,
+    skill_invocation_occurrence,
 };
 use super::shutdown::{SessionShutdown, TerminalFailure, TerminalResult};
 use super::side::SideQuestions;
@@ -4387,7 +4387,7 @@ impl ActorState {
         self.pending_publications.push_batch(
             &self.publisher,
             epoch,
-            usage.into_iter().map(|record| usage_event(&record)),
+            usage.into_iter().map(|record| AgentEvent::from(&record)),
         );
         self.enqueue_transition(SessionTransition::ModeChanged {
             mode: self.session.mode,
@@ -6180,7 +6180,7 @@ impl ActorState {
             self.pending_publications.push_batch(
                 &self.publisher,
                 epoch,
-                usage.into_iter().map(|record| usage_event(&record)),
+                usage.into_iter().map(|record| AgentEvent::from(&record)),
             );
         }
         self.enqueue_transition(SessionTransition::ModeChanged {
