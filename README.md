@@ -125,7 +125,7 @@ See the full [configuration reference](docs/configuration.md), [Nix options](doc
 
 ### Automatic compaction
 
-dx can summarize older messages to make room for a reply. This costs a model request. Set an earlier trigger globally or per model; `100` cancels the early trigger, not compaction.
+dx can summarize older messages to make room for a reply. This costs a model request. Use `/compact` to compact immediately, or set an earlier trigger globally or per model; `100` cancels the early trigger, not compaction.
 
 ```toml
 [agent.compaction]
