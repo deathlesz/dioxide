@@ -5,7 +5,7 @@ use std::time::Duration;
 use dx_core::content::ImageInput;
 use dx_core::subagent::AgentId;
 use dx_core::tool::{
-    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolRegistry, ToolStatus,
+    Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolRegistry,
 };
 use dx_tools::{
     AttachmentStore, BashTool, ManagedProcesses, NoSkills, SniffedImage, builtin_registry,
@@ -2406,17 +2406,6 @@ async fn presenting_a_plan_reports_that_it_neither_switches_modes_nor_approves_i
     let error = fixture.fail("present_plan", json!({ "plan": "   " })).await;
 
     assert!(error.contains("must not be empty"), "{error}");
-}
-
-// Keeps the unused import warning away for the status helper used in agent tests.
-#[allow(dead_code)]
-fn _status_is_public(status: ToolStatus) -> ToolStatus {
-    status
-}
-
-#[allow(dead_code)]
-fn _path_helper(path: &Path) -> bool {
-    path.exists()
 }
 
 #[tokio::test]
