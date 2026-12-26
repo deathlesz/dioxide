@@ -1,6 +1,6 @@
 ---
 name: adding-a-tool
-description: Add or change a model-callable tool in dx: schema, effects, policy/plan behavior, codemode limits, registration, prompt guidance, and tests. Use when adding a built-in or conditional tool.
+description: 'Add or change a model-callable tool in dx: schema, effects, policy/plan behavior, codemode limits, registration, prompt guidance, and tests. Use when adding a built-in or conditional tool.'
 ---
 
 # Adding a tool

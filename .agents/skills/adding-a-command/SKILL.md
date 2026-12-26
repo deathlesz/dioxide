@@ -1,6 +1,6 @@
 ---
 name: adding-a-command
-description: Add or change a dx command: TUI slash commands, palette/help entries, session actions through the actor, or CLI subcommands. Use when adding a user-invoked command.
+description: 'Add or change a dx command: TUI slash commands, palette/help entries, session actions through the actor, or CLI subcommands. Use when adding a user-invoked command.'
 ---
 
 # Adding a command

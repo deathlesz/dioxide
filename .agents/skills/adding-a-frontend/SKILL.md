@@ -1,6 +1,6 @@
 ---
 name: adding-a-frontend
-description: Add or change a dx frontend (CLI/headless/TUI/editor/ACP) by wiring it to the shared dx-session runtime. Use when building a new interface or changing the session/frontend boundary.
+description: 'Add or change a dx frontend (CLI/headless/TUI/editor/ACP) by wiring it to the shared dx-session runtime. Use when building a new interface or changing the session/frontend boundary.'
 ---
 
 # Adding a frontend

@@ -1,6 +1,6 @@
 ---
 name: verification
-description: Run dx verification: filtered tests, formatting, Clippy, sandbox tests, release builds, Nix checks, and test placement. Use before claiming work is complete or changing test/build setup.
+description: 'Run dx verification: filtered tests, formatting, Clippy, sandbox tests, release builds, Nix checks, and test placement. Use before claiming work is complete or changing test/build setup.'
 ---
 
 # Verification

@@ -1,6 +1,6 @@
 ---
 name: adding-a-provider
-description: Add or change a model provider route in dx: endpoint, catalog, streaming, auth, login, routing, settings, and tests. Use when adding a provider or changing provider wire behavior.
+description: 'Add or change a model provider route in dx: endpoint, catalog, streaming, auth, login, routing, settings, and tests. Use when adding a provider or changing provider wire behavior.'
 ---
 
 # Adding a provider
