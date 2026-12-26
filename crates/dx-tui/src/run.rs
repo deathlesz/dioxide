@@ -768,8 +768,10 @@ fn handle_input_event(
                 && state.sessions.picker.is_none()
                 && state.reasoning.picker.is_none()
                 && state.catalog.picker.is_none()
-                && !state.activity.open
-                && !state.board.shown() =>
+                && !state.activity.shown()
+                && !state.board.shown()
+                && !state.usage_panel_open()
+                && !state.rewind_active() =>
         {
             state.paste_input(&value);
             Handled::Redraw
@@ -876,11 +878,7 @@ pub enum AskOutcome {
 /// question grammar, this drives the same [`QuestionProgress`] state in a
 /// standalone panel and returns the row the user picked. `Esc` cancels; the
 /// caller supplies the hint describing what it does on cancellation.
-pub async fn ask(
-    endpoints: &crate::bridge::TuiEndpoints,
-    request: dx_core::question::QuestionRequest,
-    cancel_hint: &str,
-) -> AskOutcome {
+pub async fn ask(request: dx_core::question::QuestionRequest, cancel_hint: &str) -> AskOutcome {
     let count = request
         .questions
         .first()
@@ -916,7 +914,6 @@ pub async fn ask(
             return AskOutcome::Unavailable;
         }
     };
-    let _ = &endpoints;
 
     let outcome = startup_answer_loop(
         &mut input,
@@ -956,14 +953,8 @@ async fn startup_answer_loop(
             return AskOutcome::Unavailable;
         }
 
-        let event = match input.try_recv() {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                tokio::time::sleep(Duration::from_millis(16)).await;
-
-                continue;
-            }
-            Err(InputClosed) => return AskOutcome::Unavailable,
+        let Some(event) = input.recv().await else {
+            return AskOutcome::Unavailable;
         };
 
         if let Event::Key(key) = event
@@ -1204,42 +1195,53 @@ mod tests {
     }
 
     #[test]
-    fn a_paste_while_the_board_drawer_is_shown_never_reaches_the_composer() {
-        let mut state = super::test_support::state();
-        let (commands, _received) = crate::bridge::command_channel();
-        let layout = TranscriptLayout::default();
-        let mut copies =
-            crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
-        let mut question = None;
-
-        crate::board::open_board(&mut state);
-
-        let handled = super::handle_input_event(
-            &mut state,
-            Event::Paste("text for the hidden composer".to_owned()),
-            &commands,
-            &layout,
-            &mut question,
-            &mut copies,
-        );
-
-        // The drawer covers the composer, so a paste must not edit what the user
-        // cannot see.
-        assert_eq!(state.input(), "");
-        assert_eq!(handled, super::Handled::Ignored);
-
-        // With the drawer closed the composer takes the paste again.
-        state.board.open = false;
-        super::handle_input_event(
-            &mut state,
-            Event::Paste("a draft".to_owned()),
-            &commands,
-            &layout,
-            &mut question,
-            &mut copies,
-        );
-
-        assert_eq!(state.input(), "a draft");
+    fn composer_paste_respects_keyboard_ownership() {
+        for (panel, accepts) in [
+            ("board", false),
+            ("rewind", false),
+            ("usage", false),
+            ("activity", false),
+            ("clipped activity", true),
+            ("none", true),
+        ] {
+            let mut state = super::test_support::state();
+            let (commands, _received) = crate::bridge::command_channel();
+            match panel {
+                "board" => crate::board::open_board(&mut state),
+                "rewind" => state.rewind.active = true,
+                "usage" => state.open_usage_panel(&commands),
+                "activity" => state.activity.open = true,
+                "clipped activity" => {
+                    state.activity.open = true;
+                    state.activity.area = Some(Default::default());
+                }
+                _ => {}
+            }
+            let mut copies =
+                crate::clipboard::CopyCoordinator::new(std::sync::Arc::new(NeverCopiesClipboard));
+            let handled = super::handle_input_event(
+                &mut state,
+                Event::Paste("a draft".to_owned()),
+                &commands,
+                &TranscriptLayout::default(),
+                &mut None,
+                &mut copies,
+            );
+            assert_eq!(
+                state.input(),
+                if accepts { "a draft" } else { "" },
+                "{panel}"
+            );
+            assert_eq!(
+                handled,
+                if accepts {
+                    super::Handled::Redraw
+                } else {
+                    super::Handled::Ignored
+                },
+                "{panel}"
+            );
+        }
     }
 
     #[test]
@@ -1515,6 +1517,40 @@ mod tests {
             "the interface drew {} frames after input closed",
             screen.draws
         );
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_a_key_without_redrawing() {
+        let mut state = super::test_support::state();
+        let mut progress = super::QuestionProgress::begin(super::test_support::question_request());
+        let mut pending = None;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut input = crate::input::EventReader::from_channel(rx);
+        let draws = std::cell::Cell::new(0);
+        let mut answer = std::pin::pin!(super::startup_answer_loop(
+            &mut input,
+            &mut state,
+            &mut progress,
+            &mut pending,
+            |_, _| {
+                draws.set(draws.get() + 1);
+
+                true
+            },
+        ));
+
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(futures_util::poll!(&mut answer).is_pending());
+        assert_eq!(draws.get(), 1, "the idle prompt kept redrawing");
+
+        tx.send(Event::Key(super::test_support::key(
+            ratatui::crossterm::event::KeyCode::Enter,
+        )))
+        .unwrap();
+
+        assert_eq!(answer.await, super::AskOutcome::Chosen(0));
+        assert_eq!(draws.get(), 1);
     }
 
     #[tokio::test]

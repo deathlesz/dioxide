@@ -622,7 +622,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
     let bridge_start = dx_tui::bridge();
-    let mut settings = match trust_gate(cli, &startup, paths, &bridge_start.1).await {
+    let mut settings = match trust_gate(cli, &startup, paths).await {
         Ok(settings) => settings,
         Err(code) => return code,
     };
@@ -1123,12 +1123,7 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
 /// authority, so opening an ordinary repository stays silent. Answering is a
 /// three-way choice: trust and remember, continue without the project layer for
 /// this run, or exit.
-async fn trust_gate(
-    cli: &Cli,
-    startup: &Startup,
-    paths: &StatePaths,
-    endpoints: &dx_tui::TuiEndpoints,
-) -> Result<Settings, i32> {
+async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<Settings, i32> {
     let overrides = CliOverrides {
         model: cli.model.clone(),
         mode: cli.mode.map(Into::into),
@@ -1164,7 +1159,7 @@ async fn trust_gate(
     }
 
     let request = trust_request(startup, &wanted, recorded);
-    let outcome = dx_tui::ask(endpoints, request, "Esc restricted").await;
+    let outcome = dx_tui::ask(request, "Esc restricted").await;
 
     // Row order matches `trust_request`: trust, continue, exit. A dismissed
     // prompt or an unusable terminal continues restricted, which is the safe
