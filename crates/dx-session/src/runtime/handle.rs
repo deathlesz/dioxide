@@ -392,6 +392,13 @@ impl SessionHandle {
         self.request(|reply| ActorCommand::Compact { reply }).await
     }
 
+    /// Summarize one member's own context now, cancelling its active turn first.
+    pub async fn compact_member(&self, agent: impl Into<String>) -> Result<(), SessionError> {
+        let agent = agent.into();
+        self.request(|reply| ActorCommand::CompactMember { agent, reply })
+            .await
+    }
+
     pub async fn handoff(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::Handoff { reply }).await
     }

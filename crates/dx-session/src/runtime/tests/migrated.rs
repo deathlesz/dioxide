@@ -3913,3 +3913,415 @@ async fn gated_member_history_read_does_not_block_streaming_turn_and_stale_reply
     );
     handle.shutdown().await.expect("shutdown");
 }
+
+async fn open_member_compaction_session(
+    fixture: &Fixture,
+    base_url: String,
+    messages: usize,
+) -> (SessionHandle, SessionEvents, SessionId) {
+    use dx_core::AgentJournal as _;
+
+    let journal = SessionJournal::create(
+        &fixture.paths,
+        &fixture.project,
+        Some(MODEL.to_owned()),
+        Mode::Coding,
+        Default::default(),
+        Arc::clone(&fixture.ledger),
+    )
+    .await
+    .expect("session journal");
+    let id = journal.id().clone();
+    let mut request = restored_member_request("a1");
+    request.session_id = id.as_str().to_owned();
+    journal
+        .append(JournalRecord::MemberAdded {
+            request: Box::new(request),
+        })
+        .await
+        .expect("member restored");
+    journal
+        .append(JournalRecord::MemberState {
+            agent: "a1".to_owned(),
+            status: dx_core::subagent::ChildStatus::Sleeping,
+        })
+        .await
+        .expect("member sleeping");
+    journal.sync().await.expect("session journal synced");
+    drop(journal);
+
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let child = crate::child_journal::ChildJournal::new(&session_dir, id.as_str(), "a1", None);
+    child.materialize().expect("child journal");
+    for index in 0..messages {
+        child
+            .record_message(&Message::user_text(format!(
+                "member turn {index}\n{}",
+                "x".repeat(5_000)
+            )))
+            .await
+            .expect("member message");
+        child
+            .record_message(&Message::assistant(vec![Content::text("y".repeat(5_000))]))
+            .await
+            .expect("member reply");
+    }
+
+    let mut settings = fixture.settings(base_url, Mode::Coding);
+    settings.context_limit = Some(128_000);
+    settings.agents.wake_on_finish = false;
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .expect("resumed runtime opens");
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+    (handle, events, id)
+}
+
+async fn until_member_compaction_finished(
+    events: &mut SessionEvents,
+    agent: &str,
+) -> Vec<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut observed = Vec::new();
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = record.kind {
+                let event = *event;
+                if let AgentEvent::AgentEvent {
+                    agent: wrapped,
+                    event: inner,
+                } = event
+                    && wrapped == agent
+                {
+                    let inner = *inner;
+                    let finished = matches!(inner, AgentEvent::CompactionFinished { .. });
+                    observed.push(inner);
+                    if finished {
+                        return observed;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("member compaction finished")
+}
+
+async fn until_member_finished(events: &mut SessionEvents, agent: &str) -> Vec<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut observed = Vec::new();
+        loop {
+            let record = events.recv().await.expect("event stream stays open");
+            if let EventKind::Agent { event, .. } = record.kind {
+                let event = *event;
+                let finished = matches!(
+                    &event,
+                    AgentEvent::AgentFinished { agent: finished, .. } if finished == agent
+                );
+                observed.push(event);
+                if finished {
+                    return observed;
+                }
+            }
+        }
+    })
+    .await
+    .expect("member turn finished")
+}
+
+#[tokio::test]
+async fn manual_compaction_targets_a_member_and_persists_without_starting_a_turn() {
+    let server = TestServer::start(vec![
+        text_reply("member summary"),
+        text_reply("after member compact"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let (handle, mut events, id) =
+        open_member_compaction_session(&fixture, server.base_url(), 10).await;
+
+    handle
+        .compact_member("a1".to_owned())
+        .await
+        .expect("member compaction succeeds");
+
+    let observed = until_member_compaction_finished(&mut events, "a1").await;
+    let started = observed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit,
+            } => Some((*estimated_tokens, *context_limit)),
+            _ => None,
+        })
+        .expect("member compaction started");
+    let finished = observed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionFinished {
+                covered_messages,
+                summary_chars,
+            } => Some((*covered_messages, *summary_chars)),
+            _ => None,
+        })
+        .expect("member compaction finished");
+    assert!(started.0 > 0, "{started:?}");
+    assert_eq!(started.1, 128_000);
+    assert!(finished.0 > 0, "{finished:?}");
+    assert_eq!(finished.1, "member summary".chars().count());
+    assert!(!observed.iter().any(|event| matches!(
+        event,
+        AgentEvent::TurnStarted { .. } | AgentEvent::TurnFinished { .. }
+    )));
+    assert_eq!(server.requests().len(), 1, "only the summary request ran");
+    assert!(
+        server.requests()[0].body["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.is_empty())
+    );
+
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let raw = std::fs::read_to_string(crate::child_journal::ChildJournal::path_for(
+        &session_dir,
+        "a1",
+    ))
+    .expect("child journal reads");
+    assert!(raw.contains("\"kind\":\"compaction\""), "{raw}");
+    let resume = crate::child_journal::ChildJournal::load_resume(&session_dir, "a1")
+        .expect("child journal resumes");
+    assert_eq!(
+        resume.projection.expect("member projection").summary,
+        "member summary"
+    );
+    assert_eq!(resume.conversation.messages().len(), 20);
+
+    handle
+        .message_member("a1".to_owned(), "after member compact".to_owned())
+        .await
+        .expect("member wakes after compaction");
+    let _ = until_member_finished(&mut events, "a1").await;
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(body_text(&requests[1].body).contains("after member compact"));
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn member_compaction_cancels_its_active_turn_before_requesting_the_summary() {
+    let active_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("active member reply").with_gate(Arc::clone(&active_gate)),
+        text_reply("member summary after cancel"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let (handle, mut events, id) =
+        open_member_compaction_session(&fixture, server.base_url(), 10).await;
+
+    handle
+        .message_member("a1".to_owned(), "active member prompt".to_owned())
+        .await
+        .expect("member starts");
+    tokio::time::timeout(Duration::from_secs(5), server.wait_for_requests(1))
+        .await
+        .expect("active member request reaches the model");
+
+    handle
+        .compact_member("a1".to_owned())
+        .await
+        .expect("active member compaction completes");
+    active_gate.notify_one();
+
+    let observed = until_member_compaction_finished(&mut events, "a1").await;
+    let cancelled_at = observed
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                AgentEvent::TurnFinished {
+                    reason: dx_core::TurnFinishReason::Cancelled,
+                    ..
+                }
+            )
+        })
+        .expect("member turn cancelled");
+    let compact_at = observed
+        .iter()
+        .position(|event| matches!(event, AgentEvent::CompactionStarted { .. }))
+        .expect("member compaction started");
+    assert!(
+        cancelled_at < compact_at,
+        "member compaction started before the cancelled turn finished: {observed:?}"
+    );
+    assert_eq!(
+        server.requests().len(),
+        2,
+        "active request then summary request"
+    );
+    handle.shutdown().await.expect("shutdown");
+
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let resume = crate::child_journal::ChildJournal::load_resume(&session_dir, "a1")
+        .expect("child journal resumes");
+    assert_eq!(
+        resume.projection.expect("member projection").summary,
+        "member summary after cancel"
+    );
+}
+
+#[tokio::test]
+async fn member_compaction_defers_only_its_own_messages_until_finished() {
+    let summary_gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("member summary during defer").with_gate(Arc::clone(&summary_gate)),
+        text_reply("wake reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let (handle, mut events, _id) =
+        open_member_compaction_session(&fixture, server.base_url(), 10).await;
+
+    let compact = handle.compact_member("a1".to_owned());
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+
+    let mut wake =
+        Box::pin(handle.message_member("a1".to_owned(), "wake during compact".to_owned()));
+    assert!(
+        futures_util::poll!(wake.as_mut()).is_pending(),
+        "member message admitted before compaction finished"
+    );
+    handle
+        .processes_snapshot()
+        .await
+        .expect("snapshot is processed during member compaction");
+    assert!(
+        futures_util::poll!(wake.as_mut()).is_pending(),
+        "member message admitted before compaction finished"
+    );
+
+    summary_gate.notify_one();
+    compact.await.expect("member compaction completes");
+    let _ = until_member_compaction_finished(&mut events, "a1").await;
+    wake.await.expect("deferred member message releases");
+    let observed = until_member_finished(&mut events, "a1").await;
+    assert!(
+        observed.iter().any(|event| matches!(
+            event,
+            AgentEvent::AgentEvent { agent, event }
+                if agent == "a1" && matches!(**event, AgentEvent::TurnStarted { .. })
+        )),
+        "the released wake started a member turn: {observed:?}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(body_text(&requests[1].body).contains("wake during compact"));
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cancelled_member_compaction_releases_its_deferred_messages() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        text_reply("never used").with_gate(Arc::clone(&gate)),
+        text_reply("wake reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let (handle, mut events, id) =
+        open_member_compaction_session(&fixture, server.base_url(), 10).await;
+
+    let compact = handle.compact_member("a1".to_owned());
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+
+    let mut wake =
+        Box::pin(handle.message_member("a1".to_owned(), "after cancelled compact".to_owned()));
+    assert!(futures_util::poll!(wake.as_mut()).is_pending());
+
+    handle
+        .cancel_all()
+        .await
+        .expect("cancel the member compaction");
+    gate.notify_one();
+    let error = compact
+        .await
+        .expect_err("a cancelled member compaction reports its failure");
+    assert!(
+        error.to_string().contains("compaction was cancelled"),
+        "{error}"
+    );
+    wake.await
+        .expect("deferred member message releases after cancellation");
+    let _ = until_member_finished(&mut events, "a1").await;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(body_text(&requests[1].body).contains("after cancelled compact"));
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let resume = crate::child_journal::ChildJournal::load_resume(&session_dir, "a1")
+        .expect("child journal resumes");
+    assert!(
+        resume.projection.is_none(),
+        "a cancelled compaction keeps no summary"
+    );
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn failed_member_compaction_releases_its_deferred_messages() {
+    let gate = Arc::new(Notify::new());
+    let server = TestServer::start(vec![
+        Reply::status(400, r#"{"error":{"message":"member summary rejected"}}"#)
+            .with_gate(Arc::clone(&gate)),
+        text_reply("wake reply"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let (handle, mut events, id) =
+        open_member_compaction_session(&fixture, server.base_url(), 10).await;
+
+    let compact = handle.compact_member("a1".to_owned());
+    tokio::pin!(compact);
+    tokio::select! {
+        result = &mut compact => panic!("compaction finished before the gate: {result:?}"),
+        () = server.wait_for_requests(1) => {}
+    }
+
+    let mut wake =
+        Box::pin(handle.message_member("a1".to_owned(), "after failed compact".to_owned()));
+    assert!(futures_util::poll!(wake.as_mut()).is_pending());
+
+    gate.notify_one();
+    let error = compact
+        .await
+        .expect_err("a failed member compaction reports its error");
+    assert!(
+        error.to_string().contains("context compaction failed"),
+        "{error}"
+    );
+    wake.await
+        .expect("deferred member message releases after failure");
+    let _ = until_member_finished(&mut events, "a1").await;
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(body_text(&requests[1].body).contains("after failed compact"));
+    let session_dir = fixture.paths.session_dir(id.as_str());
+    let resume = crate::child_journal::ChildJournal::load_resume(&session_dir, "a1")
+        .expect("child journal resumes");
+    assert!(
+        resume.projection.is_none(),
+        "a failed compaction keeps no summary"
+    );
+    handle.shutdown().await.expect("shutdown");
+}

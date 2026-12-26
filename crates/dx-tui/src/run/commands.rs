@@ -169,7 +169,17 @@ fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
 }
 
 fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
-    if state.header.model.trim().is_empty() {
+    if let Some(member) = &state.member {
+        if member.model.trim().is_empty() {
+            state.refuse("this member has no model to compact with");
+            return;
+        }
+
+        let _ = commands.send(TuiCommand::CompactMember {
+            agent: member.agent.clone(),
+        });
+        state.set_status("compacting context…".to_owned());
+    } else if state.header.model.trim().is_empty() {
         let message = state.no_model_message();
         state.refuse(message);
     } else {
@@ -850,6 +860,45 @@ mod tests {
         let (commands, mut received) = crate::bridge::command_channel();
 
         state.header.model.clear();
+        run_command(&mut state, &commands, "/compact");
+
+        assert!(received.try_recv().is_err(), "a compaction was requested");
+        assert!(state.status.contains("no model"), "{}", state.status);
+    }
+
+    #[test]
+    fn compact_in_a_member_view_targets_the_viewed_member() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+        state.open_member(&crate::bridge::AgentView {
+            id: "a2".to_owned(),
+            name: Some("verifier".to_owned()),
+            group: None,
+            role: "worker".to_owned(),
+            model: "vendor/model".to_owned(),
+            context_limit: None,
+            turns: 1,
+            queued: false,
+            status: dx_core::subagent::ChildStatus::Sleeping,
+            elapsed_ms: 1,
+            steps: 1,
+            swarm: None,
+            worktree: None,
+            branch: None,
+            report: None,
+        });
+
+        // The member's own model is enough even when the root has none.
+        state.header.model.clear();
+        run_command(&mut state, &commands, "/compact");
+
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::CompactMember { agent }) if agent == "a2"
+        ));
+        assert!(state.status.contains("compact"), "{}", state.status);
+
+        state.member.as_mut().expect("member view").model.clear();
         run_command(&mut state, &commands, "/compact");
 
         assert!(received.try_recv().is_err(), "a compaction was requested");

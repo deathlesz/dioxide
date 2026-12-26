@@ -28,10 +28,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{SteerInput, Steering};
+use crate::agent::{CompactionOutcome, SteerInput, Steering};
+use crate::error::AgentError;
 use crate::event::SkillActivation;
 use crate::journal::AgentJournal;
 use crate::message::Conversation;
@@ -1084,6 +1085,15 @@ pub enum MemberCommand {
     /// Replace the member's model profile before its next turn, which is why
     /// the registry sends it only while the member is not working.
     SetProfile(Box<ChildProfile>),
+    /// Compact the member's own conversation without starting a turn.
+    ///
+    /// The registry sends this after cancelling any active turn; `hold` keeps
+    /// that member's wakes buffered until the loop drops it.
+    Compact {
+        cancel: CancellationToken,
+        hold: WakeHold,
+        reply: oneshot::Sender<Result<CompactionOutcome, AgentError>>,
+    },
 }
 
 /// What a runtime needs to run one member: its command channel and the token
@@ -1312,6 +1322,14 @@ struct ChildEntry {
     /// Ends the turn in flight at its next step boundary, without interrupting
     /// the tool that is running now.
     turn_stop: Option<CancellationToken>,
+    /// Nonzero while this member's manual compaction owns its wake queue.
+    wake_hold_depth: usize,
+    /// Wakes accepted for this member while its own compaction runs.
+    held_wakes: VecDeque<BufferedInput>,
+    /// True while a manual compaction command is pending or running.
+    compacting: bool,
+    /// Cancels the pending or running manual compaction for this member.
+    compaction_cancel: Option<CancellationToken>,
 }
 
 /// What [`AgentRegistry::start_turn`] did with one input.
@@ -1354,14 +1372,21 @@ struct RegistryInner {
 }
 
 /// Keeps member wakes buffered until a compaction pass finishes.
+///
+/// A hold scoped to one member also marks that member's manual compaction as
+/// active until the member loop drops it.
 #[derive(Debug)]
 pub struct WakeHold {
     registry: AgentRegistry,
+    member: Option<AgentId>,
 }
 
 impl Drop for WakeHold {
     fn drop(&mut self) {
-        self.registry.end_wake_hold();
+        match &self.member {
+            Some(id) => self.registry.end_member_compaction_hold(id),
+            None => self.registry.end_wake_hold(),
+        }
     }
 }
 
@@ -1570,6 +1595,7 @@ impl AgentRegistry {
 
         WakeHold {
             registry: self.clone(),
+            member: None,
         }
     }
 
@@ -1596,7 +1622,21 @@ impl AgentRegistry {
                 }
 
                 Self::drain_wake_queue(&self.limits, &mut inner);
-                inner.held_wakes.pop_front()
+
+                if let Some((id, input)) = inner.held_wakes.pop_front() {
+                    Some((id, input))
+                } else {
+                    let id = inner.children.iter().find_map(|(id, entry)| {
+                        (entry.wake_hold_depth == 0 && !entry.held_wakes.is_empty())
+                            .then(|| id.clone())
+                    });
+                    id.and_then(|id| {
+                        inner
+                            .children
+                            .get_mut(&id)
+                            .and_then(|entry| entry.held_wakes.pop_front().map(|input| (id, input)))
+                    })
+                }
             };
 
             let Some((id, input)) = next else {
@@ -1607,6 +1647,148 @@ impl AgentRegistry {
         }
 
         self.bump();
+    }
+
+    fn end_member_compaction_hold(&self, id: &AgentId) {
+        let release = {
+            let mut inner = self.lock_inner();
+            let Some(entry) = inner.children.get_mut(id) else {
+                return;
+            };
+
+            entry.compacting = false;
+            entry.compaction_cancel = None;
+            entry.wake_hold_depth = entry.wake_hold_depth.saturating_sub(1);
+            if matches!(entry.status, ChildStatus::Removed | ChildStatus::Failed) {
+                entry.held_wakes.clear();
+                false
+            } else {
+                entry.wake_hold_depth == 0
+            }
+        };
+
+        if release {
+            self.flush_held_wakes();
+        }
+        self.bump();
+    }
+
+    /// Start a manual compaction for one member, cancelling its active turn.
+    ///
+    /// The returned receiver resolves after the member loop compacts its own
+    /// conversation. Wakes addressed to this member are buffered in arrival
+    /// order until that pass ends, including when it fails or is cancelled.
+    pub fn compact_member(
+        &self,
+        id: &AgentId,
+    ) -> Result<oneshot::Receiver<Result<CompactionOutcome, AgentError>>, String> {
+        let (reply, receiver) = oneshot::channel();
+        let mut launch = None;
+        let failed;
+
+        {
+            let mut inner = self.lock_inner();
+            let Some(entry) = inner.children.get(id) else {
+                return Err(format!("unknown agent `{id}`"));
+            };
+
+            match entry.status {
+                ChildStatus::Removed => {
+                    return Err(format!("`{id}` was removed; it cannot be compacted"));
+                }
+                ChildStatus::Failed => {
+                    return Err(format!("`{id}` failed; it cannot be compacted"));
+                }
+                _ => {}
+            }
+            if entry.compacting {
+                return Err(format!("`{id}` is already compacting"));
+            }
+
+            if entry.commands.is_none() {
+                let Some(launcher) = inner.launcher.clone() else {
+                    return Err("no member runtime installed".to_owned());
+                };
+                let request = inner
+                    .children
+                    .get(id)
+                    .map(|entry| entry.request.clone())
+                    .ok_or_else(|| format!("unknown agent `{id}`"))?;
+                let (commands, receiver) = mpsc::unbounded_channel();
+                let lifetime = CancellationToken::new();
+                let entry = inner.children.get_mut(id).expect("checked member");
+                entry.commands = Some(commands);
+                entry.lifetime = lifetime.clone();
+                self.loops.send_modify(|active| *active += 1);
+                launch = Some((
+                    launcher,
+                    request,
+                    MemberHandle {
+                        agent: id.clone(),
+                        commands: receiver,
+                        lifetime,
+                        _loops: Some(MemberLoopCount(Arc::clone(&self.loops))),
+                    },
+                ));
+            }
+
+            let Some(entry) = inner.children.get_mut(id) else {
+                return Err(format!("unknown agent `{id}`"));
+            };
+            let commands = entry.commands.clone().expect("commands installed");
+            let cancel = entry.lifetime.child_token();
+            if entry.status.is_working() {
+                if let Some(turn_cancel) = &entry.turn_cancel {
+                    turn_cancel.cancel();
+                }
+                entry.turn_stop = None;
+            }
+            entry.compacting = true;
+            entry.compaction_cancel = Some(cancel.clone());
+            entry.wake_hold_depth += 1;
+
+            let hold = WakeHold {
+                registry: self.clone(),
+                member: Some(id.clone()),
+            };
+
+            failed = commands
+                .send(MemberCommand::Compact {
+                    cancel,
+                    hold,
+                    reply,
+                })
+                .err()
+                .map(|error| error.0);
+        }
+
+        if let Some(command) = failed {
+            drop(command);
+            return Err(format!("`{id}` has no live member loop"));
+        }
+
+        if let Some((launcher, request, handle)) = launch {
+            launcher.0.launch(request, handle);
+        }
+        self.bump();
+
+        Ok(receiver)
+    }
+
+    /// Whether a target id, name, or group includes a member compacting now.
+    pub fn target_is_compacting(&self, target: &str) -> bool {
+        let inner = self.lock_inner();
+        let wanted = AgentId::new(target);
+
+        if let Some(entry) = inner.children.get(&wanted) {
+            return entry.compacting;
+        }
+
+        inner.children.values().any(|entry| {
+            entry.compacting
+                && (entry.request.name.as_deref() == Some(target)
+                    || entry.request.group.as_deref() == Some(target))
+        })
     }
 
     /// Whether a cancellation pause announcement is still holding new member
@@ -1704,6 +1886,10 @@ impl AgentRegistry {
                     lifetime: lifetime.clone(),
                     turn_cancel: None,
                     turn_stop: None,
+                    wake_hold_depth: 0,
+                    held_wakes: VecDeque::new(),
+                    compacting: false,
+                    compaction_cancel: None,
                 },
             );
 
@@ -1916,10 +2102,10 @@ impl AgentRegistry {
 
         while Self::working_count(inner) < limits.max_concurrent {
             let next = inner.wake_queue.iter().position(|id| {
-                !inner
+                inner
                     .children
                     .get(id)
-                    .is_some_and(|entry| entry.settling_cancellation)
+                    .is_none_or(|entry| entry.wake_hold_depth == 0 && !entry.settling_cancellation)
             });
             let Some(id) = next.and_then(|index| inner.wake_queue.remove(index)) else {
                 return;
@@ -2090,6 +2276,17 @@ impl AgentRegistry {
 
                     return Ok(WakeOutcome::Queued);
                 }
+                _ if inner
+                    .children
+                    .get(id)
+                    .is_some_and(|entry| entry.wake_hold_depth > 0) =>
+                {
+                    if let Some(entry) = inner.children.get_mut(id) {
+                        entry.held_wakes.push_back(input);
+                    }
+
+                    return Ok(WakeOutcome::Queued);
+                }
                 ChildStatus::Working => {
                     // A working member takes the input mid-turn: the live turn
                     // drains the same steering queue the root's `Ctrl-Q` uses at
@@ -2214,7 +2411,11 @@ impl AgentRegistry {
             return notice;
         }
 
-        let wake_held = inner.wake_hold_depth > 0;
+        let wake_held = inner.wake_hold_depth > 0
+            || inner
+                .children
+                .get(&id)
+                .is_some_and(|entry| entry.wake_hold_depth > 0);
         let RegistryInner {
             children,
             wake_queue,
@@ -2379,6 +2580,10 @@ impl AgentRegistry {
                 continue;
             };
 
+            if let Some(cancel) = &entry.compaction_cancel {
+                cancel.cancel();
+            }
+
             if entry.status.is_working() {
                 if let Some(cancel) = &entry.turn_cancel {
                     cancel.cancel();
@@ -2491,6 +2696,7 @@ impl AgentRegistry {
                 entry.inbox.clear();
                 entry.turn_cancel = None;
                 entry.turn_stop = None;
+                entry.held_wakes.clear();
                 entry.finished = Some(Instant::now());
                 entry.lifetime.cancel();
                 entry.commands = None;
@@ -2599,6 +2805,10 @@ impl AgentRegistry {
                     lifetime: CancellationToken::new(),
                     turn_cancel: None,
                     turn_stop: None,
+                    wake_hold_depth: 0,
+                    held_wakes: VecDeque::new(),
+                    compacting: false,
+                    compaction_cancel: None,
                 },
             );
         }
@@ -3041,7 +3251,7 @@ mod tests {
         SpawnRequest, ToolEdit, ToolSelection, WakeOutcome, Worktree, escape_inline,
         unescape_inline, validate_member_name,
     };
-    use crate::agent::Steering;
+    use crate::agent::{CompactionOutcome, Steering};
     use crate::usage::Usage;
 
     /// The member loop a runtime would run, kept inside the test.
@@ -3786,6 +3996,64 @@ mod tests {
         assert_eq!(launcher.turn("a1").0, "second");
         registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
         assert_eq!(launcher.turn("a1").0, "third");
+    }
+
+    #[test]
+    fn member_compaction_holds_only_its_own_wakes_until_released() {
+        let (registry, launcher) = registry_with(AgentLimits {
+            max_concurrent: 4,
+            max_spawns_per_turn: 16,
+        });
+        let parent = AgentId::root();
+
+        registry.register(request_with("a1", "first")).expect("a1");
+        registry.register(request_with("a2", "other")).expect("a2");
+        assert_eq!(launcher.turn("a1").0, "first");
+        assert_eq!(launcher.turn("a2").0, "other");
+        registry.end_turn(report("a1", ChildStatus::Sleeping), &parent);
+        registry.end_turn(report("a2", ChildStatus::Sleeping), &parent);
+
+        let a1 = AgentId::new("a1");
+        let a2 = AgentId::new("a2");
+        let _receiver = registry.compact_member(&a1).expect("a1 compacts");
+        let Some(MemberCommand::Compact { hold, reply, .. }) = launcher.next("a1") else {
+            panic!("a1 was not sent a compaction");
+        };
+        assert!(registry.target_is_compacting("a1"));
+        assert!(!registry.target_is_compacting("a2"));
+        assert_eq!(
+            registry.wake(&a1, "held".to_owned()),
+            Ok(WakeOutcome::Queued)
+        );
+        assert!(launcher.next("a1").is_none(), "a1 woke during compaction");
+        assert_eq!(
+            registry.wake(&a2, "other wake".to_owned()),
+            Ok(WakeOutcome::Started)
+        );
+        assert_eq!(launcher.turn("a2").0, "other wake");
+
+        drop(hold);
+        assert!(!registry.target_is_compacting("a1"));
+        let _ = reply.send(Ok(CompactionOutcome::Compacted));
+        assert_eq!(launcher.turn("a1").0, "held");
+    }
+
+    #[test]
+    fn member_compaction_cancels_the_active_turn_immediately() {
+        let (registry, launcher) = registry_with(AgentLimits::default());
+        registry.register(request_with("a1", "first")).expect("a1");
+        let (_, running) = launcher.turn("a1");
+        let a1 = AgentId::new("a1");
+
+        let _receiver = registry.compact_member(&a1).expect("a1 compacts");
+        assert!(
+            running.is_cancelled(),
+            "the active member turn was not cancelled"
+        );
+        let Some(MemberCommand::Compact { hold, .. }) = launcher.next("a1") else {
+            panic!("a1 was not sent a compaction");
+        };
+        drop(hold);
     }
 
     #[test]

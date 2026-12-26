@@ -21,7 +21,7 @@ use dx_core::tool::ToolStatus;
 use dx_session::runtime::requests::MemberHistoryContext;
 
 use crate::bridge::TuiCommand;
-use crate::state::ViewKey;
+use crate::state::{BusyTurn, ViewKey};
 use crate::transcript::TranscriptLayout;
 
 use super::agents::{LiveBlock, fold_live_block};
@@ -56,6 +56,8 @@ pub struct MemberView {
     pub queued: bool,
     /// When the member's current stretch of work started, while it is working.
     pub working_since: Option<std::time::Instant>,
+    /// When the member's current compaction pass started, until it ends.
+    pub compacting: Option<Instant>,
     /// Set until the driver answers with the member's history.
     pub loading: bool,
     /// The member's conversation, with its own scroll and selection.
@@ -112,6 +114,14 @@ enum PendingKind {
     Error {
         message: String,
     },
+    CompactionStarted {
+        estimated_tokens: u64,
+        context_limit: u64,
+    },
+    CompactionFinished {
+        covered_messages: usize,
+        summary_chars: usize,
+    },
     MemberFailure(MemberFailureRecord),
     CachedFailure(MemberFailureRecord),
     Started {
@@ -146,6 +156,20 @@ impl PendingEvent {
             AgentEvent::TurnFinished { .. } => PendingKind::TurnFinished,
             AgentEvent::Error { message } => PendingKind::Error {
                 message: message.clone(),
+            },
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit,
+            } => PendingKind::CompactionStarted {
+                estimated_tokens: *estimated_tokens,
+                context_limit: *context_limit,
+            },
+            AgentEvent::CompactionFinished {
+                covered_messages,
+                summary_chars,
+            } => PendingKind::CompactionFinished {
+                covered_messages: *covered_messages,
+                summary_chars: *summary_chars,
             },
             AgentEvent::MemberFailure {
                 agent,
@@ -253,6 +277,7 @@ impl Clone for MemberView {
             elapsed_ms: self.elapsed_ms,
             queued: self.queued,
             working_since: self.working_since,
+            compacting: self.compacting,
             loading: self.loading,
             transcript: self.transcript.clone(),
             tools: self.tools.clone(),
@@ -362,7 +387,11 @@ impl MemberView {
             transcript: &mut self.transcript,
             tools: &self.tools,
             streams: &self.streams,
-            busy: None,
+            busy: self.compacting.map(|started| BusyTurn {
+                started: Some(started),
+                seed: 0,
+                compacting: true,
+            }),
             show_reasoning,
             theme,
             session_id,
@@ -412,6 +441,21 @@ impl MemberView {
         for record in std::mem::take(&mut self.pending_usage) {
             self.apply_usage(record);
         }
+    }
+
+    fn apply_compaction_started(&mut self, _estimated_tokens: u64, _context_limit: u64) {
+        self.compacting = Some(Instant::now());
+    }
+
+    fn apply_compaction_finished(&mut self, covered_messages: usize, summary_chars: usize) {
+        self.compacting = None;
+        self.push(
+            Entry::Info(format!(
+                "compacted {covered_messages} messages into a {summary_chars}-character summary"
+            )),
+            None,
+        );
+        self.usage.reset_context();
     }
 
     fn push_input(
@@ -1150,6 +1194,7 @@ impl AppState {
             elapsed_ms: agent.elapsed_ms,
             queued: agent.queued,
             working_since: agent.status.is_working().then(Instant::now),
+            compacting: None,
             loading: true,
             transcript: Transcript::default(),
             tools: ToolRuns::default(),
@@ -1478,6 +1523,14 @@ impl AppState {
                 PendingKind::CachedFailure(record) => {
                     pending_cached_failure = Some(record.message);
                 }
+                PendingKind::CompactionStarted {
+                    estimated_tokens,
+                    context_limit,
+                } => member.apply_compaction_started(estimated_tokens, context_limit),
+                PendingKind::CompactionFinished {
+                    covered_messages,
+                    summary_chars,
+                } => member.apply_compaction_finished(covered_messages, summary_chars),
                 PendingKind::Started {
                     call_id,
                     tool,
@@ -1763,14 +1816,19 @@ impl AppState {
             && let Some(pending) = PendingEvent::of(event, identity.clone())
         {
             member.pending.push(pending);
-
-            return;
+            if !matches!(
+                event,
+                AgentEvent::CompactionStarted { .. } | AgentEvent::CompactionFinished { .. }
+            ) {
+                return;
+            }
         }
 
         if member.apply_nested_identified(event, identity.as_ref()) {
             return;
         }
 
+        let mut status_update = None;
         match event {
             AgentEvent::ReasoningDelta { text } => {
                 member.apply_reasoning_fragment(identity.as_ref(), text);
@@ -1868,10 +1926,47 @@ impl AppState {
                     generation_id: generation_id.clone().map(dx_core::GenerationId::new),
                 },
             }),
-            AgentEvent::Error { message } => member.record_failure(message),
-            AgentEvent::MemberFailure { message, .. } => member.record_failure(message),
-            AgentEvent::TurnFinished { .. } => member.finish_turn_identified(),
+            AgentEvent::Warning { message } => {
+                member.compacting = None;
+                member.push(Entry::Info(format!("warning: {message}")), None);
+                status_update = Some("warning".to_owned());
+            }
+            AgentEvent::Error { message } => {
+                member.compacting = None;
+                member.record_failure(message);
+                status_update = Some("error".to_owned());
+            }
+            AgentEvent::MemberFailure { message, .. } => {
+                member.compacting = None;
+                member.record_failure(message);
+            }
+            AgentEvent::TurnFinished { .. } => {
+                member.compacting = None;
+                member.finish_turn_identified();
+            }
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit,
+            } => {
+                member.apply_compaction_started(*estimated_tokens, *context_limit);
+                status_update = Some(format!(
+                    "compacting context ({}/{} tokens)",
+                    crate::ui::format_tokens(Some(*estimated_tokens)),
+                    crate::ui::format_tokens(Some(*context_limit))
+                ));
+            }
+            AgentEvent::CompactionFinished {
+                covered_messages,
+                summary_chars,
+            } => {
+                member.apply_compaction_finished(*covered_messages, *summary_chars);
+                status_update = Some("context compacted".to_owned());
+            }
             _ => {}
+        }
+
+        if let Some(status) = status_update {
+            self.set_status(status);
         }
     }
 }
@@ -3376,6 +3471,165 @@ mod tests {
             2,
             "a later identical delivery was merged by text"
         );
+    }
+
+    #[test]
+    fn member_compaction_shows_the_compacting_loader_and_updates_the_transcript() {
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Sleeping));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+            context: Default::default(),
+        });
+        state
+            .member
+            .as_mut()
+            .expect("member view")
+            .usage
+            .context_used = Some(900);
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::CompactionStarted {
+                estimated_tokens: 64_000,
+                context_limit: 128_000,
+            },
+        ));
+
+        assert!(
+            state
+                .member
+                .as_ref()
+                .expect("member view")
+                .compacting
+                .is_some()
+        );
+        assert!(state.spinner_anchor().is_some());
+        assert!(
+            state.status.contains("compacting context"),
+            "{}",
+            state.status
+        );
+        let theme = state.theme;
+        let session_id = state.header.session_id.clone();
+        let busy = state
+            .member
+            .as_mut()
+            .expect("member view")
+            .view(theme, false, &session_id, 0)
+            .busy
+            .expect("member compaction busy line");
+        assert!(busy.compacting);
+
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::CompactionFinished {
+                covered_messages: 4,
+                summary_chars: 120,
+            },
+        ));
+
+        let member = state.member.as_ref().expect("member view");
+        assert!(member.compacting.is_none());
+        assert!(member.transcript.entries.iter().any(|entry| matches!(
+            entry,
+            Entry::Info(text)
+                if text == "compacted 4 messages into a 120-character summary"
+        )));
+        assert_eq!(member.usage.context_used, None);
+        assert_eq!(state.status, "context compacted");
+        assert!(
+            state
+                .member
+                .as_mut()
+                .expect("member view")
+                .view(theme, false, &session_id, 0)
+                .busy
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn member_compaction_loader_clears_on_failure_cancel_and_reset() {
+        let clears = [
+            nested(
+                "a2",
+                AgentEvent::Warning {
+                    message: "context summary failed".to_owned(),
+                },
+            ),
+            AgentEvent::Warning {
+                message: "member compaction failed".to_owned(),
+            },
+            nested(
+                "a2",
+                AgentEvent::TurnFinished {
+                    turn: 1,
+                    reason: dx_core::TurnFinishReason::Cancelled,
+                },
+            ),
+        ];
+
+        for clear in clears {
+            let mut state = state();
+            state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+            state.apply_event(UiControl::MemberHistory {
+                agent: "a2".to_owned(),
+                session_id: "session-1".to_owned(),
+                entries: Vec::new(),
+                usage: Vec::new(),
+                context: Default::default(),
+            });
+            state.apply_event(nested(
+                "a2",
+                AgentEvent::CompactionStarted {
+                    estimated_tokens: 64_000,
+                    context_limit: 128_000,
+                },
+            ));
+            assert!(
+                state
+                    .member
+                    .as_ref()
+                    .expect("member view")
+                    .compacting
+                    .is_some()
+            );
+            state.apply_event(clear.clone());
+            assert!(
+                state
+                    .member
+                    .as_ref()
+                    .expect("member view")
+                    .compacting
+                    .is_none(),
+                "the loader stayed through {clear:?}"
+            );
+        }
+
+        let mut state = state();
+        state.open_member(&member("a2", Some("verifier"), ChildStatus::Working));
+        state.apply_event(UiControl::MemberHistory {
+            agent: "a2".to_owned(),
+            session_id: "session-1".to_owned(),
+            entries: Vec::new(),
+            usage: Vec::new(),
+            context: Default::default(),
+        });
+        state.apply_event(nested(
+            "a2",
+            AgentEvent::CompactionStarted {
+                estimated_tokens: 64_000,
+                context_limit: 128_000,
+            },
+        ));
+        state.apply_event(UiControl::SessionChanged {
+            session_id: "session-2".to_owned(),
+        });
+        assert!(state.member.is_none(), "the old member view survived reset");
     }
 
     #[test]

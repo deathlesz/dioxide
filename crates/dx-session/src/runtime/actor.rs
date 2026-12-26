@@ -138,6 +138,11 @@ pub(super) enum ActorCommand {
     Compact {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    CompactMember {
+        agent: String,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
+    MemberCompactionFinished,
     Handoff {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
@@ -908,6 +913,77 @@ fn deferred_during_compaction(command: &ActorCommand) -> bool {
             | ActorCommand::SkillPrepared { .. }
             | ActorCommand::QueuedSkillValidated { .. }
     )
+}
+
+/// Commands held by root compaction or by the target member's own compaction.
+fn command_waits_for_compaction(session: &Session, command: &ActorCommand) -> bool {
+    if session.agent.compaction_status().is_active() && deferred_during_compaction(command) {
+        return true;
+    }
+
+    match command {
+        ActorCommand::MessageMember { target, .. } => session
+            .agents
+            .as_ref()
+            .is_some_and(|agents| agents.registry.target_is_compacting(target)),
+        _ => false,
+    }
+}
+
+fn start_member_compaction(
+    session: &Session,
+    completion_tx: &mpsc::Sender<ActorCommand>,
+    agent: String,
+    reply: oneshot::Sender<Result<(), SessionError>>,
+) {
+    let Some(agents) = session.agents.as_ref() else {
+        let _ = reply.send(Err(SessionError::InvalidInput(format!(
+            "no agent named @{agent}: this session has no child agents"
+        ))));
+
+        return;
+    };
+    let id = match agents.registry.resolve_one(&agent) {
+        Ok(id) => id,
+        Err(error) => {
+            let _ = reply.send(Err(SessionError::InvalidInput(error)));
+
+            return;
+        }
+    };
+    let receiver = match agents.registry.compact_member(&id) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            let _ = reply.send(Err(SessionError::InvalidInput(error)));
+
+            return;
+        }
+    };
+    let completion_tx = completion_tx.clone();
+    tokio::spawn(async move {
+        let result = match receiver.await {
+            Ok(Ok(dx_core::CompactionOutcome::Compacted)) => Ok(()),
+            Ok(Ok(dx_core::CompactionOutcome::NothingToCompact)) => {
+                Err(SessionError::InvalidInput(
+                    "nothing to compact: no safe compactable prefix exists outside the retained \
+                     recent context"
+                        .to_owned(),
+                ))
+            }
+            Ok(Err(dx_core::AgentError::Cancelled)) => Err(SessionError::Busy(
+                "compaction was cancelled; the context was kept".to_owned(),
+            )),
+            Ok(Err(dx_core::AgentError::Journal(message))) => Err(SessionError::Storage(message)),
+            Ok(Err(error)) => Err(SessionError::InvalidInput(error.to_string())),
+            Err(_) => Err(SessionError::Failed(
+                "member compaction ended before reporting its result".to_owned(),
+            )),
+        };
+        let _ = reply.send(result);
+        let _ = completion_tx
+            .send(ActorCommand::MemberCompactionFinished)
+            .await;
+    });
 }
 
 fn reject_ordered_command(command: ActorCommand, error: SessionError) {
@@ -2455,8 +2531,11 @@ async fn run_actor(mut state: ActorState) {
             break;
         }
 
-        if !state.session.agent.compaction_status().is_active()
-            && !state.deferred_for_compaction.is_empty()
+        if !state.deferred_for_compaction.is_empty()
+            && state
+                .deferred_for_compaction
+                .front()
+                .is_some_and(|command| !command_waits_for_compaction(&state.session, command))
         {
             state.flush_compaction_deferred().await;
             continue;
@@ -2629,7 +2708,9 @@ async fn run_actor(mut state: ActorState) {
                     || state.pending_queued_skill_validation.is_some()
                     || state.validated_queued_skill.is_some()
                     || !state.deferred_ordered.is_empty();
-                if is_ordered_command(&command) && ordering_barrier {
+                if command_waits_for_compaction(&state.session, &command) {
+                    state.deferred_for_compaction.push_back(command);
+                } else if is_ordered_command(&command) && ordering_barrier {
                     state.deferred_ordered.push_back(DeferredOrderedCommand {
                         epoch: state.publisher.epoch(),
                         command,
@@ -5094,6 +5175,15 @@ impl ActorState {
                 }
                 reply(response, result);
             }
+            ActorCommand::CompactMember {
+                agent,
+                reply: response,
+            } => {
+                start_member_compaction(&self.session, &self.completion_tx, agent, response);
+            }
+            ActorCommand::MemberCompactionFinished => {
+                Box::pin(self.flush_compaction_deferred()).await;
+            }
             ActorCommand::Handoff { reply: response } => match self.prepare_handoff().await {
                 Ok(spec) => self.run_handoff(spec, response).await,
                 Err(error) => reply(response, Err(error)),
@@ -6611,7 +6701,10 @@ impl ActorState {
     }
 
     async fn flush_compaction_deferred(&mut self) {
-        while !self.session.agent.compaction_status().is_active() {
+        while let Some(command) = self.deferred_for_compaction.front() {
+            if command_waits_for_compaction(&self.session, command) {
+                break;
+            }
             let Some(command) = self.deferred_for_compaction.pop_front() else {
                 break;
             };
@@ -7424,6 +7517,7 @@ enum ActiveEvent {
 ///
 /// Kept as one function used by the actor loop so the ready/ready ordering is
 /// tested on the production selector rather than a parallel implementation.
+#[allow(clippy::too_many_arguments)]
 async fn select_active_step<Run, Publication, Exit, Pause, Command, Watch, Compaction>(
     run: &mut std::pin::Pin<&mut Run>,
     shutdown: impl std::future::Future<Output = ()>,
@@ -7805,9 +7899,7 @@ impl ActiveTurns<'_> {
     }
 
     async fn handle(&mut self, command: ActorCommand) {
-        if deferred_during_compaction(&command)
-            && self.session.agent.compaction_status().is_active()
-        {
+        if command_waits_for_compaction(self.session, &command) {
             self.deferred_for_compaction.push_back(command);
             return;
         }
@@ -7825,7 +7917,10 @@ impl ActiveTurns<'_> {
     }
 
     async fn flush_compaction_deferred(&mut self) {
-        while !self.session.agent.compaction_status().is_active() {
+        while let Some(command) = self.deferred_for_compaction.front() {
+            if command_waits_for_compaction(self.session, command) {
+                break;
+            }
             let Some(command) = self.deferred_for_compaction.pop_front() else {
                 break;
             };
@@ -8112,6 +8207,15 @@ impl ActiveTurns<'_> {
                         cancel,
                     });
                 }
+            }
+            ActorCommand::CompactMember {
+                agent,
+                reply: response,
+            } => {
+                start_member_compaction(self.session, self.completion_tx, agent, response);
+            }
+            ActorCommand::MemberCompactionFinished => {
+                Box::pin(self.flush_compaction_deferred()).await;
             }
             ActorCommand::Handoff { reply: response } => {
                 let result = self.require_space(1).map(|()| {

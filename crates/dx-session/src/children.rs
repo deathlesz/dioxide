@@ -1399,6 +1399,24 @@ pub async fn run_member(
                     failure_route = route;
                 }
             }
+            MemberCommand::Compact {
+                cancel,
+                hold,
+                reply,
+            } => {
+                let events = child_events.event_emitter(cancel.clone(), failure_route);
+                let outcome = if cancel.is_cancelled() {
+                    Err(dx_core::AgentError::Cancelled)
+                } else {
+                    child
+                        .agent
+                        .compact_now(&child.conversation, &events, &cancel)
+                        .await
+                };
+
+                drop(hold);
+                let _ = reply.send(outcome);
+            }
         }
     }
 }

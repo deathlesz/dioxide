@@ -35,10 +35,14 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         Some(member) => member.loading,
         None => state.banner_pending && state.transcript.entries.is_empty(),
     };
-    // The member view draws no busy line of its own: its footer carries the
-    // back action.
-    let busy_spacing =
-        u16::from(state.busy_indicator() && state.member.is_none() && !state.detached());
+    let member_compacting = state
+        .member
+        .as_ref()
+        .is_some_and(|member| member.compacting.is_some());
+    let busy_spacing = u16::from(
+        ((state.busy_indicator() && state.member.is_none()) || member_compacting)
+            && !state.detached(),
+    );
     let jump_height = u16::from(state.detached() || history_loading);
     let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
     if state.help && menu_open {

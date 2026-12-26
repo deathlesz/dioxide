@@ -610,10 +610,11 @@ impl AppState {
     /// tool cards have to keep moving then: the run loop advances the frame from
     /// this clock.
     pub(crate) fn spinner_anchor(&self) -> Option<Instant> {
-        self.turn
-            .compacting
-            .or(self.turn.started)
-            .or_else(|| self.member.as_ref().and_then(|member| member.working_since))
+        self.turn.compacting.or(self.turn.started).or_else(|| {
+            self.member
+                .as_ref()
+                .and_then(|member| member.compacting.or(member.working_since))
+        })
     }
 
     pub(crate) fn detached(&self) -> bool {

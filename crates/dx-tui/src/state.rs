@@ -993,6 +993,9 @@ impl AppState {
             AgentEvent::Error { message } => {
                 self.flush_streaming();
                 self.turn.compacting = None;
+                if let Some(member) = self.member.as_mut() {
+                    member.compacting = None;
+                }
                 self.abandon_awaiting_turn();
                 self.transcript.push_row(Entry::Error(message), None);
                 self.set_status("error".to_owned());
@@ -1015,6 +1018,9 @@ impl AppState {
             }
             AgentEvent::Warning { message } => {
                 self.turn.compacting = None;
+                if let Some(member) = self.member.as_mut() {
+                    member.compacting = None;
+                }
                 self.transcript
                     .push_row(Entry::Info(format!("warning: {message}")), None);
                 self.set_status("warning".to_owned());

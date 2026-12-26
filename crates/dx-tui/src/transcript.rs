@@ -6308,6 +6308,48 @@ mod tests {
         assert!(wide.contains(" · 0s"), "{wide}");
     }
 
+    #[test]
+    fn member_compaction_draws_the_compacting_line_in_the_member_view() {
+        let mut state = state(Vec::new());
+        viewing_member(&mut state);
+        state.apply_event(crate::bridge::UiEvent::Agent(
+            dx_core::event::AgentEvent::AgentEvent {
+                agent: "a1".to_owned(),
+                event: Box::new(dx_core::event::AgentEvent::CompactionStarted {
+                    estimated_tokens: 50_000,
+                    context_limit: 128_000,
+                }),
+            },
+        ));
+
+        let lines = sync_member(&mut state, 80);
+        assert!(
+            lines.iter().any(|line| line.contains("Compacting…")),
+            "{lines:?}"
+        );
+
+        state.apply_event(crate::bridge::UiEvent::Agent(
+            dx_core::event::AgentEvent::AgentEvent {
+                agent: "a1".to_owned(),
+                event: Box::new(dx_core::event::AgentEvent::CompactionFinished {
+                    covered_messages: 4,
+                    summary_chars: 120,
+                }),
+            },
+        ));
+        let lines = sync_member(&mut state, 80);
+        assert!(
+            !lines.iter().any(|line| line.contains("Compacting")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("compacted 4 messages")),
+            "{lines:?}"
+        );
+    }
+
     fn tool(body: &str, status: &str) -> Entry {
         Entry::Tool {
             call_id: "call-1".to_owned(),
