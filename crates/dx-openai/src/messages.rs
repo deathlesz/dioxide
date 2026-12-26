@@ -16,6 +16,22 @@ use serde_json::{Value, json};
 /// here. `parallel_tool_calls` is included only when the request confirms the
 /// model accepts it and tools are present.
 pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
+    request_body_for(request, None)
+}
+
+/// Render a chat-completions body that also replays provider-required
+/// reasoning on assistant tool-call messages from the same route and model.
+pub fn request_body_with_reasoning(
+    request: &ProviderRequest,
+    provider: &str,
+) -> Result<Value, ProviderError> {
+    request_body_for(request, Some(provider))
+}
+
+fn request_body_for(
+    request: &ProviderRequest,
+    reasoning_provider: Option<&str>,
+) -> Result<Value, ProviderError> {
     let mut messages = Vec::new();
     // Tool results arrive as one `role: "tool"` message each, and a strict
     // provider requires every one of them to follow the assistant message that
@@ -33,7 +49,7 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
             messages.push(image_message(std::mem::take(&mut pending_images))?);
         }
 
-        for value in message_values(message)? {
+        for value in message_values_for(message, reasoning_provider, &request.model)? {
             messages.push(value);
         }
 
@@ -85,6 +101,14 @@ pub fn request_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
 }
 
 pub fn message_values(message: &Message) -> Result<Vec<Value>, ProviderError> {
+    message_values_for(message, None, "")
+}
+
+fn message_values_for(
+    message: &Message,
+    reasoning_provider: Option<&str>,
+    model: &str,
+) -> Result<Vec<Value>, ProviderError> {
     Ok(match message.role {
         Role::System => vec![json!({ "role": "system", "content": message.text() })],
         Role::User => {
@@ -133,10 +157,24 @@ pub fn message_values(message: &Message) -> Result<Vec<Value>, ProviderError> {
             } else {
                 json!(text)
             };
+            let has_calls = !calls.is_empty();
             let mut value = json!({ "role": "assistant", "content": content });
 
-            if !calls.is_empty() {
+            if has_calls {
                 value["tool_calls"] = json!(calls);
+            }
+
+            if has_calls
+                && let Some(provider) = reasoning_provider
+                && let Some(continuation) = message.continuation()
+                && continuation.is_from(provider, model)
+                && let Some(reasoning) = continuation
+                    .payload
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .filter(|reasoning| !reasoning.is_empty())
+            {
+                value["reasoning_content"] = json!(reasoning);
             }
 
             vec![value]
@@ -243,7 +281,7 @@ mod tests {
     use dx_core::tool::{ToolCall, ToolResult, ToolSpec, ToolStatus};
     use serde_json::json;
 
-    use super::{image_data_url, message_values, request_body};
+    use super::{image_data_url, message_values, request_body, request_body_with_reasoning};
 
     fn request() -> ProviderRequest {
         ProviderRequest {
@@ -398,6 +436,62 @@ mod tests {
             "{}",
             state_values[0]
         );
+    }
+
+    #[test]
+    fn provider_required_reasoning_replays_only_on_matching_tool_call_turns() {
+        let call = ToolCall::new("call-1", "read_file", json!({}));
+        let continuation = dx_core::Continuation::new(
+            "opencode-go",
+            "deepseek-v4.1-flash",
+            json!({ "reasoning_content": "thought" }),
+        );
+        let assistant = Message::assistant(vec![
+            dx_core::Content::ToolCall(call),
+            dx_core::Content::continuation(continuation),
+        ]);
+        let mut prompt = request();
+        prompt.model = "deepseek-v4.1-flash".to_owned();
+        prompt.messages = vec![Message::user_text("read"), assistant].into();
+
+        let generic = request_body(&prompt).unwrap();
+        assert!(generic["messages"][1].get("reasoning_content").is_none());
+        assert!(!generic.to_string().contains("thought"));
+
+        let replay = request_body_with_reasoning(&prompt, "opencode-go").unwrap();
+        assert_eq!(replay["messages"][1]["reasoning_content"], json!("thought"));
+
+        let wrong_provider = request_body_with_reasoning(&prompt, "openrouter").unwrap();
+        assert!(
+            wrong_provider["messages"][1]
+                .get("reasoning_content")
+                .is_none()
+        );
+
+        let mut other_model = prompt.clone();
+        other_model.model = "other-model".to_owned();
+        let wrong_model = request_body_with_reasoning(&other_model, "opencode-go").unwrap();
+        assert!(
+            wrong_model["messages"][1]
+                .get("reasoning_content")
+                .is_none()
+        );
+
+        let mut text_only = prompt;
+        text_only.messages = vec![
+            Message::user_text("read"),
+            Message::assistant(vec![
+                dx_core::Content::text("answer"),
+                dx_core::Content::continuation(dx_core::Continuation::new(
+                    "opencode-go",
+                    "deepseek-v4.1-flash",
+                    json!({ "reasoning_content": "thought" }),
+                )),
+            ]),
+        ]
+        .into();
+        let body = request_body_with_reasoning(&text_only, "opencode-go").unwrap();
+        assert!(body["messages"][1].get("reasoning_content").is_none());
     }
 
     #[test]

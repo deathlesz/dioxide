@@ -1,8 +1,10 @@
 use std::time::Duration;
 
+use dx_core::content::Content;
 use dx_core::error::ProviderError;
-use dx_core::message::Conversation;
+use dx_core::message::{Conversation, Message};
 use dx_core::provider::{FinishReason, Provider, ProviderEvent, ProviderRequest, ReasoningEffort};
+use dx_core::tool::{ToolResult, ToolStatus};
 use dx_core::usage::Decimal;
 use dx_openai::retry::RetryPolicy;
 use dx_openai::test_support::{FakeServer, Reply, chunked, sse_frame};
@@ -256,6 +258,87 @@ async fn reasoning_content_arrives_as_reasoning_and_never_as_text() {
         .expect("text delta");
 
     assert!(reasoning_index < text_index);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Ok(ProviderEvent::Continuation(_)))),
+        "a text-only response has no tool call to replay reasoning with"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_content_is_replayed_on_a_following_tool_call_turn() {
+    use dx_core::Continuation;
+
+    let server = FakeServer::start(vec![
+        Reply::sse(vec![
+            reasoning_chunk("check "),
+            reasoning_chunk("files"),
+            tool_call_chunk("call_1", "read_file", r#"{"path":"a"}"#),
+            finish_chunk("tool_calls"),
+            done_chunk(),
+        ]),
+        Reply::sse(vec![text_chunk("done"), finish_chunk("stop"), done_chunk()]),
+    ])
+    .await;
+    let client = OpenCodeGoClient::with_base_url(server.base_url(), "oc_sk_test").expect("client");
+    let mut first = request("read a file");
+    first.model = "deepseek-v4.1-flash".to_owned();
+    let events = collect(&client, first).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+    let call = events
+        .iter()
+        .find_map(|event| match event {
+            Ok(ProviderEvent::ToolCallComplete(call)) => Some(call.clone()),
+            _ => None,
+        })
+        .expect("tool call");
+    let continuation: &Continuation = events
+        .iter()
+        .find_map(|event| match event {
+            Ok(ProviderEvent::Continuation(continuation)) => Some(continuation),
+            _ => None,
+        })
+        .expect("reasoning continuation");
+    assert_eq!(continuation.provider, "opencode-go");
+    assert_eq!(continuation.model, "deepseek-v4.1-flash");
+    assert_eq!(
+        continuation.payload["reasoning_content"],
+        json!("check files")
+    );
+
+    let mut second = request("continue");
+    second.model = "deepseek-v4.1-flash".to_owned();
+    second.messages = vec![
+        Message::user_text("read a file"),
+        Message::assistant(vec![
+            Content::ToolCall(call.clone()),
+            Content::continuation(continuation.clone()),
+        ]),
+        Message::tool_results([ToolResult::new(&call, ToolStatus::Ok, "ok", false)]),
+        Message::user_text("continue"),
+    ]
+    .into();
+    let events = collect(&client, second).await;
+    assert!(events.iter().all(Result::is_ok), "{events:?}");
+
+    let requests = server.requests();
+    let body = &requests[1].body;
+    let assistant = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .expect("assistant message");
+    assert_eq!(
+        assistant["reasoning_content"],
+        json!("check files"),
+        "{body}"
+    );
+    assert!(
+        !body.to_string().contains("opencode-go"),
+        "the route id never rides the wire body: {body}"
+    );
 }
 
 #[tokio::test]

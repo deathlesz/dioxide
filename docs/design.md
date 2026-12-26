@@ -31,7 +31,7 @@ A model pin includes its billing route. The LiteLLM gateway URL is not part of a
 
 A request can take up to five attempts. Retryable responses include 429, 500, 502, 503, 504, 529 and OpenRouter's `openrouter_in_flight_budget` 402. dx honors `Retry-After` seconds up to 120; longer waits fail. Without a usable delay, transient 429 and 5xx responses use randomized exponential backoff capped at 30 seconds. Exhausted credit and policy refusals aren't transient.
 
-After a stream failure, a retry must reproduce any text and reasoning already delivered. dx suppresses that prefix and stops on a mismatch. Once a stream delivers a tool call, finish reason, usage or continuation state, dx won't replay it. **Retries can incur additional charges.**
+After a stream failure, a retry must reproduce any text and reasoning already delivered. dx suppresses that prefix and stops on a mismatch. Once a stream delivers a tool call, finish reason, usage or continuation state, dx won't replay it. OpenCode Go returns streamed reasoning as continuation state on tool-call responses and replays it as `reasoning_content` for the same route and model. **Retries can incur additional charges.**
 
 Optional warming sends billable requests while the interactive session is idle. They use no tools and add no history. Input interrupts warming; a cache miss stops it for the session.
 
@@ -67,7 +67,7 @@ Remote calls use the tool timeout. A cancelled in-flight call has an indetermina
 
 ## D11 — Sessions, context and usage
 
-Journals under `$XDG_STATE_HOME/dx/sessions` can contain sensitive data. Display-only reasoning is saved for replay, not sent back as conversation. `recall` searches earlier sessions' prompts and assistant text, excluding tool calls, skill wrappers and the current session.
+Journals under `$XDG_STATE_HOME/dx/sessions` can contain sensitive data. Display-only reasoning is saved for replay. Providers that require prior thinking on tool-call turns receive it back as continuation state only for the route and model that produced it. `recall` searches earlier sessions' prompts and assistant text, excluding tool calls, skill wrappers and the current session.
 
 Only one writer can hold a journal. Root and child journals have a 128 MiB load limit and don't rotate automatically. A torn final record can be repaired; a broken header or earlier corruption prevents loading.
 

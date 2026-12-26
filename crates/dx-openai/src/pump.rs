@@ -138,6 +138,12 @@ async fn attempt_stream(
 
     let mut decoder = SseDecoder::new();
     let mut assembler = Assembler::with_hooks_and_secret(stream.hooks, stream.secret);
+
+    if stream.hooks.replay_reasoning
+        && let Some(provider) = stream.route
+    {
+        assembler = assembler.with_reasoning_replay(provider, &stream.request.model);
+    }
     let mut bytes = response.bytes_stream();
     // The terminal marker ends the response. Anything after it, in the same
     // chunk or a later one, is not part of this completion: processing it would

@@ -4,7 +4,7 @@ use dx_core::error::ProviderError;
 use dx_core::metrics::ChargeSource;
 use dx_core::provider::{ProviderRequest, ReasoningEffort};
 use dx_core::usage::Usage;
-use dx_openai::messages::request_body;
+use dx_openai::messages::request_body_with_reasoning;
 use dx_openai::wire::WireHooks;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 /// The Go body: the shared chat-completions fields plus the usage request and
 /// the flat reasoning effort Go expects.
 pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
-    let mut body = request_body(request)?;
+    let mut body = request_body_with_reasoning(request, dx_core::route::OPENCODE_GO)?;
 
     // Go reports token counts on the last frame, but only when asked this way.
     body["stream_options"] = json!({ "include_usage": true });
@@ -35,6 +35,7 @@ pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
 pub fn hooks() -> WireHooks {
     WireHooks {
         usage: Some(opencode_usage),
+        replay_reasoning: true,
         ..WireHooks::default()
     }
 }

@@ -4,8 +4,8 @@
 //! the next request in the same conversation. It is supplemental to the
 //! normalized text and tool calls: display, recall, summaries, and tool dispatch
 //! read only those, so this state is stored verbatim and never interpreted. Only
-//! state the provider requires back belongs here: hidden reasoning text and
-//! credentials never do.
+//! state the provider requires back belongs here, including reasoning text a
+//! thinking model needs echoed on tool-call turns; credentials never do.
 
 use serde::{Deserialize, Serialize};
 

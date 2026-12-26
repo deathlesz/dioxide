@@ -62,6 +62,11 @@ pub struct Assembler {
     /// The reason this assembler refused the stream, kept so no later frame can
     /// dispatch calls that were assembled before the violation.
     rejected: Option<String>,
+    /// Route and model identity for provider-required reasoning replay.
+    replay_provider: Option<String>,
+    replay_model: Option<String>,
+    /// Reasoning streamed by the current response, kept for replay.
+    reasoning: String,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +99,15 @@ impl Assembler {
             secret: Some(secret.clone()),
             ..Self::default()
         }
+    }
+
+    /// Attach the route and model that produced a response so its streamed
+    /// reasoning can be returned as continuation state for tool-call replay.
+    pub fn with_reasoning_replay(mut self, provider: &str, model: &str) -> Self {
+        self.replay_provider = Some(provider.to_owned());
+        self.replay_model = Some(model.to_owned());
+
+        self
     }
 
     pub fn is_done(&self) -> bool {
@@ -181,6 +195,10 @@ impl Assembler {
             // can keep the association even when both arrive in one frame.
             for reasoning in [reasoning, reasoning_content].into_iter().flatten() {
                 if !reasoning.is_empty() {
+                    if self.replay_provider.is_some() && self.replay_model.is_some() {
+                        self.reasoning.push_str(&reasoning);
+                    }
+
                     events.push(ProviderEvent::ReasoningDelta(reasoning));
                 }
             }
@@ -361,6 +379,7 @@ impl Assembler {
         self.calls.clear();
         self.opened_without_index.clear();
         self.assembled_bytes = 0;
+        self.reasoning.clear();
         self.rejected = Some(reason.clone());
 
         dx_core::ProviderError::MalformedStream(reason)
@@ -402,6 +421,7 @@ impl Assembler {
         }
 
         let mut events = Vec::new();
+        let had_calls = !calls.is_empty();
 
         for (index, partial) in calls {
             let call = match complete(index, partial) {
@@ -414,6 +434,17 @@ impl Assembler {
             };
 
             events.push(ProviderEvent::ToolCallComplete(call));
+        }
+
+        if had_calls
+            && let (Some(provider), Some(model)) = (&self.replay_provider, &self.replay_model)
+            && !self.reasoning.is_empty()
+        {
+            events.push(ProviderEvent::Continuation(dx_core::Continuation::new(
+                provider.clone(),
+                model.clone(),
+                serde_json::json!({ "reasoning_content": std::mem::take(&mut self.reasoning) }),
+            )));
         }
 
         if self.finish.is_some() || self.done {

@@ -48,4 +48,9 @@ pub struct WireHooks {
 
     /// The wait a refusal of this provider's own class is worth.
     pub retry_wait: Option<RetryWaitHook>,
+
+    /// Return streamed reasoning as continuation state on tool-call responses,
+    /// so a model that requires its thinking echoed back receives it as
+    /// `reasoning_content`.
+    pub replay_reasoning: bool,
 }
