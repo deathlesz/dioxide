@@ -1412,7 +1412,11 @@ async fn tool_batch_presents_the_successful_plan_after_an_invalid_one() {
             call("invalid", "present_plan"),
             plan_call("valid"),
         ])]),
-        vec![Box::new(CountingTool::new("present_plan", ToolEffect::Control, Arc::default()))],
+        vec![Box::new(CountingTool::new(
+            "present_plan",
+            ToolEffect::Control,
+            Arc::default(),
+        ))],
     );
     harness.run().await.expect("valid plan");
     let events = harness.drain();
@@ -1515,10 +1519,16 @@ async fn tool_batch_with_a_non_tool_finish_is_rejected_before_dispatch() {
 
 #[tokio::test]
 async fn tool_batch_finish_without_calls_is_malformed() {
-    let mut harness = harness(ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![])]), vec![]);
+    let mut harness = harness(
+        ScriptedProvider::new(vec![ScriptedProvider::tool_step(vec![])]),
+        vec![],
+    );
 
     let error = harness.run().await.expect_err("missing calls");
-    assert!(matches!(error, AgentError::Provider(ProviderError::MalformedStream(_))));
+    assert!(matches!(
+        error,
+        AgentError::Provider(ProviderError::MalformedStream(_))
+    ));
     assert!(harness.conversation.messages().is_empty());
 }
 
@@ -2092,48 +2102,48 @@ async fn progress_stops_at_the_output_budget_and_announces_truncation() {
         ("abcé", "Z", 4, "abc"),
         ("é", "Z", 1, ""),
     ] {
-    let mut context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
+        let mut context = ToolContext::new("/tmp/project".into(), "/tmp/project".into());
 
-    context.max_output_bytes = limit;
+        context.max_output_bytes = limit;
 
-    let (emitter, mut events) = bounded_channel();
-    let mut conversation = Conversation::new();
-    let mut registry = ToolRegistry::new();
+        let (emitter, mut events) = bounded_channel();
+        let mut conversation = Conversation::new();
+        let mut registry = ToolRegistry::new();
 
-    registry.register(ProgressTool(first,second));
+        registry.register(ProgressTool(first, second));
 
-    let agent = Agent::new(
-        Arc::new(ScriptedProvider::new(vec![
-            ScriptedProvider::tool_step(vec![call("call-1", "noisy")]),
-            ScriptedProvider::text_step("done"),
-        ])),
-        Arc::new(registry),
-        Policy::new(dx_core::Mode::Coding),
-        AgentConfig::new("test/model", "you are a test agent"),
-        context,
-    );
-    let cancel = CancellationToken::new();
+        let agent = Agent::new(
+            Arc::new(ScriptedProvider::new(vec![
+                ScriptedProvider::tool_step(vec![call("call-1", "noisy")]),
+                ScriptedProvider::text_step("done"),
+            ])),
+            Arc::new(registry),
+            Policy::new(dx_core::Mode::Coding),
+            AgentConfig::new("test/model", "you are a test agent"),
+            context,
+        );
+        let cancel = CancellationToken::new();
 
-    agent
-        .run(&mut conversation, &emitter, &cancel)
-        .await
-        .expect("turn succeeds");
+        agent
+            .run(&mut conversation, &emitter, &cancel)
+            .await
+            .expect("turn succeeds");
 
-    let progress = std::iter::from_fn(|| events.try_recv().ok())
-        .map(|event| event.event)
-        .filter_map(|event| match event {
-            AgentEvent::ToolProgress {
-                chunk, truncated, ..
-            } => Some((chunk, truncated)),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+        let progress = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| event.event)
+            .filter_map(|event| match event {
+                AgentEvent::ToolProgress {
+                    chunk, truncated, ..
+                } => Some((chunk, truncated)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
 
-    assert_eq!(
-        progress,
-        vec![(expected.to_owned(), true)],
-        "the cap keeps the first bytes and reports the cut once"
-    );
+        assert_eq!(
+            progress,
+            vec![(expected.to_owned(), true)],
+            "the cap keeps the first bytes and reports the cut once"
+        );
     }
 }
 
@@ -5646,7 +5656,10 @@ async fn a_soft_stop_ends_the_turn_after_the_running_tool_and_before_the_next_re
 async fn warming_request_preserves_prefix_and_does_not_consume_mode_change() {
     let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("done")]);
     let requests = provider.requests();
-    let mut harness = harness(provider, vec![Box::new(ProgressTool("first chunk", "second chunk"))]);
+    let mut harness = harness(
+        provider,
+        vec![Box::new(ProgressTool("first chunk", "second chunk"))],
+    );
 
     harness.conversation.push_user_text("hello");
     harness.conversation.push(dx_core::Message::assistant(vec![

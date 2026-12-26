@@ -357,27 +357,40 @@ impl Assembler {
         self.opened_without_index.clear();
         self.assembled_bytes = 0;
 
-        if !calls.is_empty() {
-            match self.finish {
-                Some(FinishReason::ToolCalls) => {}
-                Some(_) => {
-                    return Err(dx_core::ProviderError::MalformedStream(
-                        "the provider ended a tool-call batch with a non-tool finish reason"
-                            .to_owned(),
-                    ));
-                }
-                None => {
-                    return Err(dx_core::ProviderError::MalformedStream(
-                        "tool calls arrived without a tool_calls finish reason".to_owned(),
-                    ));
-                }
+        match (&self.finish, calls.is_empty()) {
+            (Some(FinishReason::ToolCalls), false) => {}
+            (Some(FinishReason::ToolCalls), true) => {
+                return Err(dx_core::ProviderError::MalformedStream(
+                    "the provider finished with tool_calls but sent no tool calls".to_owned(),
+                ));
+            }
+            (Some(_), true) => {}
+            (Some(_), false) => {
+                return Err(dx_core::ProviderError::MalformedStream(
+                    "the provider ended a tool-call batch with a non-tool finish reason".to_owned(),
+                ));
+            }
+            (None, true) => {}
+            (None, false) => {
+                return Err(dx_core::ProviderError::MalformedStream(
+                    "tool calls arrived without a tool_calls finish reason".to_owned(),
+                ));
             }
         }
 
         let mut events = Vec::new();
 
         for (index, partial) in calls {
-            events.push(ProviderEvent::ToolCallComplete(complete(index, partial)?));
+            let call = match complete(index, partial) {
+                Ok(call) => call,
+                Err(error) => {
+                    self.finished = true;
+
+                    return Err(error);
+                }
+            };
+
+            events.push(ProviderEvent::ToolCallComplete(call));
         }
 
         if self.finish.is_some() || self.done {
@@ -816,6 +829,21 @@ mod tests {
         event(serde_json::json!({
             "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
         }))
+    }
+
+    #[test]
+    fn a_tool_calls_finish_without_any_calls_is_rejected() {
+        let mut assembler = Assembler::new();
+
+        let error = assembler
+            .on_sse(&finish_frame())
+            .expect_err("a tool_calls finish with no calls is contradictory");
+
+        assert!(
+            matches!(error, ProviderError::MalformedStream(_)),
+            "{error:?}"
+        );
+        assert!(assembler.finish().is_err());
     }
 
     /// Collect the calls one response produced.

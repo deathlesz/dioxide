@@ -17,7 +17,7 @@ use crate::compaction::{
 };
 use crate::content::Content;
 use crate::context::{
-    ContextBudget, Projection, estimate_messages, estimate_projected, estimate_tokens,
+    ContextBudget, Projection, estimate_messages, estimate_projected_with_tools, estimate_tokens,
     estimate_tools,
 };
 use crate::continuation::Continuation;
@@ -1551,16 +1551,18 @@ impl Agent {
             // step joins this request instead of the next turn.
             let (tool_specs, conditional) = self.offered_tools(&caller);
             let system_for_estimate = format!("{}{}", self.system_prompt(), conditional);
+            let system_estimate_tokens = estimate_tokens(&system_for_estimate);
+            let tool_estimate_tokens = estimate_tools(&tool_specs);
 
-            if self.should_compact(conversation, &tool_specs, &system_for_estimate) {
+            if self.should_compact(conversation, tool_estimate_tokens, system_estimate_tokens) {
                 let started = Instant::now();
                 let namespace = self.config.request_namespace.as_str();
                 tracing::info!(namespace, turn, step, "compaction started");
                 let result = self
                     .compact(
                         conversation,
-                        &tool_specs,
-                        &system_for_estimate,
+                        tool_estimate_tokens,
+                        system_estimate_tokens,
                         events,
                         cancel,
                     )
@@ -1597,8 +1599,6 @@ impl Agent {
             let mode_change = self
                 .take_mode_change()
                 .and_then(|(previous, mode)| crate::policy::mode_change_section(previous, mode));
-            let system_estimate_tokens = estimate_tokens(&system_for_estimate);
-            let tool_estimate_tokens = estimate_tools(&tool_specs);
             let (step_output, span, elapsed_ms) = loop {
                 let projection = self.projection();
                 let messages = Self::request_messages(conversation, projection.as_ref());
@@ -1728,8 +1728,8 @@ impl Agent {
                         overflow_recoveries += 1;
                         self.recover_context_overflow(
                             conversation,
-                            &tool_specs,
-                            &system_for_estimate,
+                            tool_estimate_tokens,
+                            system_estimate_tokens,
                             events,
                             cancel,
                             &mut request_output_tokens,
@@ -1747,9 +1747,7 @@ impl Agent {
                 context_tokens,
             } = step_output;
 
-            if !calls.is_empty()
-                && let Some(message) = invalid_batch(&calls, Some(&finish), &mut known_ids)
-            {
+            if let Some(message) = invalid_batch(&calls, &finish, &mut known_ids) {
                 tracing::warn!(parent: &span, elapsed_ms, category = "invalid_tool_batch", "model request failed");
                 return Err(AgentError::Provider(ProviderError::MalformedStream(
                     message,
@@ -1930,7 +1928,7 @@ impl Agent {
                 }
             };
 
-            if let Err(error) = self.sync_intent(call, None).await {
+            if let Err(error) = self.sync_intent(call).await {
                 // Neither this call nor the rest of the batch started.
                 for unreached in &calls[index..] {
                     self.record_tool_observation(
@@ -2061,9 +2059,12 @@ impl Agent {
             }
 
             if result.status == ToolStatus::Ok && call.name == "present_plan" {
-                outcome = outcome.escalate(BatchOutcome::PlanPresented {
-                    plan: presented_plan(calls),
-                });
+                let plan = call
+                    .arguments
+                    .get("plan")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                outcome = outcome.escalate(BatchOutcome::PlanPresented { plan });
             }
 
             if let Err(error) = self
@@ -2164,23 +2165,17 @@ impl Agent {
         }
     }
 
-    async fn sync_intent(
-        &self,
-        call: &ToolCall,
-        parent: Option<&crate::CallId>,
-    ) -> Result<(), AgentError> {
-        match parent {
-            Some(parent) => self.journal.record_nested_dispatch(parent, call).await,
-            None => self.journal.record_dispatch(call).await,
-        }
-        .map_err(|error| AgentError::Journal(error.0))?;
+    async fn sync_intent(&self, call: &ToolCall) -> Result<(), AgentError> {
+        self.journal
+            .record_dispatch(call)
+            .await
+            .map_err(|error| AgentError::Journal(error.0))?;
 
         // The intent must survive a crash before any side effect can start.
-        match parent {
-            Some(_) => self.journal.sync_nested().await,
-            None => self.journal.sync().await,
-        }
-        .map_err(|error| AgentError::Journal(error.0))
+        self.journal
+            .sync()
+            .await
+            .map_err(|error| AgentError::Journal(error.0))
     }
 
     /// Stop the batch at a boundary and answer every call it never reached.
@@ -2688,6 +2683,7 @@ impl Agent {
                         if text.is_empty() {
                             None
                         } else {
+                            let clipped = text.len() > limit - *sent;
                             let mut take = text.len().min(limit - *sent);
 
                             while take > 0 && !text.is_char_boundary(take) {
@@ -2697,6 +2693,10 @@ impl Agent {
                             let chunk = text[..take].to_owned();
 
                             *sent += take;
+
+                            if clipped {
+                                *sent = limit;
+                            }
 
                             // The event that reaches the budget announces that
                             // later chunks are dropped; the frontend keeps what
@@ -2777,13 +2777,13 @@ impl Agent {
             .unwrap_or_else(|poison| poison.into_inner()) = None;
     }
 
-    /// Estimated context size of the next request, given its tool list and the
-    /// system prompt it will actually send.
+    /// Estimated context size of the next request, given the already-priced
+    /// tool list and system prompt it will actually send.
     fn estimated_context_tokens(
         &self,
         conversation: &Conversation,
-        tools: &[ToolSpec],
-        system: &str,
+        tool_tokens: u64,
+        system_tokens: u64,
     ) -> u64 {
         let projection = self.projection();
         let baseline = *self
@@ -2799,7 +2799,7 @@ impl Agent {
             let messages = conversation.messages();
 
             if baseline.message_index >= covered && baseline.message_index <= messages.len() {
-                let prefix = estimate_tools(tools).saturating_add(estimate_tokens(system));
+                let prefix = tool_tokens.saturating_add(system_tokens);
 
                 return baseline
                     .tokens
@@ -2809,11 +2809,11 @@ impl Agent {
             }
         }
 
-        estimate_projected(
+        estimate_projected_with_tools(
             conversation.messages(),
             projection.as_ref(),
-            tools,
-            estimate_tokens(system),
+            tool_tokens,
+            system_tokens,
         )
     }
 
@@ -2828,15 +2828,15 @@ impl Agent {
     fn should_compact(
         &self,
         conversation: &Conversation,
-        tools: &[ToolSpec],
-        system: &str,
+        tool_tokens: u64,
+        system_tokens: u64,
     ) -> bool {
         let Some(limit) = self.config.model.context_limit else {
             return false;
         };
 
         ContextBudget::new(limit, self.output_budget()).should_compact_at(
-            self.estimated_context_tokens(conversation, tools, system),
+            self.estimated_context_tokens(conversation, tool_tokens, system_tokens),
             self.config.model.compaction_threshold_percent,
         )
     }
@@ -2844,8 +2844,8 @@ impl Agent {
     async fn compact(
         &self,
         conversation: &Conversation,
-        tools: &[ToolSpec],
-        system: &str,
+        tool_tokens: u64,
+        system_tokens: u64,
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<(), AgentError> {
@@ -2865,7 +2865,7 @@ impl Agent {
                 .await;
         };
 
-        let estimated = self.estimated_context_tokens(conversation, tools, system);
+        let estimated = self.estimated_context_tokens(conversation, tool_tokens, system_tokens);
         let covered = previous
             .as_ref()
             .map(|projection| projection.covered_messages)
@@ -2995,8 +2995,8 @@ impl Agent {
     async fn recover_context_overflow(
         &self,
         conversation: &Conversation,
-        tools: &[ToolSpec],
-        system: &str,
+        tool_tokens: u64,
+        system_tokens: u64,
         events: &EventEmitter,
         cancel: &CancellationToken,
         request_output_tokens: &mut Option<u32>,
@@ -3006,7 +3006,7 @@ impl Agent {
         let mut compaction_failure = None;
 
         match self
-            .compact(conversation, tools, system, events, cancel)
+            .compact(conversation, tool_tokens, system_tokens, events, cancel)
             .await
         {
             Ok(()) => {}
@@ -3399,18 +3399,19 @@ impl AgentBuilder {
 /// Validate a complete tool-call batch before it becomes conversation state.
 fn invalid_batch(
     calls: &[ToolCall],
-    finish: Option<&FinishReason>,
+    finish: &FinishReason,
     known_ids: &mut HashSet<crate::CallId>,
 ) -> Option<String> {
     match finish {
-        Some(FinishReason::ToolCalls) => {}
-        Some(_) => {
+        FinishReason::ToolCalls if calls.is_empty() => {
+            return Some("the provider finished with tool_calls but sent no tool calls".to_owned());
+        }
+        FinishReason::ToolCalls => {}
+        _ if calls.is_empty() => return None,
+        _ => {
             return Some(
                 "the provider finished a tool-call batch with a non-tool finish reason".to_owned(),
             );
-        }
-        None => {
-            return Some("the provider stream ended without a tool_calls finish reason".to_owned());
         }
     }
 
@@ -3475,19 +3476,6 @@ fn fabricated_markup(text: &str) -> Option<&'static str> {
     }
 
     None
-}
-
-/// The plan text a batch that presented a plan carries.
-///
-/// The value travels on the call that asked for it, not on the tool's result,
-/// so it is read from the batch's first `present_plan` call.
-fn presented_plan(calls: &[ToolCall]) -> Option<String> {
-    calls
-        .iter()
-        .find(|call| call.name == "present_plan")
-        .and_then(|call| call.arguments.get("plan"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
 }
 
 struct Invocation {

@@ -243,6 +243,16 @@ pub fn estimate_projected(
     tools: &[ToolSpec],
     system_tokens: u64,
 ) -> u64 {
+    estimate_projected_with_tools(messages, projection, estimate_tools(tools), system_tokens)
+}
+
+/// As [`estimate_projected`], with the tool schemas already priced.
+pub(crate) fn estimate_projected_with_tools(
+    messages: &[Message],
+    projection: Option<&Projection>,
+    tool_tokens: u64,
+    system_tokens: u64,
+) -> u64 {
     let (remaining, summary_tokens) = match projection {
         Some(projection) => (
             messages
@@ -254,7 +264,7 @@ pub fn estimate_projected(
     };
 
     estimate_messages(remaining)
-        .saturating_add(estimate_tools(tools))
+        .saturating_add(tool_tokens)
         .saturating_add(summary_tokens)
         .saturating_add(system_tokens)
 }
@@ -838,14 +848,25 @@ mod tests {
     }
 
     #[test]
-    fn tool_schema_estimates_are_positive() {
-        let spec = ToolSpec {
+    fn tool_schema_estimates_charge_the_parameters() {
+        let spec = |parameters| ToolSpec {
             name: "bash".to_owned(),
             description: "run".to_owned(),
-            parameters: json!({ "type": "object" }),
+            parameters,
         };
+        let small = spec(json!({ "type": "object" }));
+        let large = spec(json!({
+            "type": "object",
+            "properties": {
+                "command": { "type": "string", "description": "The shell command to run" },
+                "timeout_ms": { "type": "integer", "description": "Maximum run time" }
+            }
+        }));
 
-        assert!(estimate_tools(&[spec]) > 0);
+        assert!(
+            estimate_tools(&[large]) > estimate_tools(&[small]),
+            "schema parameters must contribute to the estimate"
+        );
         assert!(estimate_message(&assistant("hello")) > 0);
     }
 
