@@ -201,7 +201,7 @@ fn edit(
     let updated_len = i128::try_from(original.len())
         .unwrap_or(i128::MAX)
         .saturating_add(size_delta);
-    let limit = i128::try_from(MAX_TEXT_BYTES).unwrap_or(i128::MAX);
+    let limit = i128::from(MAX_TEXT_BYTES);
 
     if updated_len > limit {
         let shown = u128::try_from(updated_len).unwrap_or(u128::MAX);
