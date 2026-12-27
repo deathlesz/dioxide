@@ -58,7 +58,7 @@ threshold_percent = 80           # start once ~80% of the window is estimated in
 
 `spawn_agents` starts child members with their own conversation contexts, tools, and journals. They keep their starting mode, sleep between turns, and report back through notices rather than interrupting the parent turn. `/agents` browses them; selecting a member shows its transcript, and `m` prefills `@address` to steer it. Children cannot delegate, manage members, ask the user, or present plans. `tools.disabled` and parent restrictions limit inherited tools; child roles can never gain tools the parent lacks.
 
-Configure enabled/limits (`agents.enabled`, `max_concurrent`, `max_spawns_per_turn`, `wake_on_finish`, `worktree_root`, `shared_target_dir`) and override roles under `[agents.roles.<name>]` in user, system, or project config. Untrusted projects and system config may set these ordinary settings and roles within the [restricted-layer limits](configuration.md#trust-and-restricted-layers); authority keys still require user config or a trusted project:
+Configure enabled/limits (`agents.enabled`, `max_concurrent`, `max_spawns_per_turn`, `wake_on_finish`, `worktree_root`, `shared_target_dir`) and override roles under `[agents.roles.<name>]` in user, system, or project config. Untrusted projects and system config may set these ordinary settings and roles within the [restricted-layer limits](configuration.md#trust-and-restricted-layers); authority keys still require user config, an explicit `--config` file, or a trusted project:
 
 ```toml
 [agents.roles.reader]
