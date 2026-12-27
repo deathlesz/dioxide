@@ -212,7 +212,6 @@ fn question_entry(
 /// is a static label or the id itself, borrowed rather than allocated.
 pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
     match id {
-        "apply_patch" => Cow::Borrowed("Patch"),
         "edit_file" => Cow::Borrowed("Edit"),
         "write_file" => Cow::Borrowed("Write"),
         "read_file" => Cow::Borrowed("Read"),
@@ -2114,29 +2113,6 @@ pub(crate) fn tool_title(tool: &str, arguments: &serde_json::Value) -> String {
             .to_owned();
     }
 
-    if tool == "apply_patch"
-        && let Some(patch) = arguments.get("patch").and_then(serde_json::Value::as_str)
-    {
-        let mut paths = patch.lines().filter_map(|line| {
-            [
-                "+++ b/",
-                "*** Add File: ",
-                "*** Update File: ",
-                "*** Delete File: ",
-            ]
-            .into_iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-        });
-        if let Some(path) = paths.next() {
-            let additional = paths.count();
-            return if additional == 0 {
-                path.to_owned()
-            } else {
-                format!("{path} +{additional}")
-            };
-        }
-    }
-
     if tool == "recall" {
         let query = arguments
             .get("query")
@@ -2230,24 +2206,6 @@ fn tool_preview(tool: &str, arguments: &serde_json::Value) -> ToolPreview {
                 source,
                 language: Some("javascript".to_owned()),
                 ..ToolPreview::default()
-            }
-        }
-        "apply_patch" => {
-            let patch = arguments
-                .get("patch")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-
-            if patch.trim().is_empty() {
-                ToolPreview::default()
-            } else {
-                ToolPreview {
-                    text: patch.to_owned(),
-                    kind: PreviewKind::Diff,
-                    language: None,
-                    source: None,
-                    nested: Vec::new(),
-                }
             }
         }
         "edit_file" => edit_preview(arguments),
@@ -5914,38 +5872,6 @@ mod tests {
                 placement: CardPlacement::default(),
             }]
         );
-    }
-
-    #[test]
-    fn patch_calls_carry_their_unified_diff_as_a_preview() {
-        let mut state = state();
-        let patch = "@@ -1 +1 @@\n-old\n+new";
-
-        state.apply_event(AgentEvent::ToolCallStarted {
-            parent_call_id: None,
-            call_id: "call-1".to_owned(),
-            tool: "apply_patch".to_owned(),
-            arguments: serde_json::json!({ "patch": patch }),
-        });
-        state.apply_event(AgentEvent::ToolResult {
-            nested_arguments: None,
-            parent_call_id: None,
-            call_id: "call-1".to_owned(),
-            tool: "apply_patch".to_owned(),
-            status: ToolStatus::Ok,
-            content: "applied patch to 1 file(s): src/lib.rs (7 bytes)".to_owned(),
-            truncated: false,
-            process_id: None,
-            images: Vec::new(),
-            facts: None,
-        });
-
-        let Entry::Tool { preview, .. } = &state.transcript.entries[0] else {
-            panic!("expected a tool entry");
-        };
-
-        assert_eq!(preview.kind, super::PreviewKind::Diff);
-        assert_eq!(preview.text, patch);
     }
 
     #[test]

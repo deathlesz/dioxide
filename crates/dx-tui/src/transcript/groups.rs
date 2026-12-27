@@ -166,7 +166,7 @@ pub(crate) fn action_kind(tool: &str) -> ActionKind {
     match tool {
         "bash" => ActionKind::Command,
         "read_file" => ActionKind::Read,
-        "edit_file" | "apply_patch" => ActionKind::Edit,
+        "edit_file" => ActionKind::Edit,
         "write_file" => ActionKind::Write,
         dx_core::codemode::NAME => ActionKind::Script,
         "spawn_agents" => ActionKind::Spawn,

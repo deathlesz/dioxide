@@ -8,7 +8,6 @@ pub mod attachments;
 pub mod board_tools;
 pub mod edit;
 pub mod env;
-pub mod patch;
 pub mod paths;
 pub mod plan;
 pub mod process;
@@ -36,7 +35,6 @@ pub use attachments::{
 };
 pub use board_tools::{BoardPostTool, BoardReadTool, BoardReads, Posted, SwarmBoard};
 pub use edit::EditFileTool;
-pub use patch::ApplyPatchTool;
 pub use plan::PresentPlanTool;
 pub use process::{
     ForegroundOutcome, OutputBuffer, ProcessExit, ProcessManager as ManagedProcesses,
@@ -65,7 +63,6 @@ pub fn builtin_registry(
     registry.register(ReadFileTool::new(attachments));
     registry.register(WriteFileTool);
     registry.register(EditFileTool);
-    registry.register(ApplyPatchTool);
     registry.register(AskUserQuestionTool);
     registry.register(PresentPlanTool);
     registry.register(SkillTool::new(skills));
@@ -86,7 +83,6 @@ pub const BUILTIN_TOOL_NAMES: &[&str] = &[
     "read_file",
     "write_file",
     "edit_file",
-    "apply_patch",
     "ask_user_question",
     "present_plan",
     "skill",
@@ -149,7 +145,7 @@ mod tests {
             assert_eq!(tool.effect(), ToolEffect::ReadOnly, "{name}");
         }
 
-        for name in ["write_file", "edit_file", "apply_patch"] {
+        for name in ["write_file", "edit_file"] {
             let tool = registry.get(name).expect("tool registered");
 
             assert_eq!(tool.effect(), ToolEffect::Mutating, "{name}");

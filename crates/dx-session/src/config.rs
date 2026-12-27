@@ -6063,7 +6063,6 @@ command = ["true"]
                 "process_stop".to_owned(),
                 "write_file".to_owned(),
                 "edit_file".to_owned(),
-                "apply_patch".to_owned(),
             ]))
         );
     }

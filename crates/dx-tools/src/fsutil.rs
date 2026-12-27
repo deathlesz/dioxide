@@ -8,9 +8,9 @@ use dx_core::tool::ToolError;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Largest file `edit_file` and `apply_patch` will load to rewrite it.
+/// Largest file `edit_file` will load to rewrite it.
 ///
-/// Both replace a file's entire contents, so the whole file has to be held in
+/// It replaces a file's entire contents, so the whole file has to be held in
 /// memory and read again to be rewritten. This is independent of
 /// [`crate::read::MAX_BYTES`], which bounds only the excerpt one `read_file`
 /// call returns.
@@ -179,60 +179,6 @@ fn create_temp_file(path: &Path, replacement: bool) -> io::Result<std::fs::File>
     options.open(path)
 }
 
-/// Identity of an existing file, used to reject two spellings of one target.
-pub(crate) fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        match std::fs::metadata(path) {
-            Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-
-        Ok(None)
-    }
-}
-
-/// Canonical location a not-yet-created file would occupy.
-///
-/// Resolves the deepest existing ancestor so aliases through symlinked parents
-/// compare equal before either destination exists.
-pub(crate) fn creation_target(path: &Path) -> io::Result<PathBuf> {
-    let mut ancestor = path;
-    let mut missing = Vec::new();
-
-    loop {
-        match std::fs::canonicalize(ancestor) {
-            Ok(mut canonical) => {
-                for component in missing.iter().rev() {
-                    canonical.push(component);
-                }
-
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let Some(name) = ancestor.file_name() else {
-                    return Err(error);
-                };
-
-                missing.push(name.to_os_string());
-                ancestor = ancestor
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new("."));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 /// Flush the directory a published file landed in, so the name survives a crash.
 ///
 /// The rename already published the contents. A filesystem that refuses a
@@ -252,60 +198,6 @@ fn sync_directory(path: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn sync_directory(_path: &Path) -> io::Result<()> {
     Ok(())
-}
-
-/// Create a new file without replacing a destination that appeared after
-/// validation. The temporary file lives in the destination directory, so the
-/// final `persist_noclobber` is an atomic same-filesystem operation.
-///
-/// A new destination takes the mode the umask allows, like the direct creation
-/// `write_atomically` would do, and is flushed before the directory entry that
-/// names it, so the reported bytes are on disk.
-pub(crate) fn write_new_atomically(
-    path: &Path,
-    contents: &str,
-    create_parents: bool,
-) -> io::Result<()> {
-    reject_leaf_symlink(path).map_err(io::Error::other)?;
-
-    let parent = prepare_parent(path, create_parents)?;
-    let temp = new_temp_file(parent)?;
-
-    write_temp(temp.as_file(), contents, None)?;
-
-    let result = match temp.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("{} already exists", path.display()),
-        )),
-        Err(error) => Err(error.error),
-    };
-
-    if result.is_ok() {
-        sync_published_directory(parent);
-    }
-
-    result
-}
-
-/// Create the temporary file a new destination is built in.
-///
-/// The mode asked for is the one a direct creation asks for, so the kernel's umask
-/// decides the result: a restrictive umask is respected and a new file ends up with
-/// the same permissions `write_atomically` gives one.
-#[cfg(unix)]
-fn new_temp_file(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
-    use std::os::unix::fs::PermissionsExt;
-
-    tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o666))
-        .tempfile_in(parent)
-}
-
-#[cfg(not(unix))]
-fn new_temp_file(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
-    tempfile::NamedTempFile::new_in(parent)
 }
 
 fn temp_path(path: &Path) -> PathBuf {
@@ -398,7 +290,7 @@ pub(crate) fn read_bounded<R: io::Read>(
 
 /// Read a whole UTF-8 file to rewrite it, under `read_file`'s guards.
 ///
-/// `edit_file` and `apply_patch` replace a file's entire contents, so the whole
+/// `edit_file` replaces a file's entire contents, so the whole
 /// file is loaded, bounded by [`MAX_TEXT_BYTES`] on the metadata length and
 /// again on the descriptor read so a growing file cannot exceed it. A leaf
 /// symlink is refused separately by [`reject_leaf_symlink`], and non-UTF-8
@@ -445,7 +337,7 @@ fn read_error(path: &Path, error: io::Error) -> String {
 mod tests {
     use super::{
         BoundedReadError, blocking, create_temp_file, publish_replacement, read_bounded,
-        reject_leaf_symlink, temp_path, write_atomically, write_new_atomically,
+        reject_leaf_symlink, temp_path, write_atomically,
     };
 
     #[cfg(target_os = "linux")]
@@ -577,20 +469,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
     }
 
-    #[test]
-    fn persist_noclobber_rejects_a_file_created_before_persistence() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let target = dir.path().join("created.txt");
-
-        std::fs::write(&target, "winner").unwrap();
-
-        let error = write_new_atomically(&target, "loser", false)
-            .expect_err("must not clobber an existing destination");
-
-        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "winner");
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_replacement_temp_starts_owner_only() {
@@ -625,8 +503,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
     }
 
-    /// The umask decides a new file's mode, exactly as it decides the mode of a
-    /// `write_atomically` destination that does not exist yet.
+    /// New files respect the process umask.
     ///
     /// The umask belongs to the whole process, so the check runs in a child of
     /// this test that a shell gives the restrictive umask first; changing it here
@@ -678,20 +555,13 @@ mod tests {
         );
 
         let dir = tempfile::tempdir().expect("temp dir");
-        let created = dir.path().join("created.txt");
         let written = dir.path().join("written.txt");
 
-        write_new_atomically(&created, "new", false).expect("create the missing file");
         write_atomically(&written, "new", false).expect("write the missing file");
 
-        let created_mode = std::fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         let written_mode = std::fs::metadata(&written).unwrap().permissions().mode() & 0o777;
 
-        assert_eq!(created_mode, 0o666 & !umask, "a new file ignored the umask");
-        assert_eq!(
-            created_mode, written_mode,
-            "the two writers disagree about a new file's mode"
-        );
+        assert_eq!(written_mode, 0o666 & !umask, "a new file ignored the umask");
     }
 
     /// The process umask as the kernel reports it: reading it needs no `unsafe`

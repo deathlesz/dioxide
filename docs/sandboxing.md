@@ -8,7 +8,7 @@ Coding mode is the default. It runs model-requested shell commands and codemode 
 
 ## Plan mode
 
-Plan mode blocks mutating built-in tools (`write_file`, `edit_file`, `apply_patch`, and similar), but it is a safeguard rather than a complete security boundary:
+Plan mode blocks mutating built-in tools (`write_file`, `edit_file`, and similar), but it is a safeguard rather than a complete security boundary:
 
 - dx refuses to run planning shell commands or codemode if Bubblewrap cannot set up the sandbox — it fails closed.
 - Shell commands (and any local MCP servers marked `plan = "read-only"`) run under Bubblewrap with read-only host mounts for the system and project, disposable scratch space in `/tmp` or `/var/tmp`, and no network or host sockets. The project directory stays readable after scratch mounts, including when the project lives under `/tmp` or `/var/tmp`.

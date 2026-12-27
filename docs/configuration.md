@@ -176,7 +176,7 @@ Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, `i
 | `lazy_mcp` | bool | `true` | Defer MCP schemas until `tool_search`. Only user config and `--config` may set it. |
 | `codemode_timeout_ms` | integer | `300000` | `1000..=3600000`; wall limit for one codemode script including nested calls. |
 
-Known names: `read_file`, `write_file`, `edit_file`, `apply_patch`, `ask_user_question`, `present_plan`, `skill`, `tool_search`, `codemode`, `bash`, `process_output`, `process_status`, `process_list`, `process_wait`, `process_stop`, `recall`, `task_create`, `task_update`, `task_list`, `spawn_agents`, `agent_wait`, `agent_status`, `agent_steer`, `agent_remove`, `agent_update`, `board_post`, `board_read`, `swarm_land`.
+Known names: `read_file`, `write_file`, `edit_file`, `ask_user_question`, `present_plan`, `skill`, `tool_search`, `codemode`, `bash`, `process_output`, `process_status`, `process_list`, `process_wait`, `process_stop`, `recall`, `task_create`, `task_update`, `task_list`, `spawn_agents`, `agent_wait`, `agent_status`, `agent_steer`, `agent_remove`, `agent_update`, `board_post`, `board_read`, `swarm_land`.
 
 ## `[swarm]`
 

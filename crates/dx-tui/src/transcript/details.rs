@@ -267,17 +267,10 @@ fn label(call: &ToolCall<'_>, theme: &Theme) -> Label {
         }
         ActionKind::Edit => {
             let (path, range) = path_from_call(call);
-            let extra = call
-                .facts
-                .filter(|facts| facts.files.len() > 1)
-                .map(|facts| format!(" +{} files", facts.files.len() - 1));
-            let patch = call.name == "apply_patch";
             let verb = if active {
-                if patch { "Patching" } else { "Editing" }
+                "Editing"
             } else if !failed(call) && status == "ok" {
-                if patch { "Patched" } else { "Edited" }
-            } else if patch {
-                "Patch failed"
+                "Edited"
             } else {
                 "Edit failed"
             };
@@ -287,7 +280,7 @@ fn label(call: &ToolCall<'_>, theme: &Theme) -> Label {
                     path,
                     range,
                     counts: path_counts(&action, call, theme),
-                    extra,
+                    extra: None,
                 },
                 None,
             )

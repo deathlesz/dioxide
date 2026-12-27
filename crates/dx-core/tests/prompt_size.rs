@@ -33,11 +33,10 @@ const CODING_TOKENS_BUDGET: u64 = 608;
 const PLAN_BYTES_BUDGET: usize = 3030;
 const PLAN_TOKENS_BUDGET: u64 = 758;
 
-const STATIC_TOOLS: [&str; 11] = [
+const STATIC_TOOLS: [&str; 10] = [
     "read_file",
     "write_file",
     "edit_file",
-    "apply_patch",
     "bash",
     "process_status",
     "process_list",

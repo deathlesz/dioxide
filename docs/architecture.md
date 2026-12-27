@@ -32,7 +32,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 | `dx-session` | Shared application runtime: session actor, command/event boundary, journal persistence, config/trust/skills, route/auth/catalog, tool composition, MCP lifecycle, child runtime, swarms, worktrees, compaction/warming. |
 | `dx-tui` | Terminal frontend: input loop, state/transcript projection, rendering, bridge to the session actor, questions, notifications, images/clipboard. |
 | `dx-headless` | `dx run` frontend: prompt submission, ordered event pump, text/versioned JSONL output, signals and exit codes. |
-| `dx-tools` | Built-in tool implementations: files, edit/patch, shell, managed processes, skills, recall, tasks, agent/swarm controls, questions, plans. |
+| `dx-tools` | Built-in tool implementations: files, edit, shell, managed processes, skills, recall, tasks, agent/swarm controls, questions, plans. |
 | `dx-http` | Shared TLS roots, proxy policy, capped body reads, SSE framing. |
 | `dx-openai` | OpenAI-compatible request serialization, SSE stream decoding, tool-call assembly, retry/replay guards, error mapping. |
 | `dx-openrouter`, `dx-opencode`, `dx-litellm` | Chat-completions routes built on `dx-openai`; own endpoint paths, headers, catalog/billing quirks, auth. |

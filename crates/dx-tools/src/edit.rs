@@ -328,7 +328,7 @@ fn line_numbers(text: &str, indices: &[usize]) -> Vec<usize> {
 }
 
 /// Actual added and deleted line counts between two versions of one file.
-pub(crate) fn line_deltas(original: &str, updated: &str) -> (u32, u32) {
+fn line_deltas(original: &str, updated: &str) -> (u32, u32) {
     let patch = diffy::create_patch(original, updated);
     let mut additions = 0_u32;
     let mut deletions = 0_u32;

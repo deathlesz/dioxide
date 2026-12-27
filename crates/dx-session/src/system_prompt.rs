@@ -114,7 +114,6 @@ mod tests {
             "read_file",
             "write_file",
             "edit_file",
-            "apply_patch",
             "bash",
             "process_status",
             "process_list",
@@ -335,7 +334,6 @@ mod tests {
         for needle in [
             "read_file to inspect file contents",
             "edit_file for one or more exact-text replacements in one file",
-            "apply_patch for multi-hunk or multi-file changes",
             "write_file for a new file or a deliberate complete rewrite",
             "Do not substitute shell commands for ordinary source edits",
             "Do not compose Python or Perl scripts",
@@ -377,18 +375,12 @@ mod tests {
         );
 
         let write = registry.get("write_file").expect("write_file").spec();
-        let patch = registry.get("apply_patch").expect("apply_patch").spec();
 
         assert!(
             write.description.contains("entire contents")
                 || write.description.contains("entire file"),
             "{}",
             write.description
-        );
-        assert!(
-            patch.description.contains("one or more files"),
-            "{}",
-            patch.description
         );
     }
 

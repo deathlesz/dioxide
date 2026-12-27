@@ -27,7 +27,6 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
     ("read_file", "Read a text file"),
     ("write_file", "Create or rewrite a file"),
     ("edit_file", "Exact-text edit"),
-    ("apply_patch", "Apply a patch"),
     (
         crate::codemode::NAME,
         "Compose any available tool in one bounded JavaScript worker",
@@ -93,7 +92,7 @@ pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
 
 pub const BASE_RULES: &str = "<rules>
 - Edit by intent: read_file to inspect file contents; edit_file for one or more exact-text \
-replacements in one file; apply_patch for multi-hunk or multi-file changes; write_file for a new \
+replacements in one file; write_file for a new \
 file or a deliberate complete rewrite.
 - Do not substitute shell commands for ordinary source edits. Do not compose Python or Perl \
 scripts, run sed -i, redirect output into a source file, or similar workarounds. Use bash for \

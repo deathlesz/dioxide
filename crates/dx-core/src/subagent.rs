@@ -412,7 +412,7 @@ pub const BUILTIN_ROLES: [BuiltinRole; 6] = [
         name: "researcher",
         purpose: "explores the repository without editing it and reports paths, evidence, and uncertainties",
         instructions: "You explore the repository to answer a question. Do not modify sources: do \
-                       not write files, edit files, or apply patches. Report the file paths you \
+                       not write or edit files. Report the file paths you \
                        used, the evidence you found, and what you could not establish.",
         tools: Some(&["read_file", "bash", "recall", "skill"]),
         isolation: Isolation::Shared,
@@ -471,7 +471,6 @@ pub const BUILTIN_ROLES: [BuiltinRole; 6] = [
             "process_stop",
             "write_file",
             "edit_file",
-            "apply_patch",
         ]),
         isolation: Isolation::Worktree,
     },

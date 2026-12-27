@@ -2325,23 +2325,24 @@ async fn transcript_long_tool_output_is_visible_and_scrollable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn patch_previews_show_the_diff_and_expand_with_ctrl_o() {
-    let mut patch = String::from("--- /dev/null\n+++ b/preview.txt\n@@ -0,0 +1,10 @@\n");
-
-    for line in 1..=10 {
-        patch.push_str(&format!("+preview line {line}\n"));
-    }
-
+async fn edit_previews_show_the_diff_and_expand_with_ctrl_o() {
+    let replacement = (1..=10)
+        .map(|line| format!("preview line {line}\n"))
+        .collect::<String>();
     let server = FakeServer::start(vec![
         Reply::body(tool_stream(
             "call-1",
-            "apply_patch",
-            &serde_json::json!({ "patch": patch }),
+            "edit_file",
+            &serde_json::json!({
+                "path": "preview.txt",
+                "edits": [{ "old_text": "original", "new_text": replacement }]
+            }),
         )),
-        Reply::body(text_stream("patched")),
+        Reply::body(text_stream("edited")),
     ])
     .await;
     let fixture = TuiFixture::new(&server);
+    std::fs::write(fixture.project.path().join("preview.txt"), "original").unwrap();
     let mut session = Session::start(&fixture);
 
     assert!(
@@ -2349,32 +2350,35 @@ async fn patch_previews_show_the_diff_and_expand_with_ctrl_o() {
         "the TUI never drew its prompt"
     );
 
-    session.send(b"create the preview file\r");
+    session.send(b"edit the preview file\r");
 
     assert!(
         session.wait_for_visible("✓ Edited 1 file", Duration::from_secs(20)),
-        "the finished patch summary never appeared: {:?}",
+        "the finished edit summary never appeared: {:?}",
         session.screen
     );
     assert!(
-        !session.text().contains("+preview line 1 "),
-        "the patch preview was not collapsed: {:?}",
+        !session.text().contains("@@ edit 1 @@"),
+        "the edit preview was not collapsed: {:?}",
         session.screen
     );
 
     session.send(b"\x0f");
 
     assert!(
-        session.wait_for_visible("@@ -0,0 +1,10 @@", Duration::from_secs(20)),
-        "ctrl+o did not expand the patch preview: {:?}",
+        session.wait_for_visible("@@ edit 1 @@", Duration::from_secs(20)),
+        "ctrl+o did not expand the edit preview: {:?}",
         session.screen
     );
     assert!(
-        session.wait_for_visible("Patched", Duration::from_secs(20)),
-        "the expanded patch header was missing: {:?}",
+        session.wait_for_visible("Edited", Duration::from_secs(20)),
+        "the expanded edit header was missing: {:?}",
         session.screen
     );
-    assert!(fixture.project.path().join("preview.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.project.path().join("preview.txt")).unwrap(),
+        replacement
+    );
 
     let (success, screen) = session.quit();
 

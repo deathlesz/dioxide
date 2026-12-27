@@ -6918,7 +6918,6 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         for (name, success, failure) in [
             ("write_file", "Wrote", "Write failed"),
             ("edit_file", "Edited", "Edit failed"),
-            ("apply_patch", "Patched", "Patch failed"),
         ] {
             for (status, verb) in [("ok", success), ("error", failure)] {
                 let mut entry = tool("details", status);
@@ -7100,12 +7099,12 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         }
     }
 
-    fn patch(body: &str) -> Entry {
+    fn edit_diff(body: &str) -> Entry {
         Entry::Tool {
             call_id: "call-1".to_owned(),
-            name: "apply_patch".to_owned(),
+            name: "edit_file".to_owned(),
             status: "ok".to_owned(),
-            content: "applied patch to 1 file(s): src/lib.rs (12 bytes)".to_owned(),
+            content: "edited src/lib.rs".to_owned(),
             truncated: false,
             title: String::new(),
             preview: ToolPreview {
@@ -7123,12 +7122,12 @@ héllo → wörld supercalifragilisticexpialidocious\n";
     }
 
     #[test]
-    fn patch_previews_show_the_last_eight_rows_until_expanded() {
+    fn edit_previews_show_the_last_eight_rows_until_expanded() {
         let body = std::iter::once("@@ -1,3 +1,3 @@".to_owned())
             .chain((1..=12).map(|line| format!(" context {line}")))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut state = state(vec![patch(&body)]);
+        let mut state = state(vec![edit_diff(&body)]);
         let mut layout = TranscriptLayout::default();
 
         layout.sync_root(&mut state, 80);
@@ -7142,7 +7141,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         layout.sync_root(&mut state, 80);
 
         let expanded = plain(&layout).join("\n");
-        assert!(expanded.contains("✓ Patched"), "{expanded}");
+        assert!(expanded.contains("✓ Edited"), "{expanded}");
         assert!(expanded.contains("context 4"), "{expanded}");
         assert!(expanded.contains("context 12"), "{expanded}");
     }
@@ -7864,7 +7863,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
     #[test]
     fn diff_previews_color_added_removed_and_hunk_lines() {
-        let mut state = state(vec![patch("@@ -1 +1 @@\n-removed\n+added")]);
+        let mut state = state(vec![edit_diff("@@ -1 +1 @@\n-removed\n+added")]);
         state.toggle_expanded();
         let mut layout = TranscriptLayout::default();
         let theme = crate::theme::Theme::fixed();
@@ -8201,8 +8200,6 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let read_a_other = group_fixture_facts(&[("src/a.rs", "wd-b:src/a.rs")]);
         let write_a = group_fixture_facts(&[("src/a.rs", "wd-a:src/a.rs")]);
         let write_b = group_fixture_facts(&[("src/b.rs", "wd-a:src/b.rs")]);
-        let patch_ab =
-            group_fixture_facts(&[("src/a.rs", "wd-a:src/a.rs"), ("src/b.rs", "wd-a:src/b.rs")]);
         let spawn_three = dx_core::tool::ToolDisplayFacts {
             agents: Some(3),
             agent_names: vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]
@@ -8335,19 +8332,6 @@ héllo → wörld supercalifragilisticexpialidocious\n";
                 ],
                 width: 200,
                 expected: "     ✓ Edited 1 file, wrote 2 files",
-            },
-            Case {
-                name: "multi-file patch counts affected files",
-                entries: vec![group_fixture_tool(
-                    "p1",
-                    "apply_patch",
-                    "src/a.rs +1",
-                    "ok",
-                    "applied patch to 2 file(s)",
-                    Some(patch_ab.clone()),
-                )],
-                width: 200,
-                expected: "     ✓ Edited 2 files",
             },
             Case {
                 name: "shell rg stays a command",

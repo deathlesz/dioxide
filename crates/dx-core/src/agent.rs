@@ -2030,7 +2030,6 @@ impl Agent {
                 | "read_file"
                 | "write_file"
                 | "edit_file"
-                | "apply_patch"
                 | "spawn_agents"
                 | "ask_user_question"
                 | crate::codemode::NAME
