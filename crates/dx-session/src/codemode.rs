@@ -1,7 +1,10 @@
 //! Process adapter for core's broker. It has no tool registry or dispatch path.
 
 use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dx_codemode_protocol::{
@@ -9,7 +12,7 @@ use dx_codemode_protocol::{
 };
 use dx_core::codemode::{self, Reply, Runner, Worker, WorkerEvent};
 use dx_sandbox::Bubblewrap;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -32,9 +35,7 @@ impl Runner for ProcessRunner {
         }
 
         let sandbox = Bubblewrap::discover().map_err(|_| startup_failure("sandbox unavailable"))?;
-        let executable = std::env::current_exe()
-            .map_err(|_| startup_failure("installation path unavailable"))?
-            .with_file_name("dx-codemode-worker");
+        let executable = worker_path().map_err(startup_failure)?;
         let mut child = sandbox
             .spawn_codemode(&executable)
             .await
@@ -238,6 +239,233 @@ impl Worker for ProcessWorker {
             let _ = task.await;
         }
     }
+}
+
+const PREFLIGHT_CODE: &str = "return 1 + 1";
+const PREFLIGHT_RESULT: &str = "2";
+const PREFLIGHT_TIMEOUT_MS: u64 = 5_000;
+
+/// Why the codemode companion or its isolated probe could not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodemodePreflightError {
+    WorkerMissing {
+        path: PathBuf,
+    },
+    WorkerInvalid {
+        path: PathBuf,
+        reason: &'static str,
+    },
+    Incompatible {
+        expected: u32,
+        found: Option<u32>,
+        detail: &'static str,
+    },
+    Launch {
+        detail: String,
+    },
+    Operation {
+        detail: &'static str,
+    },
+    Timeout {
+        seconds: u64,
+    },
+}
+
+fn worker_path() -> Result<PathBuf, &'static str> {
+    std::env::current_exe()
+        .map(|executable| executable.with_file_name("dx-codemode-worker"))
+        .map_err(|_| "installation path unavailable")
+}
+
+fn inspect_worker(path: &Path) -> Result<(), CodemodePreflightError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(CodemodePreflightError::WorkerMissing {
+                path: path.to_owned(),
+            });
+        }
+        Err(_) => {
+            return Err(CodemodePreflightError::WorkerInvalid {
+                path: path.to_owned(),
+                reason: "cannot be inspected",
+            });
+        }
+    };
+
+    if !metadata.file_type().is_file() {
+        return Err(CodemodePreflightError::WorkerInvalid {
+            path: path.to_owned(),
+            reason: "is not a regular file",
+        });
+    }
+
+    if metadata.len() == 0 {
+        return Err(CodemodePreflightError::WorkerInvalid {
+            path: path.to_owned(),
+            reason: "is empty",
+        });
+    }
+
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(CodemodePreflightError::WorkerInvalid {
+            path: path.to_owned(),
+            reason: "is not executable",
+        });
+    }
+
+    Ok(())
+}
+
+/// Check worker discovery and protocol compatibility, then run one trivial
+/// script in the empty-root sandbox. Read-only for dx state.
+pub async fn preflight(timeout: Duration) -> Result<(), CodemodePreflightError> {
+    let worker = worker_path().map_err(|detail| CodemodePreflightError::Launch {
+        detail: detail.to_owned(),
+    })?;
+
+    inspect_worker(&worker)?;
+
+    let sandbox = Bubblewrap::discover().map_err(|error| CodemodePreflightError::Launch {
+        detail: error.to_string(),
+    })?;
+    let process =
+        sandbox
+            .spawn_codemode(&worker)
+            .await
+            .map_err(|error| CodemodePreflightError::Launch {
+                detail: error.to_string(),
+            })?;
+    let mut child = process.child;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| CodemodePreflightError::Launch {
+            detail: "the codemode worker has no input pipe".to_owned(),
+        })?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| CodemodePreflightError::Launch {
+            detail: "the codemode worker has no output pipe".to_owned(),
+        })?;
+    let outcome = tokio::time::timeout(timeout, probe_worker(&mut input, &mut output)).await;
+    let _ = child.kill().await;
+
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err(CodemodePreflightError::Timeout {
+            seconds: timeout.as_secs().max(1),
+        }),
+    }
+}
+
+async fn probe_worker(
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut (impl AsyncRead + Unpin),
+) -> Result<(), CodemodePreflightError> {
+    let mut budget = Budget::default();
+    let ready = read_probe_frame(output, &mut budget)
+        .await
+        .map_err(|detail| CodemodePreflightError::Incompatible {
+            expected: VERSION,
+            found: None,
+            detail,
+        })?;
+
+    match ready {
+        FromWorker::Ready { version } if version == VERSION => {}
+        FromWorker::Ready { version } => {
+            return Err(CodemodePreflightError::Incompatible {
+                expected: VERSION,
+                found: Some(version),
+                detail: "the worker reports a different protocol version",
+            });
+        }
+        _ => {
+            return Err(CodemodePreflightError::Incompatible {
+                expected: VERSION,
+                found: None,
+                detail: "the worker did not begin with a protocol handshake",
+            });
+        }
+    }
+
+    let mut frame = Vec::new();
+
+    budget
+        .write(
+            &mut frame,
+            &ToWorker::Start {
+                version: VERSION,
+                code: PREFLIGHT_CODE.to_owned(),
+                timeout_ms: PREFLIGHT_TIMEOUT_MS,
+            },
+        )
+        .map_err(|_| CodemodePreflightError::Operation {
+            detail: "cannot encode the probe request",
+        })?;
+    input
+        .write_all(&frame)
+        .await
+        .map_err(|_| CodemodePreflightError::Operation {
+            detail: "the worker closed its input before the probe started",
+        })?;
+
+    loop {
+        let frame = read_probe_frame(output, &mut budget)
+            .await
+            .map_err(|detail| CodemodePreflightError::Operation { detail })?;
+
+        match frame {
+            FromWorker::Finished { result: Ok(value) } if value.0 == PREFLIGHT_RESULT => {
+                return Ok(());
+            }
+            FromWorker::Finished { result: Ok(_) } => {
+                return Err(CodemodePreflightError::Operation {
+                    detail: "the sandboxed probe returned an unexpected result",
+                });
+            }
+            FromWorker::Finished { result: Err(_) } => {
+                return Err(CodemodePreflightError::Operation {
+                    detail: "the sandboxed probe failed",
+                });
+            }
+            FromWorker::Request { .. } => {
+                return Err(CodemodePreflightError::Operation {
+                    detail: "the sandboxed probe attempted a tool call",
+                });
+            }
+            FromWorker::Ready { .. } => {
+                return Err(CodemodePreflightError::Incompatible {
+                    expected: VERSION,
+                    found: None,
+                    detail: "the worker sent a second handshake",
+                });
+            }
+        }
+    }
+}
+
+async fn read_probe_frame(
+    input: &mut (impl AsyncRead + Unpin),
+    budget: &mut Budget,
+) -> Result<FromWorker, &'static str> {
+    let len = input
+        .read_u32()
+        .await
+        .map_err(|_| "the worker closed or broke the protocol stream")? as usize;
+
+    budget
+        .charge(len)
+        .map_err(|_| "the worker sent an oversized protocol frame")?;
+    let mut bytes = vec![0; len];
+
+    input
+        .read_exact(&mut bytes)
+        .await
+        .map_err(|_| "the worker closed the protocol stream mid-frame")?;
+    serde_json::from_slice(&bytes).map_err(|_| "the worker sent a malformed protocol frame")
 }
 
 async fn read_frame(

@@ -39,6 +39,7 @@ mod system_prompt;
 pub mod trust;
 mod usage;
 mod worktrees;
+pub use codemode::{CodemodePreflightError, preflight as codemode_preflight};
 pub use compose::sandbox_available;
 pub use listing::{SessionRow, session_rows};
 pub use metrics::load_snapshot;

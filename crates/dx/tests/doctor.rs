@@ -1,5 +1,8 @@
 //! Deterministic integration tests for `dx doctor`.
 
+#[path = "../../dx-sandbox/tests/support/codemode.rs"]
+mod codemode_fixture;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,6 +30,18 @@ impl DoctorFixture {
     fn new() -> Self {
         Self {
             project: TempDir::new().expect("project dir"),
+            home: TempDir::new().expect("home dir"),
+        }
+    }
+
+    fn new_in(parent: &Path) -> Self {
+        let project = tempfile::Builder::new()
+            .prefix("dx-doctor-project-")
+            .tempdir_in(parent)
+            .expect("project dir");
+
+        Self {
+            project,
             home: TempDir::new().expect("home dir"),
         }
     }
@@ -60,7 +75,11 @@ impl DoctorFixture {
     }
 
     fn command(&self) -> std::process::Command {
-        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dx"));
+        self.command_at(&assert_cmd::cargo::cargo_bin("dx"))
+    }
+
+    fn command_at(&self, dx: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(dx);
 
         command
             .current_dir(self.project.path())
@@ -114,7 +133,21 @@ fn run_doctor(
     args: &[&str],
     configure: impl FnOnce(&mut std::process::Command),
 ) -> std::process::Output {
-    let mut command = fixture.command();
+    run_doctor_with_bin(
+        fixture,
+        &assert_cmd::cargo::cargo_bin("dx"),
+        args,
+        configure,
+    )
+}
+
+fn run_doctor_with_bin(
+    fixture: &DoctorFixture,
+    dx: &Path,
+    args: &[&str],
+    configure: impl FnOnce(&mut std::process::Command),
+) -> std::process::Output {
+    let mut command = fixture.command_at(dx);
 
     command.args(args);
     configure(&mut command);
@@ -160,6 +193,7 @@ fn assert_check_names(report: &Value) {
         names,
         [
             "sandbox",
+            "codemode",
             "credentials",
             "terminal",
             "config",
@@ -192,6 +226,50 @@ fn write_private_file(path: &Path, contents: &str) {
 
     write_file(path, contents);
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    write_file(path, contents);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn stage_executable(source: &Path, destination: &Path) {
+    let status = std::process::Command::new("cp")
+        .args(["--preserve=mode", "--"])
+        .arg(source)
+        .arg(destination)
+        .status()
+        .expect("copy test executable");
+
+    assert!(status.success(), "stage {source:?} at {destination:?}");
+}
+
+/// Copy `dx` into an isolated directory with no companion worker beside it.
+fn isolated_dx(fixture: &DoctorFixture) -> PathBuf {
+    let directory = fixture.home.path().join("dx-bin");
+
+    std::fs::create_dir_all(&directory).expect("create isolated dx bin dir");
+    let dx = directory.join("dx");
+
+    stage_executable(&assert_cmd::cargo::cargo_bin("dx"), &dx);
+    dx
+}
+
+/// A fake bubblewrap that runs the requested command unsandboxed on the host.
+fn fake_bwrap_executing_command(bin: &Path) {
+    fake_bwrap(
+        bin,
+        r#"while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+exec "$@""#,
+    );
 }
 
 fn bash_on_path() -> PathBuf {
@@ -261,14 +339,16 @@ fn trust_project(fixture: &DoctorFixture) {
 fn sandbox_probe_passes_with_a_working_bwrap() {
     let fixture = DoctorFixture::new();
     let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
 
     fake_bwrap(&bin, "exit 0");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
-    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
         command.env_remove("DX_SANDBOX").env("PATH", path);
     });
     let report = parse_report(&output);
     let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
@@ -277,6 +357,8 @@ fn sandbox_probe_passes_with_a_working_bwrap() {
 
     assert!(detail.contains("Bubblewrap completed"), "{sandbox}");
     assert!(!detail.contains("codemode"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("warn"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("missing_worker"));
 }
 
 #[cfg(target_os = "linux")]
@@ -338,9 +420,10 @@ fn sandbox_probe_fails_on_namespace_denial_and_reports_other_checks() {
         "{sandbox}"
     );
     assert_check_names(&report);
-    assert_eq!(check(&report, "credentials")["status"], json!("warn"));
+    assert_eq!(check(&report, "credentials")["status"], json!("pass"));
     assert_eq!(check(&report, "config")["status"], json!("pass"));
     assert_eq!(check(&report, "trust")["status"], json!("pass"));
+    assert_eq!(check(&report, "codemode")["status"], json!("skip"));
 }
 
 #[test]
@@ -471,7 +554,7 @@ fn terminal_cases() -> Vec<TerminalCase> {
             tmux: None,
             image_protocol: None,
             expected_protocol: "halfblocks",
-            expected_detail: Some("TERM is dumb"),
+            expected_detail: Some("TERM=dumb"),
         },
         TerminalCase {
             term: None,
@@ -485,7 +568,7 @@ fn terminal_cases() -> Vec<TerminalCase> {
 }
 
 #[test]
-fn terminal_env_matrix_reports_protocols_and_non_tty_as_warnings() {
+fn terminal_env_matrix_reports_protocols_and_headless_environment() {
     let fixture = DoctorFixture::new();
 
     for case in terminal_cases() {
@@ -505,25 +588,28 @@ fn terminal_env_matrix_reports_protocols_and_non_tty_as_warnings() {
             "{term:?} {}",
             stderr(&output)
         );
-        assert_eq!(terminal["status"], json!("warn"), "{term:?} {terminal}");
+        assert_eq!(terminal["status"], json!("pass"), "{term:?} {terminal}");
         assert_eq!(terminal["data"]["stdin_is_terminal"], json!(false));
         assert_eq!(terminal["data"]["stdout_is_terminal"], json!(false));
+        assert_eq!(terminal["data"]["headless"], json!(true));
+        assert_eq!(terminal["data"]["environment"], json!("headless"));
         assert_eq!(
             terminal["data"]["image_protocol"],
             json!(case.expected_protocol),
             "{term:?}"
         );
+        assert!(terminal.get("detail").is_none(), "{terminal}");
 
-        let detail = terminal["detail"].as_str().unwrap_or_default();
+        let summary = terminal["summary"].as_str().unwrap_or_default();
 
         assert!(
-            detail.contains("stdin is not a terminal")
-                && detail.contains("stdout is not a terminal"),
-            "{detail}"
+            summary.contains("headless environment") && summary.contains("not terminals")
+                || summary.contains("is a terminal"),
+            "{term:?}: {summary}"
         );
 
         if let Some(expected) = case.expected_detail {
-            assert!(detail.contains(expected), "{term:?}: {detail}");
+            assert!(summary.contains(expected), "{term:?}: {summary}");
         }
 
         if term.is_none() {
@@ -655,7 +741,7 @@ fn environment_credentials_win_and_secrets_never_appear() {
     let credentials = check(&report, "credentials");
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(credentials["status"], json!("warn"));
+    assert_eq!(credentials["status"], json!("pass"), "{credentials}");
     assert_eq!(
         credentials["data"]["sources"]["openrouter"],
         json!("environment")
@@ -665,14 +751,12 @@ fn environment_credentials_win_and_secrets_never_appear() {
         json!("missing")
     );
     assert_eq!(credentials["data"]["sources"]["litellm"], json!("missing"));
-    let detail = credentials["detail"].as_str().unwrap_or_default();
+    assert_eq!(credentials["data"]["selected_route"], json!("openrouter"));
+    assert!(credentials.get("detail").is_none(), "{credentials}");
+    let summary = credentials["summary"].as_str().unwrap_or_default();
 
-    assert!(
-        detail.contains("OPENCODE_GO_API_KEY")
-            && detail.contains("LITELLM_API_KEY")
-            && detail.contains("dx login chatgpt"),
-        "{detail}"
-    );
+    assert!(summary.contains("openrouter: environment"), "{summary}");
+    assert!(!summary.contains("missing"), "{summary}");
     assert_no_secret(&output, &[STORED_OR_KEY, BASELINE_KEY]);
 }
 
@@ -1066,6 +1150,7 @@ fn json_report_plain_rows_and_exit_codes_follow_the_contract() {
 
     for name in [
         "sandbox",
+        "codemode",
         "credentials",
         "terminal",
         "config",
@@ -1514,4 +1599,252 @@ async fn http_mcp_missing_credential_variable_fails_and_names_it() {
     assert!(error.contains("DX_DOCTOR_MCP_ABSENT"), "{error}");
     assert!(server.requests().is_empty());
     assert_no_secret(&output, &[BASELINE_KEY]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_probe_passes_for_projects_under_tmp_and_var_tmp() {
+    if codemode_fixture::backend_or_skip().await.is_none() {
+        return;
+    }
+
+    for parent in [Path::new("/tmp"), Path::new("/var/tmp")] {
+        if !parent.is_dir() {
+            eprintln!("skipping {}: directory does not exist", parent.display());
+
+            continue;
+        }
+
+        let fixture = DoctorFixture::new_in(parent);
+        let note = fixture.project.path().join("note.txt");
+
+        write_file(&note, "read me\n");
+        let dx = isolated_dx(&fixture);
+        let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+            command.env_remove("DX_SANDBOX");
+        });
+        let report = parse_report(&output);
+        let sandbox = check(&report, "sandbox");
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}: {}",
+            parent.display(),
+            stderr(&output)
+        );
+        assert_eq!(
+            sandbox["status"],
+            json!("pass"),
+            "{}: {sandbox}",
+            parent.display()
+        );
+        assert_eq!(sandbox["data"]["reason"], json!("ready"));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "read me\n");
+        assert_eq!(
+            std::fs::read_dir(fixture.project.path()).unwrap().count(),
+            1,
+            "the probe must not leave files in the project"
+        );
+    }
+}
+
+#[test]
+fn sandbox_probe_fails_when_host_project_is_writable() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    fake_bwrap_executing_command(&bin);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("fail"), "{sandbox}");
+    assert_eq!(sandbox["data"]["reason"], json!("writes_allowed"));
+    assert!(
+        sandbox["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("allowed a write"),
+        "{sandbox}"
+    );
+    assert_eq!(
+        std::fs::read_dir(fixture.project.path()).unwrap().count(),
+        0,
+        "the probe must clean up after a writable host project"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_worker_is_reported_separately_from_sandbox() {
+    if codemode_fixture::backend_or_skip().await.is_none() {
+        return;
+    }
+
+    let fixture = DoctorFixture::new();
+    let dx = isolated_dx(&fixture);
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX");
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("warn"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("missing_worker"));
+    assert!(
+        codemode["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("worker is missing"),
+        "{codemode}"
+    );
+    let detail = codemode["detail"].as_str().unwrap_or_default();
+    let worker = dx.with_file_name("dx-codemode-worker");
+
+    assert!(detail.contains("dx-codemode-worker"), "{detail}");
+    assert!(
+        detail.contains("install") || detail.contains("build"),
+        "{detail}"
+    );
+    assert!(detail.contains("tools.disabled"), "{detail}");
+    assert!(detail.contains(&worker.display().to_string()), "{detail}");
+    assert_check_names(&report);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn working_worker_runs_a_trivial_sandboxed_codemode_probe() {
+    let Some(worker) = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER") else {
+        return;
+    };
+
+    if codemode_fixture::backend_or_skip().await.is_none() {
+        return;
+    }
+
+    let fixture = DoctorFixture::new();
+    let dx = isolated_dx(&fixture);
+
+    stage_executable(&worker, &dx.with_file_name("dx-codemode-worker"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX");
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("pass"), "{codemode}");
+    assert_eq!(codemode["data"]["available"], json!(true));
+    assert_eq!(codemode["data"]["reason"], json!("ready"));
+    assert!(
+        codemode["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sandboxed probe"),
+        "{codemode}"
+    );
+    assert_check_names(&report);
+}
+
+#[test]
+fn mismatched_worker_fails_compatibility_check() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    write_executable(
+        &dx.with_file_name("dx-codemode-worker"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    fake_bwrap(
+        &bin,
+        r#"for arg in "$@"; do
+  if [ "$arg" = "--disable-userns" ]; then
+    printf '\000\000\000\034%s' '{"type":"ready","version":1}'
+    exec sleep 5
+  fi
+done
+exit 0"#,
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("fail"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("incompatible_worker"));
+    assert_eq!(codemode["data"]["expected_protocol"], json!(2));
+    assert_eq!(codemode["data"]["found_protocol"], json!(1));
+    let detail = codemode["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("protocol version 2"), "{detail}");
+    assert!(detail.contains("version 1"), "{detail}");
+    assert!(detail.contains("dx-codemode-worker"), "{detail}");
+}
+
+#[test]
+fn missing_credentials_for_configured_route_fail_with_route_guidance() {
+    let fixture = DoctorFixture::new();
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command
+            .env("DX_MODEL", "litellm:vendor/test-model")
+            .env("OPENROUTER_API_KEY", BASELINE_KEY);
+    });
+    let report = parse_report(&output);
+    let credentials = check(&report, "credentials");
+    let config = check(&report, "config");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(credentials["status"], json!("fail"), "{credentials}");
+    assert_eq!(credentials["data"]["selected_route"], json!("litellm"));
+    let detail = credentials["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("litellm"), "{detail}");
+    assert!(detail.contains("LITELLM_API_KEY"), "{detail}");
+    assert!(detail.contains("dx login litellm"), "{detail}");
+    assert_eq!(config["data"]["route"], json!("litellm"));
+    assert_eq!(config["data"]["model_id"], json!("vendor/test-model"));
+    assert_no_secret(&output, &[BASELINE_KEY]);
+}
+
+#[test]
+fn config_reports_model_route_and_model_id() {
+    let fixture = DoctorFixture::new();
+
+    fixture.write_user_config("[provider]\nmodel = \"openrouter:vendor/user-model\"\n");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command.env_remove("DX_MODEL");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(config["status"], json!("pass"), "{config}");
+    assert_eq!(
+        config["data"]["model"],
+        json!("openrouter:vendor/user-model")
+    );
+    assert_eq!(config["data"]["model_id"], json!("vendor/user-model"));
+    assert_eq!(config["data"]["route"], json!("openrouter"));
+    assert_eq!(config["data"]["route_label"], json!("OpenRouter"));
+    assert!(
+        config["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("route: openrouter"),
+        "{config}"
+    );
 }

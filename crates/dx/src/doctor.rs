@@ -17,6 +17,10 @@ use dx_core::sandbox::{Sandbox, SandboxError, SandboxedCommand};
 use dx_core::tool::ToolContext;
 use dx_mcp::{McpHub, ServerState};
 use dx_sandbox::Bubblewrap;
+use dx_session::model_select::ModelPin;
+use dx_session::providers::Route;
+use dx_session::{CodemodePreflightError, codemode_preflight};
+use dx_tui::images::ImageEnv;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -40,6 +44,39 @@ const MAX_DETAIL_CHARS: usize = 280;
 /// How long a trivial bubblewrap probe may take before it is killed.
 const SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the sandboxed codemode worker probe may take before it is killed.
+const CODEMODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The production filesystem contract the sandbox must enforce: project reads,
+/// disposable scratch writes, and refusal of writes to the host project.
+const SANDBOX_PROBE_SCRIPT: &str = r#"set -u
+if ! test -d . || ! test -r . || ! ls -a . >/dev/null 2>&1; then
+    echo "the project directory is not readable" >&2
+    exit 11
+fi
+scratch=
+for dir in /tmp /var/tmp; do
+    test -d "$dir" || continue
+    probe="$dir/dx-doctor-$$"
+    if ! (mkdir "$probe" && printf probe > "$probe/file" && rm -rf "$probe") >/dev/null 2>&1; then
+        echo "cannot write scratch space in $dir" >&2
+        exit 12
+    fi
+    scratch=1
+done
+if test -z "$scratch"; then
+    echo "no writable scratch directory is available" >&2
+    exit 12
+fi
+write_probe="./.dx-doctor-probe-$$"
+if (: > "$write_probe") 2>/dev/null; then
+    rm -f "$write_probe"
+    echo "the sandbox allowed a write to the project directory" >&2
+    exit 13
+fi
+exit 0
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -58,6 +95,13 @@ impl Status {
             Self::Skip => "SKIP",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxState {
+    Disabled,
+    Unavailable,
+    Ready,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -180,14 +224,16 @@ pub(crate) async fn run(cli: &Cli, args: &DoctorArgs, paths: &StatePaths) -> i32
 
 async fn diagnose(cli: &Cli, paths: &StatePaths) -> DoctorReport {
     let launch_dir = std::env::current_dir().ok();
-    let sandbox = check_sandbox(launch_dir.as_deref()).await;
-    let credentials = check_credentials(paths);
-    let terminal = check_terminal();
     let (config, trust_check, settings) = check_config_and_trust(cli, paths, launch_dir.as_deref());
+    let (sandbox, sandbox_state) = check_sandbox(launch_dir.as_deref()).await;
+    let codemode = check_codemode(sandbox_state, settings.as_ref()).await;
+    let credentials = check_credentials(paths, settings.as_ref());
+    let terminal = check_terminal();
     let mcp = check_mcp(settings.as_ref()).await;
 
     DoctorReport::new(vec![
         sandbox,
+        codemode,
         credentials,
         terminal,
         config,
@@ -237,23 +283,25 @@ fn single_line(text: &str, max_chars: usize) -> String {
     }
 }
 
-async fn check_sandbox(launch_dir: Option<&Path>) -> Check {
+async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
     if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
-        return Check::warn(
-            "sandbox",
-            "sandbox is disabled by DX_SANDBOX=disabled",
-            Some(
-                "plan mode and codemode fail closed without it; unset DX_SANDBOX to enable \
-                 bubblewrap"
-                    .to_owned(),
+        return (
+            Check::warn(
+                "sandbox",
+                "sandbox is disabled by DX_SANDBOX=disabled",
+                Some(
+                    "plan mode fails closed without it; unset DX_SANDBOX to enable bubblewrap"
+                        .to_owned(),
+                ),
+                json!({"disabled": true, "available": false, "reason": "disabled"}),
             ),
-            json!({"disabled": true, "available": false, "reason": "disabled"}),
+            SandboxState::Disabled,
         );
     }
 
     let backend = match Bubblewrap::discover() {
         Ok(backend) => backend,
-        Err(error) => return sandbox_discover_failure(&error),
+        Err(error) => return (sandbox_discover_failure(&error), SandboxState::Unavailable),
     };
     let cwd = launch_dir.unwrap_or_else(|| Path::new("/"));
     let bash = find_program("bash").unwrap_or_else(|| PathBuf::from("bash"));
@@ -269,22 +317,25 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> Check {
 
     let command = SandboxedCommand {
         program: bash.to_string_lossy().into_owned(),
-        args: vec!["-c".to_owned(), "true".to_owned()],
+        args: vec!["-c".to_owned(), SANDBOX_PROBE_SCRIPT.to_owned()],
         cwd: cwd.to_path_buf(),
         env,
-        read_only_paths: Vec::new(),
+        read_only_paths: probe_mounts(cwd),
     };
     let process = match backend.spawn(command).await {
         Ok(process) => process,
         Err(error) => {
-            return Check::fail(
-                "sandbox",
-                "bubblewrap probe could not start",
-                Some(format!(
-                    "{}; plan mode and codemode fail closed",
-                    single_line(&error.to_string(), MAX_DETAIL_CHARS)
-                )),
-                json!({"disabled": false, "available": false, "reason": "launch_failed"}),
+            return (
+                Check::fail(
+                    "sandbox",
+                    "bubblewrap probe could not start",
+                    Some(format!(
+                        "{}; plan mode fails closed",
+                        single_line(&error.to_string(), MAX_DETAIL_CHARS)
+                    )),
+                    json!({"disabled": false, "available": false, "reason": "launch_failed"}),
+                ),
+                SandboxState::Unavailable,
             );
         }
     };
@@ -293,57 +344,63 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> Check {
         match tokio::time::timeout(SANDBOX_PROBE_TIMEOUT, process.child.wait_with_output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
-                return Check::fail(
-                    "sandbox",
-                    "bubblewrap probe could not run",
-                    Some(format!(
-                        "{}; plan mode and codemode fail closed",
-                        single_line(&error.to_string(), MAX_DETAIL_CHARS)
-                    )),
-                    json!({"disabled": false, "available": false, "reason": "probe_failed"}),
+                return (
+                    Check::fail(
+                        "sandbox",
+                        "bubblewrap probe could not run",
+                        Some(format!(
+                            "{}; plan mode fails closed",
+                            single_line(&error.to_string(), MAX_DETAIL_CHARS)
+                        )),
+                        json!({"disabled": false, "available": false, "reason": "probe_failed"}),
+                    ),
+                    SandboxState::Unavailable,
                 );
             }
             Err(_) => {
-                return Check::fail(
-                    "sandbox",
-                    "bubblewrap probe timed out",
-                    Some(format!(
-                        "no exit within {} seconds; plan mode and codemode fail closed",
-                        SANDBOX_PROBE_TIMEOUT.as_secs()
-                    )),
-                    json!({"disabled": false, "available": false, "reason": "probe_timeout"}),
+                return (
+                    Check::fail(
+                        "sandbox",
+                        "bubblewrap probe timed out",
+                        Some(format!(
+                            "no exit within {} seconds; plan mode fails closed",
+                            SANDBOX_PROBE_TIMEOUT.as_secs()
+                        )),
+                        json!({"disabled": false, "available": false, "reason": "probe_timeout"}),
+                    ),
+                    SandboxState::Unavailable,
                 );
             }
         };
 
     if output.status.success() {
-        return Check::pass(
-            "sandbox",
-            "bubblewrap sandbox is usable",
-            Some("Bubblewrap completed the trivial sandbox probe".to_owned()),
-            json!({"disabled": false, "available": true, "reason": "ready"}),
+        return (
+            Check::pass(
+                "sandbox",
+                "bubblewrap sandbox is usable",
+                Some(
+                    "Bubblewrap completed the filesystem probe: project readable, scratch \
+                     writable, host writes refused"
+                        .to_owned(),
+                ),
+                json!({
+                    "disabled": false,
+                    "available": true,
+                    "reason": "ready",
+                    "filesystem": {
+                        "project_read": true,
+                        "scratch_write": true,
+                        "host_write_rejected": true,
+                    },
+                }),
+            ),
+            SandboxState::Ready,
         );
     }
 
     let raw = probe_output(&output.stderr, &output.stdout);
     let cleaned = single_line(&raw, MAX_DETAIL_CHARS);
-    let reason = if namespace_setup_denied(&raw) {
-        "namespaces_denied"
-    } else {
-        "probe_failed"
-    };
-    let summary = if reason == "namespaces_denied" {
-        "bubblewrap cannot create the namespaces it needs on this host"
-    } else {
-        "bubblewrap probe failed"
-    };
-    let mut detail = if reason == "namespaces_denied" {
-        "enable unprivileged user namespaces or run outside the restricted container; \
-         plan mode and codemode fail closed"
-            .to_owned()
-    } else {
-        "plan mode and codemode fail closed".to_owned()
-    };
+    let (reason, summary, mut detail) = sandbox_probe_failure(&raw);
 
     if cleaned.is_empty() {
         let _ = write!(detail, "; probe exited with {}", output.status);
@@ -351,11 +408,74 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> Check {
         let _ = write!(detail, "; probe exited with {}: {cleaned}", output.status);
     }
 
-    Check::fail(
-        "sandbox",
-        summary,
-        Some(detail),
-        json!({"disabled": false, "available": false, "reason": reason}),
+    (
+        Check::fail(
+            "sandbox",
+            summary,
+            Some(detail),
+            json!({"disabled": false, "available": false, "reason": reason}),
+        ),
+        SandboxState::Unavailable,
+    )
+}
+
+/// The production planning sandbox rebinds read-only roots after mounting the
+/// scratch tmpfs, so a project under `/tmp` or `/var/tmp` stays visible.
+fn probe_mounts(cwd: &Path) -> Vec<PathBuf> {
+    let root = root::discover(cwd)
+        .map(|root| root.path)
+        .unwrap_or_else(|_| cwd.to_path_buf());
+
+    match std::fs::canonicalize(&root).or_else(|_| std::fs::canonicalize(cwd)) {
+        Ok(path) if path != Path::new("/") => vec![path],
+        _ => Vec::new(),
+    }
+}
+
+fn sandbox_probe_failure(raw: &str) -> (&'static str, &'static str, String) {
+    if namespace_setup_denied(raw) {
+        return (
+            "namespaces_denied",
+            "bubblewrap cannot create the namespaces it needs on this host",
+            "enable unprivileged user namespaces or run outside the restricted container; \
+             plan mode fails closed"
+                .to_owned(),
+        );
+    }
+
+    if raw.contains("the project directory is not readable") {
+        return (
+            "project_unreadable",
+            "bubblewrap probe could not read the project directory",
+            "the project directory is not readable inside the sandbox; plan mode fails closed"
+                .to_owned(),
+        );
+    }
+
+    if raw.contains("scratch") {
+        return (
+            "scratch_unwritable",
+            "bubblewrap probe could not write scratch space",
+            "plan mode requires writable /tmp or /var/tmp scratch space in the sandbox; \
+             plan mode fails closed"
+                .to_owned(),
+        );
+    }
+
+    if raw.contains("allowed a write") {
+        return (
+            "writes_allowed",
+            "bubblewrap probe could write to the host",
+            "sandbox isolation did not reject a write to the host project; do not use plan mode \
+             until bubblewrap works"
+                .to_owned(),
+        );
+    }
+
+    (
+        "probe_failed",
+        "bubblewrap probe failed",
+        "plan mode fails closed".to_owned(),
     )
 }
 
@@ -366,21 +486,19 @@ fn sandbox_discover_failure(error: &SandboxError) -> Check {
         SandboxError::Unavailable(_) => Check::fail(
             "sandbox",
             "bubblewrap sandbox is unavailable",
-            Some(format!(
-                "{message}; plan mode and codemode fail closed without it"
-            )),
+            Some(format!("{message}; plan mode fails closed without it")),
             json!({"disabled": false, "available": false, "reason": "missing"}),
         ),
         SandboxError::Unsupported(_) => Check::fail(
             "sandbox",
             "bubblewrap is not supported on this host",
-            Some(format!("{message}; plan mode and codemode fail closed")),
+            Some(format!("{message}; plan mode fails closed")),
             json!({"disabled": false, "available": false, "reason": "unsupported"}),
         ),
         SandboxError::Launch(_) => Check::fail(
             "sandbox",
             "bubblewrap could not be started",
-            Some(format!("{message}; plan mode and codemode fail closed")),
+            Some(format!("{message}; plan mode fails closed")),
             json!({"disabled": false, "available": false, "reason": "launch_failed"}),
         ),
     }
@@ -432,7 +550,159 @@ fn find_program(name: &str) -> Option<PathBuf> {
     None
 }
 
-fn check_credentials(paths: &StatePaths) -> Check {
+async fn check_codemode(sandbox: SandboxState, settings: Option<&Settings>) -> Check {
+    if settings.is_some_and(|settings| settings.tool_disabled.contains("codemode")) {
+        return Check::skip(
+            "codemode",
+            "codemode is disabled by tools.disabled",
+            None,
+            json!({"available": false, "reason": "disabled"}),
+        );
+    }
+
+    match sandbox {
+        SandboxState::Disabled => {
+            return Check::skip(
+                "codemode",
+                "codemode was not checked because the sandbox is disabled",
+                Some(
+                    "unset DX_SANDBOX to enable bubblewrap for codemode; direct tools still work"
+                        .to_owned(),
+                ),
+                json!({"available": false, "reason": "sandbox_disabled"}),
+            );
+        }
+        SandboxState::Unavailable => {
+            return Check::skip(
+                "codemode",
+                "codemode was not checked because the sandbox check failed",
+                Some(
+                    "fix the sandbox check before using codemode; direct tools still work"
+                        .to_owned(),
+                ),
+                json!({"available": false, "reason": "sandbox_unavailable"}),
+            );
+        }
+        SandboxState::Ready => {}
+    }
+
+    match codemode_preflight(CODEMODE_PROBE_TIMEOUT).await {
+        Ok(()) => Check::pass(
+            "codemode",
+            "codemode worker is compatible and ran a sandboxed probe",
+            Some(
+                "dx-codemode-worker completed a trivial sandboxed probe inside the empty-root \
+                 sandbox"
+                    .to_owned(),
+            ),
+            json!({"available": true, "reason": "ready"}),
+        ),
+        Err(error) => codemode_failure(error),
+    }
+}
+
+fn codemode_failure(error: CodemodePreflightError) -> Check {
+    match error {
+        CodemodePreflightError::WorkerMissing { path } => {
+            let path = single_line(&path.display().to_string(), 200);
+            let detail = format!(
+                "install dx-codemode-worker beside dx (Nix/Docker/install.sh include it) or set \
+                 tools.disabled = [\"codemode\"]; direct tools still work; path: {path}"
+            );
+
+            Check::warn(
+                "codemode",
+                "codemode worker is missing",
+                Some(single_line(&detail, MAX_DETAIL_CHARS)),
+                json!({"available": false, "reason": "missing_worker", "worker": path}),
+            )
+        }
+        CodemodePreflightError::WorkerInvalid { path, reason } => {
+            let path = single_line(&path.display().to_string(), 200);
+            let detail = format!(
+                "install the matching dx-codemode-worker beside dx, or set \
+                 tools.disabled = [\"codemode\"]; {path} {reason}"
+            );
+
+            Check::fail(
+                "codemode",
+                "codemode worker is unusable",
+                Some(single_line(&detail, MAX_DETAIL_CHARS)),
+                json!({
+                    "available": false,
+                    "reason": "invalid_worker",
+                    "worker": path,
+                    "error": reason,
+                }),
+            )
+        }
+        CodemodePreflightError::Incompatible {
+            expected,
+            found,
+            detail,
+        } => {
+            let found_text = found.map_or_else(
+                || "no handshake".to_owned(),
+                |version| format!("version {version}"),
+            );
+            let detail = format!(
+                "dx uses protocol version {expected} but the worker reported {found_text} \
+                 ({detail}); install matching dx and dx-codemode-worker from one build, or set \
+                 tools.disabled = [\"codemode\"]"
+            );
+
+            Check::fail(
+                "codemode",
+                "codemode worker is incompatible with this dx build",
+                Some(single_line(&detail, MAX_DETAIL_CHARS)),
+                json!({
+                    "available": false,
+                    "reason": "incompatible_worker",
+                    "expected_protocol": expected,
+                    "found_protocol": found,
+                }),
+            )
+        }
+        CodemodePreflightError::Launch { detail } => {
+            let detail = format!(
+                "{}; plan-mode sandbox or worker installation is broken; reinstall dx or set \
+                 tools.disabled = [\"codemode\"]",
+                single_line(&detail, MAX_DETAIL_CHARS)
+            );
+
+            Check::fail(
+                "codemode",
+                "codemode worker could not start in the sandbox",
+                Some(single_line(&detail, MAX_DETAIL_CHARS)),
+                json!({"available": false, "reason": "launch_failed"}),
+            )
+        }
+        CodemodePreflightError::Operation { detail } => {
+            let detail = format!(
+                "{detail}; replace dx-codemode-worker with the matching worker from this dx build, \
+                 or set tools.disabled = [\"codemode\"]"
+            );
+
+            Check::fail(
+                "codemode",
+                "sandboxed codemode probe failed",
+                Some(single_line(&detail, MAX_DETAIL_CHARS)),
+                json!({"available": false, "reason": "probe_failed"}),
+            )
+        }
+        CodemodePreflightError::Timeout { seconds } => Check::fail(
+            "codemode",
+            "codemode worker probe timed out",
+            Some(format!(
+                "no result within {seconds} seconds; replace dx-codemode-worker with the matching \
+                 worker from this dx build, or set tools.disabled = [\"codemode\"]"
+            )),
+            json!({"available": false, "reason": "probe_timeout"}),
+        ),
+    }
+}
+
+fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
     let auth_path = auth::path(paths);
     let env = EnvSource::Process;
     let openrouter_env = env.get("OPENROUTER_API_KEY");
@@ -474,13 +744,19 @@ fn check_credentials(paths: &StatePaths) -> Check {
             );
         }
     };
-    let summary = format!(
+    let all_summary = format!(
         "litellm: {}; openrouter: {}; opencode-go: {}; chatgpt: {}",
         source_label(litellm),
         source_label(openrouter),
         source_label(opencode_go),
         source_label(chatgpt)
     );
+    let configured_summary =
+        configured_credentials_summary(litellm, openrouter, opencode_go, chatgpt);
+    let selected = settings
+        .and_then(|settings| settings.model.as_deref())
+        .and_then(|model| ModelPin::parse(model).ok());
+    let selected_route = selected.as_ref().map(|pin| pin.route);
     let data = json!({
         "auth_file": auth_path.display().to_string(),
         "sources": {
@@ -489,6 +765,7 @@ fn check_credentials(paths: &StatePaths) -> Check {
             "opencode_go": source_label(opencode_go),
             "chatgpt": source_label(chatgpt),
         },
+        "selected_route": selected_route.map(Route::id),
     });
     let present = [openrouter, opencode_go, litellm, chatgpt]
         .into_iter()
@@ -496,17 +773,45 @@ fn check_credentials(paths: &StatePaths) -> Check {
         .count();
 
     if present == 0 {
+        let mut detail = "set LITELLM_API_KEY, OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, or run \
+                          `dx login litellm`, `dx login openrouter`, `dx login opencode-go`, or \
+                          `dx login chatgpt`"
+            .to_owned();
+
+        if let Some(route) = selected_route {
+            detail = format!(
+                "the configured model uses route `{}`: {}; {detail}",
+                route.id(),
+                credential_guidance(route)
+            );
+        }
+
         return Check::fail(
             "credentials",
             "no usable credentials are configured",
-            Some(
-                "set LITELLM_API_KEY, OPENROUTER_API_KEY or OPENCODE_GO_API_KEY, or run \
-                 `dx login litellm`, `dx login openrouter`, `dx login opencode-go`, or \
-                 `dx login chatgpt`"
-                    .to_owned(),
-            ),
+            Some(detail),
             data,
         );
+    }
+
+    if let Some(route) = selected_route {
+        let source = credential_source(route, openrouter, opencode_go, litellm, chatgpt);
+
+        if source == AuthSource::Missing {
+            return Check::fail(
+                "credentials",
+                format!("{} credentials are missing", route.label()),
+                Some(format!(
+                    "the configured model uses route `{}`: {}; other routes do not satisfy this \
+                     pin",
+                    route.id(),
+                    credential_guidance(route)
+                )),
+                data,
+            );
+        }
+
+        return Check::pass("credentials", configured_summary, None, data);
     }
 
     let mut missing = Vec::new();
@@ -528,17 +833,61 @@ fn check_credentials(paths: &StatePaths) -> Check {
     }
 
     if missing.is_empty() {
-        Check::pass("credentials", summary, None, data)
+        Check::pass("credentials", all_summary, None, data)
     } else {
         Check::warn(
             "credentials",
-            summary,
+            all_summary,
             Some(format!(
                 "missing optional provider credentials: {}",
                 missing.join("; ")
             )),
             data,
         )
+    }
+}
+
+fn configured_credentials_summary(
+    litellm: AuthSource,
+    openrouter: AuthSource,
+    opencode_go: AuthSource,
+    chatgpt: AuthSource,
+) -> String {
+    let configured = [
+        ("litellm", litellm),
+        ("openrouter", openrouter),
+        ("opencode-go", opencode_go),
+        ("chatgpt", chatgpt),
+    ]
+    .into_iter()
+    .filter(|(_, source)| *source != AuthSource::Missing)
+    .map(|(name, source)| format!("{name}: {}", source_label(source)))
+    .collect::<Vec<_>>();
+
+    configured.join("; ")
+}
+
+fn credential_source(
+    route: Route,
+    openrouter: AuthSource,
+    opencode_go: AuthSource,
+    litellm: AuthSource,
+    chatgpt: AuthSource,
+) -> AuthSource {
+    match route {
+        Route::OpenRouter => openrouter,
+        Route::OpencodeGo => opencode_go,
+        Route::ChatGpt => chatgpt,
+        Route::Litellm => litellm,
+    }
+}
+
+fn credential_guidance(route: Route) -> &'static str {
+    match route {
+        Route::OpenRouter => "set OPENROUTER_API_KEY or run `dx login openrouter`",
+        Route::OpencodeGo => "set OPENCODE_GO_API_KEY or run `dx login opencode-go`",
+        Route::ChatGpt => "run `dx login chatgpt`",
+        Route::Litellm => "set LITELLM_API_KEY or run `dx login litellm`",
     }
 }
 
@@ -553,8 +902,13 @@ fn source_label(source: AuthSource) -> &'static str {
 fn check_terminal() -> Check {
     let stdin_tty = std::io::stdin().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
-    let env = dx_tui::images::ImageEnv::from_environment();
-    let protocol = dx_tui::images::protocol_label(&env);
+    let env = ImageEnv::from_environment();
+
+    terminal_check(stdin_tty, stdout_tty, &env)
+}
+
+fn terminal_check(stdin_tty: bool, stdout_tty: bool, env: &ImageEnv) -> Check {
+    let protocol = dx_tui::images::protocol_label(env);
     let raw_term = env.term.trim();
     let term = (!raw_term.is_empty()).then(|| single_line(raw_term, 80));
     let tty_summary = match (stdin_tty, stdout_tty) {
@@ -568,14 +922,35 @@ fn check_terminal() -> Check {
         None => "TERM is unset".to_owned(),
     };
     let summary = format!("{tty_summary}; {term_summary}; images: {protocol}");
+    let environment = if stdout_tty {
+        "interactive"
+    } else {
+        "headless"
+    };
+    let headless = !stdout_tty;
+    let data = json!({
+        "stdin_is_terminal": stdin_tty,
+        "stdout_is_terminal": stdout_tty,
+        "headless": headless,
+        "environment": environment,
+        "term": term,
+        "image_protocol": protocol,
+        "image_protocol_override": env.protocol.is_some(),
+    });
+
+    if headless {
+        return Check::pass(
+            "terminal",
+            format!("headless environment; {summary}"),
+            None,
+            data,
+        );
+    }
+
     let mut warnings = Vec::new();
 
     if !stdin_tty {
         warnings.push("stdin is not a terminal");
-    }
-
-    if !stdout_tty {
-        warnings.push("stdout is not a terminal");
     }
 
     if term.is_none() {
@@ -586,19 +961,12 @@ fn check_terminal() -> Check {
         warnings.push("TERM is dumb");
     }
 
-    let data = json!({
-        "stdin_is_terminal": stdin_tty,
-        "stdout_is_terminal": stdout_tty,
-        "term": term,
-        "image_protocol": protocol,
-        "image_protocol_override": env.protocol.is_some(),
-    });
-
     if warnings.is_empty() {
         Check::pass("terminal", summary, None, data)
     } else {
-        let hint = if !stdin_tty || !stdout_tty {
-            "the full-screen interface needs a terminal; headless commands still work"
+        let hint = if !stdin_tty {
+            "the full-screen interface needs stdin and stdout terminals; headless commands still \
+             work"
         } else {
             "colors and key handling may be degraded; set TERM to a supported terminal"
         };
@@ -908,14 +1276,22 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
         .model
         .as_deref()
         .map(|model| single_line(model, 120));
+    let pin = settings
+        .model
+        .as_deref()
+        .and_then(|model| ModelPin::parse(model).ok());
+    let route = pin.as_ref().map(|pin| pin.route.id());
+    let route_label = pin.as_ref().map(|pin| pin.route.label());
+    let model_id = pin.as_ref().map(|pin| single_line(&pin.model, 120));
     let layer_summary = match layers.len() {
         0 => "no configuration files loaded".to_owned(),
         1 => "1 configuration layer loaded".to_owned(),
         count => format!("{count} configuration layers loaded"),
     };
-    let model_summary = match &model {
-        Some(model) => format!("model: {model}"),
-        None => "no model configured".to_owned(),
+    let model_summary = match (&model, route) {
+        (Some(model), Some(route)) => format!("model: {model} (route: {route})"),
+        (Some(model), None) => format!("model: {model}"),
+        (None, _) => "no model configured".to_owned(),
     };
     let summary = format!("{layer_summary}; {model_summary}");
     let mut detail_parts = Vec::new();
@@ -948,6 +1324,9 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
         "launch_dir": single_line(&launch_dir.display().to_string(), 200),
         "layers": layers,
         "model": model,
+        "model_id": model_id,
+        "route": route,
+        "route_label": route_label,
         "warnings": warnings,
     });
 
@@ -1295,9 +1674,10 @@ fn unexpected_response_replacement(remainder: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Check, DoctorReport, first_untrusted_mcp_marker, namespace_setup_denied, render_plain,
-        sanitize_mcp_error, single_line,
+        Check, DoctorReport, Status, first_untrusted_mcp_marker, namespace_setup_denied,
+        render_plain, sanitize_mcp_error, single_line, terminal_check,
     };
+    use dx_tui::images::ImageEnv;
     use serde_json::json;
 
     #[test]
@@ -1491,5 +1871,52 @@ mod tests {
             "server `remote` failed to initialize: connection refused"
         );
         assert!(first_untrusted_mcp_marker(safe).is_none());
+    }
+
+    fn image_env(term: &str) -> ImageEnv {
+        ImageEnv {
+            protocol: None,
+            term: term.to_owned(),
+            term_program: String::new(),
+            lc_terminal: String::new(),
+            tmux: false,
+            kitty_window: false,
+        }
+    }
+
+    #[test]
+    fn terminal_check_distinguishes_headless_from_broken_interactive_terminal() {
+        let headless = terminal_check(false, false, &image_env("xterm-256color"));
+
+        assert_eq!(headless.status, Status::Pass);
+        assert_eq!(headless.data["headless"], json!(true));
+        assert_eq!(headless.data["environment"], json!("headless"));
+        assert!(headless.summary.contains("headless environment"));
+        assert!(headless.detail.is_none());
+
+        let broken_stdin = terminal_check(false, true, &image_env("xterm-256color"));
+
+        assert_eq!(broken_stdin.status, Status::Warn);
+        assert_eq!(broken_stdin.data["headless"], json!(false));
+        assert_eq!(broken_stdin.data["environment"], json!("interactive"));
+        assert!(
+            broken_stdin
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("stdin is not a terminal")
+        );
+
+        for term in ["", "dumb"] {
+            let broken_term = terminal_check(true, true, &image_env(term));
+
+            assert_eq!(broken_term.status, Status::Warn, "{term:?}");
+            assert_eq!(broken_term.data["headless"], json!(false));
+        }
+
+        let interactive = terminal_check(true, true, &image_env("xterm-256color"));
+
+        assert_eq!(interactive.status, Status::Pass);
+        assert!(interactive.detail.is_none());
     }
 }
