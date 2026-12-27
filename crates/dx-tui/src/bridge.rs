@@ -74,6 +74,7 @@ pub enum TuiCommand {
     Logout {
         provider: String,
     },
+    RetryCatalog,
     /// Persist how guided first-run setup was answered.
     RecordOnboarding {
         status: dx_session::onboarding::OnboardingStatus,

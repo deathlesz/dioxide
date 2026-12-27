@@ -467,14 +467,14 @@ fn render_onboarding(frame: &mut Frame, area: Rect, state: &AppState) {
                     5,
                     Style::default().fg(theme.error),
                 ));
-                "Enter or Esc skip · /onboarding reopens"
+                "R retry · Enter or Esc skip"
             } else {
                 lines.extend(wrapped_line(
                     "No models were discovered for this account.",
                     inner_width,
                     Style::default().fg(theme.error),
                 ));
-                "Enter or Esc skip · /onboarding reopens"
+                "R retry · Enter or Esc skip"
             };
             lines.push(Line::default());
             lines.extend(wrapped_line(hint, inner_width, dim));

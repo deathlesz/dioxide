@@ -245,6 +245,9 @@ pub(super) enum ActorCommand {
         provider: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    RetryCatalog {
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     RecordOnboarding {
         status: crate::onboarding::OnboardingStatus,
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -5453,6 +5456,16 @@ impl ActorState {
                 let result = self.logout_command(provider).await;
                 reply(response, result);
             }
+            ActorCommand::RetryCatalog { reply: response } => {
+                if !matches!(
+                    self.discovery.catalog_snapshot(),
+                    super::subscriptions::CatalogSnapshot::Pending
+                ) {
+                    self.discovery.restart_catalog(&mut self.session);
+                    self.publish_watches_now();
+                }
+                reply(response, Ok(()));
+            }
             ActorCommand::RecordOnboarding {
                 status,
                 reply: response,
@@ -8664,6 +8677,9 @@ impl ActiveTurns<'_> {
                     );
                 });
                 reply(response, result);
+            }
+            ActorCommand::RetryCatalog { reply: response } => {
+                reply(response, Err(SessionError::Busy("active turn".into())))
             }
             ActorCommand::RecordOnboarding {
                 status,

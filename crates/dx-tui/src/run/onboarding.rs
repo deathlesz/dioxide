@@ -70,6 +70,9 @@ fn handle_models_key(state: &mut AppState, key: KeyEvent, commands: &TuiCommandS
 
     match key.code {
         KeyCode::Esc => skip_onboarding(state, commands),
+        KeyCode::Char('r' | 'R') if can_skip => {
+            let _ = commands.send(TuiCommand::RetryCatalog);
+        }
         KeyCode::Enter if can_skip => skip_onboarding(state, commands),
         _ => {}
     }
@@ -557,7 +560,7 @@ mod tests {
                 "{width}x{height} discovery failure missing:\n{screen}"
             );
             assert!(
-                description.contains("Enter or Esc skip · /onboarding reopens"),
+                description.contains("R retry · Enter or Esc skip"),
                 "{width}x{height} discovery hint was clipped:\n{screen}"
             );
             assert!(
@@ -623,6 +626,19 @@ mod tests {
             Some(OnboardingStep::Models)
         );
         let (commands, mut received) = crate::bridge::command_channel();
+        for attempt in 0..2 {
+            handle_onboarding_key(
+                &mut failed,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                &commands,
+                OnboardingStep::Models,
+            );
+            if attempt == 0 {
+                failed.apply_catalog(CatalogSnapshot::Pending);
+            }
+        }
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::RetryCatalog)));
+        assert!(received.try_recv().is_err());
         handle_onboarding_key(
             &mut failed,
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),

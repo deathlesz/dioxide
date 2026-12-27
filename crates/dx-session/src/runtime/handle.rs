@@ -646,6 +646,12 @@ impl SessionHandle {
         .await
     }
 
+    /// Restart model discovery without changing credentials.
+    pub async fn retry_catalog(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::RetryCatalog { reply })
+            .await
+    }
+
     pub async fn catalog_snapshot(&self) -> Result<CatalogSnapshot, SessionError> {
         self.request(|reply| ActorCommand::CatalogSnapshot { reply })
             .await
