@@ -6499,6 +6499,11 @@ async fn tui_exit_hint_tracks_the_active_session_after_new_and_resume() {
         "{:?}",
         session.screen
     );
+    assert!(
+        session.wait_for_idle(Duration::from_secs(20)),
+        "the first turn never finished: {:?}",
+        session.screen
+    );
     wait_for_journal(&fixture, "FIRST_ANSWER").await;
     let first_id = single_session_id(&fixture);
 
@@ -6512,6 +6517,11 @@ async fn tui_exit_hint_tracks_the_active_session_after_new_and_resume() {
     assert!(
         session.wait_for("SECOND_ANSWER", Duration::from_secs(20)),
         "{:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_idle(Duration::from_secs(20)),
+        "the second turn never finished: {:?}",
         session.screen
     );
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -6549,6 +6559,11 @@ async fn tui_exit_hint_tracks_the_active_session_after_new_and_resume() {
         "the second transcript survived /resume: {:?}",
         session.screen
     );
+    assert!(
+        session.wait_for_idle(Duration::from_secs(20)),
+        "the resumed session never settled: {:?}",
+        session.screen
+    );
     let (success, _screen, raw) = session.quit_with_raw();
     assert!(success, "dx did not exit cleanly: {raw:?}");
     assert!(
@@ -6566,6 +6581,11 @@ async fn tui_exit_hint_tracks_the_active_session_after_new_and_resume() {
     assert!(
         fresh.wait_for_visible("FIRST_ANSWER", Duration::from_secs(20)),
         "the fresh session did not resume {first_id}: {:?}",
+        fresh.screen
+    );
+    assert!(
+        fresh.wait_for_idle(Duration::from_secs(20)),
+        "the fresh resumed session never settled: {:?}",
         fresh.screen
     );
     let (success, _screen, raw) = fresh.quit_with_raw();
