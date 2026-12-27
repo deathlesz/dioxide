@@ -27,7 +27,10 @@ dx-headless = { path = "crates/dx-headless" }
 dx-session = { path = "crates/dx-session" }
 dx-sandbox = { path = "crates/dx-sandbox" }
 dx-mcp = { path = "crates/dx-mcp" }
+dx-acp = { path = "crates/dx-acp" }
 dx-codemode-protocol = { path = "crates/dx-codemode-protocol" }
+
+agent-client-protocol = { version = "5.10.0", features = ["stdio", "unstable_protocol_v2"] }
 
 rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 
