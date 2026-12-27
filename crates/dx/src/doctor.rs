@@ -55,7 +55,7 @@ if ! test -d . || ! test -r . || ! ls -a . >/dev/null 2>&1; then
     exit 11
 fi
 scratch=
-for dir in /tmp /var/tmp; do
+for dir in "$@"; do
     test -d "$dir" || continue
     probe="$dir/dx-doctor-$$-$RANDOM"
     if ! mkdir "$probe" 2>/dev/null; then
@@ -366,7 +366,11 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
 
     let command = SandboxedCommand {
         program: bash.to_string_lossy().into_owned(),
-        args: vec!["-c".to_owned(), SANDBOX_PROBE_SCRIPT.to_owned()],
+        args: ["-c", SANDBOX_PROBE_SCRIPT, "dx-doctor"]
+            .into_iter()
+            .chain(dx_sandbox::SCRATCH_DIRS)
+            .map(str::to_owned)
+            .collect(),
         cwd: cwd.to_path_buf(),
         env,
         read_only_paths: probe_mounts(cwd),

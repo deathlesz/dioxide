@@ -372,7 +372,7 @@ fn open_optional_mounts(mounts: &[PathBuf]) -> (Vec<PathBuf>, Vec<File>) {
 }
 
 /// The writable scratch directories, as absolute sandbox paths.
-const SCRATCH_DIRS: [&str; 2] = ["/tmp", "/var/tmp"];
+pub const SCRATCH_DIRS: [&str; 2] = ["/tmp", "/var/tmp"];
 
 /// The scratch directories that exist under `root`.
 ///
