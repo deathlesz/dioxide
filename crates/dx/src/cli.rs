@@ -85,6 +85,9 @@ pub enum Command {
     /// Inspect or revoke per-project trust decisions.
     Trust(TrustArgs),
 
+    /// Show, validate, or edit configuration without contacting the provider.
+    Config(ConfigArgs),
+
     /// Diagnose the sandbox, credentials, terminal, configuration, and MCP servers.
     Doctor(DoctorArgs),
 }
@@ -186,6 +189,51 @@ impl DoctorArgs {
             self.format
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show effective settings, their sources, ignored settings, and trust.
+    Show,
+
+    /// Print the user configuration file path.
+    Path,
+
+    /// Check the effective configuration.
+    Validate,
+
+    /// Open the user configuration in $VISUAL or $EDITOR.
+    Edit,
+
+    /// Create the user configuration file if it is missing.
+    Init,
+
+    /// Set one scalar setting in the user configuration.
+    Set(ConfigSetArgs),
+
+    /// Remove one scalar setting from the user configuration.
+    Unset(ConfigUnsetArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigSetArgs {
+    /// Dotted setting name, for example `provider.model`.
+    pub key: String,
+
+    /// New value; strings are written unquoted on the command line.
+    pub value: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigUnsetArgs {
+    /// Dotted setting name, for example `provider.model`.
+    pub key: String,
 }
 
 #[derive(Debug, Args)]
@@ -425,6 +473,58 @@ mod tests {
         let error = Cli::try_parse_from(["dx", "login", "openai"]).expect_err("rejected");
 
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn config_subcommands_parse() {
+        for (arguments, expected) in [
+            (vec!["dx", "config", "show"], "show"),
+            (vec!["dx", "config", "path"], "path"),
+            (vec!["dx", "config", "validate"], "validate"),
+            (vec!["dx", "config", "edit"], "edit"),
+            (vec!["dx", "config", "init"], "init"),
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("parses");
+            let Some(Command::Config(args)) = cli.command else {
+                panic!("expected config command");
+            };
+            let actual = match args.command {
+                super::ConfigCommand::Show => "show",
+                super::ConfigCommand::Path => "path",
+                super::ConfigCommand::Validate => "validate",
+                super::ConfigCommand::Edit => "edit",
+                super::ConfigCommand::Init => "init",
+                _ => panic!("unexpected config subcommand"),
+            };
+            assert_eq!(actual, expected);
+        }
+
+        let Some(Command::Config(super::ConfigArgs {
+            command: super::ConfigCommand::Set(args),
+        })) = Cli::try_parse_from([
+            "dx",
+            "config",
+            "set",
+            "provider.model",
+            "openrouter:vendor/model",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected config set");
+        };
+        assert_eq!(args.key, "provider.model");
+        assert_eq!(args.value, "openrouter:vendor/model");
+
+        let Some(Command::Config(super::ConfigArgs {
+            command: super::ConfigCommand::Unset(args),
+        })) = Cli::try_parse_from(["dx", "config", "unset", "provider.model"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected config unset");
+        };
+        assert_eq!(args.key, "provider.model");
     }
 
     #[test]

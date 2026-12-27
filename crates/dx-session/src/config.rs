@@ -564,6 +564,51 @@ impl ConfigPaths {
     }
 }
 
+/// Where one effective setting came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSource {
+    Cli,
+    Environment,
+    ExplicitFile,
+    TrustedProject,
+    UntrustedProject,
+    User,
+    System,
+    Stored,
+    Default,
+}
+
+impl ConfigSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "CLI",
+            Self::Environment => "environment",
+            Self::ExplicitFile => "explicit file",
+            Self::TrustedProject => "trusted project",
+            Self::UntrustedProject => "project (untrusted)",
+            Self::User => "user",
+            Self::System => "system",
+            Self::Stored => "stored",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// One effective configuration setting with its winning source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingRow {
+    pub key: String,
+    pub value: String,
+    pub source: ConfigSource,
+}
+
+/// Effective settings and the warnings produced while merging them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigReport {
+    pub settings: Vec<SettingRow>,
+    pub warnings: Vec<String>,
+}
+
 /// Provenance of a configuration file layer.
 ///
 /// System and project files are part of the checkout or the host's defaults:
@@ -1191,6 +1236,12 @@ pub enum ConfigError {
     #[error("invalid configuration: {0}")]
     Invalid(String),
 
+    #[error("cannot write configuration file {path}: {source}")]
+    Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
     #[error(
         "no model is configured: pass --model, set DX_MODEL, or set `provider.model` in a dx \
          configuration file"
@@ -1272,10 +1323,19 @@ fn load(
     paths: &ConfigPaths,
     snapshot: &ProjectConfigSnapshot,
     project: ProjectTrust,
-) -> Result<(FileConfig, Vec<PathBuf>, Vec<String>), ConfigError> {
+) -> Result<
+    (
+        FileConfig,
+        Vec<PathBuf>,
+        Vec<String>,
+        BTreeMap<String, ConfigSource>,
+    ),
+    ConfigError,
+> {
     let mut merged = FileConfig::default();
     let mut sources = Vec::new();
     let mut warnings = Vec::new();
+    let mut setting_sources = BTreeMap::new();
     let mut seen_system = false;
 
     for (path, kind) in paths.layers() {
@@ -1314,6 +1374,7 @@ fn load(
             restrict_untrusted_layer(&mut parsed, &merged, kind, &path, &mut warnings);
         }
 
+        record_layer_sources(&parsed, layer_source(kind, project), &mut setting_sources);
         merged = merged.merge(parsed, may_grant_authority);
         sources.push(path);
 
@@ -1322,7 +1383,168 @@ fn load(
         }
     }
 
-    Ok((merged, sources, warnings))
+    Ok((merged, sources, warnings, setting_sources))
+}
+
+fn layer_source(kind: LayerKind, project: ProjectTrust) -> ConfigSource {
+    match kind {
+        LayerKind::System => ConfigSource::System,
+        LayerKind::User => ConfigSource::User,
+        LayerKind::Explicit => ConfigSource::ExplicitFile,
+        LayerKind::Project if project.is_trusted() => ConfigSource::TrustedProject,
+        LayerKind::Project => ConfigSource::UntrustedProject,
+    }
+}
+
+/// Record every setting one restricted layer carries, so the report can name
+/// the layer that won each key without replaying the merge.
+fn record_layer_sources(
+    config: &FileConfig,
+    source: ConfigSource,
+    sources: &mut BTreeMap<String, ConfigSource>,
+) {
+    let put = |sources: &mut BTreeMap<String, ConfigSource>, key: &str| {
+        sources.insert(key.to_owned(), source);
+    };
+
+    if config.provider.model.is_some() {
+        put(sources, "provider.model");
+    }
+    if config.provider.litellm_base_url.is_some() {
+        put(sources, "provider.litellm_base_url");
+    }
+    if config.provider.catalog_timeout_ms.is_some() {
+        put(sources, "provider.catalog_timeout_ms");
+    }
+    if config.network.proxy.is_some() {
+        put(sources, "network.proxy");
+    }
+    if config.agent.max_steps.is_some() {
+        put(sources, "agent.max_steps");
+    }
+    if config.agent.max_output_tokens.is_some() {
+        put(sources, "agent.max_output_tokens");
+    }
+    if config.agent.context_limit.is_some() {
+        put(sources, "agent.context_limit");
+    }
+    if config.agent.context_limit_fallback.is_some() {
+        put(sources, "agent.context_limit_fallback");
+    }
+    if config.agent.mode.is_some() {
+        put(sources, "agent.mode");
+    }
+    if config.agent.reasoning_effort.is_some() {
+        put(sources, "agent.reasoning_effort");
+    }
+    if config.agent.system_prompt_extra.is_some() {
+        put(sources, "agent.system_prompt_extra");
+    }
+    if !config.agent.models.is_empty() {
+        put(sources, "agent.models");
+        for name in config.agent.models.keys() {
+            sources.insert(format!("agent.models.{name}"), source);
+        }
+    }
+    if config.agent.compaction.threshold_percent.is_some() {
+        put(sources, "agent.compaction.threshold_percent");
+    }
+    if !config.agent.compaction.models.is_empty() {
+        put(sources, "agent.compaction.models");
+        for pin in config.agent.compaction.models.keys() {
+            sources.insert(format!("agent.compaction.models.{pin}"), source);
+        }
+    }
+    if config.shell.default_timeout_ms.is_some() {
+        put(sources, "shell.default_timeout_ms");
+    }
+    if config.shell.max_output_bytes.is_some() {
+        put(sources, "shell.max_output_bytes");
+    }
+    if config.shell.deny_env.is_some() {
+        put(sources, "shell.deny_env");
+    }
+    if config.shell.notify_on_exit.is_some() {
+        put(sources, "shell.notify_on_exit");
+    }
+    if config.ui.max_image_encoded_bytes.is_some() {
+        put(sources, "ui.max_image_encoded_bytes");
+    }
+    if config.ui.mouse.is_some() {
+        put(sources, "ui.mouse");
+    }
+    if config.ui.show_reasoning.is_some() {
+        put(sources, "ui.show_reasoning");
+    }
+    if config.ui.notifications.is_some() {
+        put(sources, "ui.notifications");
+    }
+    if config.ui.notify_command.is_some() {
+        put(sources, "ui.notify_command");
+    }
+    if !config.skills.paths.is_empty() {
+        put(sources, "skills.paths");
+    }
+    if config.agents.enabled.is_some() {
+        put(sources, "agents.enabled");
+    }
+    if config.agents.max_depth.is_some() {
+        put(sources, "agents.max_depth");
+    }
+    if config.agents.max_concurrent.is_some() {
+        put(sources, "agents.max_concurrent");
+    }
+    if config.agents.max_spawns_per_turn.is_some() {
+        put(sources, "agents.max_spawns_per_turn");
+    }
+    if config.agents.worktree_root.is_some() {
+        put(sources, "agents.worktree_root");
+    }
+    if config.agents.shared_target_dir.is_some() {
+        put(sources, "agents.shared_target_dir");
+    }
+    if config.agents.wake_on_finish.is_some() {
+        put(sources, "agents.wake_on_finish");
+    }
+    if !config.agents.roles.is_empty() {
+        put(sources, "agents.roles");
+        for name in config.agents.roles.keys() {
+            sources.insert(format!("agents.roles.{name}"), source);
+        }
+    }
+    if !config.tools.disabled.is_empty() {
+        put(sources, "tools.disabled");
+    }
+    if config.tools.lazy_mcp.is_some() {
+        put(sources, "tools.lazy_mcp");
+    }
+    if config.tools.codemode_timeout_ms.is_some() {
+        put(sources, "tools.codemode_timeout_ms");
+    }
+    if config.swarm.budget_usd.is_some() {
+        put(sources, "swarm.budget_usd");
+    }
+    if config.warming.enabled.is_some() {
+        put(sources, "warming.enabled");
+    }
+    if config.warming.interval.is_some() {
+        put(sources, "warming.interval");
+    }
+    if config.warming.duration.is_some() {
+        put(sources, "warming.duration");
+    }
+    if config.warming.prompt.is_some() {
+        put(sources, "warming.prompt");
+    }
+    if config.mcp.startup_timeout_ms.is_some() {
+        put(sources, "mcp.startup_timeout_ms");
+    }
+    if !config.mcp.servers.is_empty() {
+        put(sources, "mcp.servers");
+        for name in config.mcp.servers.keys() {
+            sources.insert(format!("mcp.servers.{name}"), source);
+        }
+    }
 }
 
 impl FileConfig {
@@ -1829,11 +2051,55 @@ pub fn resolve(
     require_model: bool,
     (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
 ) -> Result<Settings, ConfigError> {
+    resolve_with_report(
+        root,
+        launch_dir,
+        paths,
+        cli,
+        env,
+        require_model,
+        (snapshot, project),
+    )
+    .map(|(settings, _report)| settings)
+}
+
+/// Resolve settings for one run and report each effective setting's source.
+pub fn resolve_with_report(
+    root: RootInfo,
+    launch_dir: PathBuf,
+    paths: &ConfigPaths,
+    cli: &CliOverrides,
+    env: &EnvSource,
+    require_model: bool,
+    (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
+) -> Result<(Settings, ConfigReport), ConfigError> {
     let project_root = root.path.clone();
-    let (mut merged, config_sources, mut warnings) = load(paths, snapshot, project)?;
+    let (mut merged, config_sources, mut warnings, mut setting_sources) =
+        load(paths, snapshot, project)?;
 
     merged.apply_env(env)?;
+    if env.get("DX_MODEL").is_some() {
+        setting_sources.insert("provider.model".to_owned(), ConfigSource::Environment);
+    }
+    if non_empty(env.get("DX_MODE")).is_some() {
+        setting_sources.insert("agent.mode".to_owned(), ConfigSource::Environment);
+    }
+    if non_empty(env.get("LITELLM_BASE_URL")).is_some() {
+        setting_sources.insert(
+            "provider.litellm_base_url".to_owned(),
+            ConfigSource::Environment,
+        );
+    }
     merged.apply_overrides(cli);
+    if cli.model.is_some() {
+        setting_sources.insert("provider.model".to_owned(), ConfigSource::Cli);
+    }
+    if cli.max_steps.is_some() {
+        setting_sources.insert("agent.max_steps".to_owned(), ConfigSource::Cli);
+    }
+    if cli.mode.is_some() {
+        setting_sources.insert("agent.mode".to_owned(), ConfigSource::Cli);
+    }
 
     let model = merged
         .provider
@@ -1844,6 +2110,11 @@ pub fn resolve(
                 .map_err(ConfigError::Invalid)
         })
         .transpose()?;
+    let proxy_value = merged
+        .network
+        .proxy
+        .clone()
+        .unwrap_or_else(|| "env".to_owned());
     let proxy = dx_http::ProxyPolicy::parse(merged.network.proxy.as_deref().unwrap_or("env"))
         .map_err(|error| ConfigError::Invalid(format!("`network.proxy`: {error}")))?;
     let litellm_base_url_env = non_empty(env.get("LITELLM_BASE_URL"))
@@ -1935,6 +2206,7 @@ pub fn resolve(
         ));
     }
 
+    let configured_skill_paths = merged.skills.paths.clone();
     let skill_roots = skill_roots(paths, &project_root, &merged.skills.paths);
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
     let swarm = resolve_swarm(merged.swarm)?;
@@ -2029,11 +2301,420 @@ pub fn resolve(
         warnings: std::mem::take(&mut warnings),
     };
 
+    let report = ConfigReport {
+        settings: build_setting_rows(
+            &settings,
+            &setting_sources,
+            &proxy_value,
+            &configured_skill_paths,
+        ),
+        warnings: settings.warnings.clone(),
+    };
+
     if require_model {
         settings.require_model()?;
     }
 
-    Ok(settings)
+    Ok((settings, report))
+}
+
+fn push_setting(
+    rows: &mut Vec<SettingRow>,
+    sources: &BTreeMap<String, ConfigSource>,
+    key: impl Into<String>,
+    value: impl Into<String>,
+) {
+    let key = key.into();
+    let source = sources.get(&key).copied().unwrap_or(ConfigSource::Default);
+
+    rows.push(SettingRow {
+        key,
+        value: value.into(),
+        source,
+    });
+}
+
+fn single_line_value(value: &str) -> String {
+    value.replace('\r', "\\r").replace('\n', "\\n")
+}
+
+fn build_setting_rows(
+    settings: &Settings,
+    sources: &BTreeMap<String, ConfigSource>,
+    proxy_value: &str,
+    skill_paths: &[PathBuf],
+) -> Vec<SettingRow> {
+    let mut rows = Vec::new();
+
+    push_setting(
+        &mut rows,
+        sources,
+        "provider.model",
+        settings.model.clone().unwrap_or_else(|| "unset".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "provider.litellm_base_url",
+        settings.litellm_base_url.clone(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "provider.catalog_timeout_ms",
+        settings.catalog_timeout.as_millis().to_string(),
+    );
+    push_setting(&mut rows, sources, "network.proxy", proxy_value);
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.max_steps",
+        settings
+            .max_steps
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unlimited".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.max_output_tokens",
+        settings
+            .max_output_tokens
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "auto".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.context_limit",
+        settings
+            .context_limit
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "catalog".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.context_limit_fallback",
+        settings.context_limit_fallback.to_string(),
+    );
+    push_setting(&mut rows, sources, "agent.mode", settings.mode.label());
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.reasoning_effort",
+        settings.reasoning_effort.label(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.system_prompt_extra",
+        if settings.system_prompt_extra.is_empty() {
+            "unset".to_owned()
+        } else {
+            single_line_value(&settings.system_prompt_extra)
+        },
+    );
+
+    if settings.reasoning_models.is_empty() {
+        push_setting(&mut rows, sources, "agent.models", "empty");
+    } else {
+        for (name, model) in &settings.reasoning_models {
+            let levels = model
+                .thinking_level_map
+                .iter()
+                .map(|(level, mapping)| {
+                    let target = match mapping {
+                        ThinkingLevelMapping::Unsupported(_) => "unsupported",
+                        ThinkingLevelMapping::Value(value) => value.as_str(),
+                    };
+
+                    format!("{level} = {target}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+
+            push_setting(
+                &mut rows,
+                sources,
+                format!("agent.models.{name}"),
+                if levels.is_empty() {
+                    "empty".to_owned()
+                } else {
+                    levels
+                },
+            );
+        }
+    }
+
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.compaction.threshold_percent",
+        settings
+            .compaction
+            .threshold_percent
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unset".to_owned()),
+    );
+
+    if settings.compaction.models.is_empty() {
+        push_setting(&mut rows, sources, "agent.compaction.models", "empty");
+    } else {
+        for (pin, percent) in &settings.compaction.models {
+            push_setting(
+                &mut rows,
+                sources,
+                format!("agent.compaction.models.{pin}"),
+                percent.to_string(),
+            );
+        }
+    }
+
+    push_setting(
+        &mut rows,
+        sources,
+        "shell.default_timeout_ms",
+        settings.default_timeout.as_millis().to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "shell.max_output_bytes",
+        settings.max_output_bytes.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "shell.deny_env",
+        if settings.deny_env.is_empty() {
+            "empty".to_owned()
+        } else {
+            settings.deny_env.join(", ")
+        },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "shell.notify_on_exit",
+        settings.notify_on_exit.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "ui.max_image_encoded_bytes",
+        settings.max_image_encoded_bytes.to_string(),
+    );
+    push_setting(&mut rows, sources, "ui.mouse", settings.mouse.to_string());
+    push_setting(
+        &mut rows,
+        sources,
+        "ui.show_reasoning",
+        settings.show_reasoning.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "ui.notifications",
+        settings.notifications.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "ui.notify_command",
+        if settings.notify_command.is_empty() {
+            "unset".to_owned()
+        } else {
+            settings.notify_command.join(" ")
+        },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "skills.paths",
+        if skill_paths.is_empty() {
+            "empty".to_owned()
+        } else {
+            skill_paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.enabled",
+        settings.agents.enabled.to_string(),
+    );
+    if sources.contains_key("agents.max_depth") {
+        push_setting(&mut rows, sources, "agents.max_depth", "ignored");
+    }
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.max_concurrent",
+        settings.agents.limits.max_concurrent.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.max_spawns_per_turn",
+        settings.agents.limits.max_spawns_per_turn.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.worktree_root",
+        settings
+            .agents
+            .worktree_root
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "state directory".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.shared_target_dir",
+        settings
+            .agents
+            .shared_target_dir
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "unset".to_owned()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agents.wake_on_finish",
+        settings.agents.wake_on_finish.to_string(),
+    );
+
+    for (name, profile) in &settings.agents.roles {
+        let key = format!("agents.roles.{name}");
+
+        if !sources.contains_key(&key) {
+            continue;
+        }
+
+        let tools = match &profile.tools {
+            None => "inherit".to_owned(),
+            Some(dx_core::ToolSelection::Replace(names)) => format!("[{}]", names.join(", ")),
+            Some(dx_core::ToolSelection::Edit(edits)) => edits
+                .iter()
+                .map(|edit| format!("{}{}", if edit.add { '+' } else { '-' }, edit.tool))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let isolation = profile
+            .isolation
+            .map(dx_core::Isolation::as_str)
+            .unwrap_or("shared");
+        let instructions = if profile.instructions.is_empty() {
+            "none"
+        } else {
+            "set"
+        };
+
+        push_setting(
+            &mut rows,
+            sources,
+            key,
+            format!("instructions={instructions}, tools={tools}, isolation={isolation}"),
+        );
+    }
+
+    push_setting(
+        &mut rows,
+        sources,
+        "tools.disabled",
+        if settings.tool_disabled.is_empty() {
+            "empty".to_owned()
+        } else {
+            settings
+                .tool_disabled
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "tools.lazy_mcp",
+        settings.lazy_mcp.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "tools.codemode_timeout_ms",
+        settings.codemode_timeout.as_millis().to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "swarm.budget_usd",
+        settings.swarm.budget.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "warming.enabled",
+        settings.warming.enabled.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "warming.interval",
+        format!("{}s", settings.warming.interval.as_secs()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "warming.duration",
+        format!("{}s", settings.warming.duration.as_secs()),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "warming.prompt",
+        single_line_value(&settings.warming.prompt),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "mcp.startup_timeout_ms",
+        settings.mcp_startup_timeout.as_millis().to_string(),
+    );
+
+    if settings.mcp_servers.is_empty() {
+        push_setting(&mut rows, sources, "mcp.servers", "empty");
+    } else {
+        for server in &settings.mcp_servers {
+            let transport = if server.is_remote() {
+                "remote"
+            } else {
+                "local"
+            };
+            let plan = if server.plan.is_read_only() {
+                "read-only"
+            } else {
+                "mutating"
+            };
+
+            push_setting(
+                &mut rows,
+                sources,
+                format!("mcp.servers.{}", server.name),
+                format!("{transport} ({plan})"),
+            );
+        }
+    }
+
+    rows
 }
 
 /// Build the ordered root list, keeping the highest-precedence source when two
@@ -2098,6 +2779,571 @@ fn skill_roots(paths: &ConfigPaths, project: &Path, extras: &[PathBuf]) -> Vec<S
 
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+#[derive(Clone, Copy)]
+enum ScalarKind {
+    String,
+    Bool,
+    Integer,
+}
+
+fn scalar_kind(key: &str) -> Option<ScalarKind> {
+    Some(match key {
+        "provider.model"
+        | "provider.litellm_base_url"
+        | "network.proxy"
+        | "agent.mode"
+        | "agent.reasoning_effort"
+        | "agent.system_prompt_extra"
+        | "agents.worktree_root"
+        | "agents.shared_target_dir"
+        | "swarm.budget_usd"
+        | "warming.interval"
+        | "warming.duration"
+        | "warming.prompt" => ScalarKind::String,
+        "agents.enabled"
+        | "agents.wake_on_finish"
+        | "shell.notify_on_exit"
+        | "tools.lazy_mcp"
+        | "warming.enabled"
+        | "ui.mouse"
+        | "ui.show_reasoning"
+        | "ui.notifications" => ScalarKind::Bool,
+        "provider.catalog_timeout_ms"
+        | "agent.max_steps"
+        | "agent.max_output_tokens"
+        | "agent.context_limit"
+        | "agent.context_limit_fallback"
+        | "agent.compaction.threshold_percent"
+        | "shell.default_timeout_ms"
+        | "shell.max_output_bytes"
+        | "ui.max_image_encoded_bytes"
+        | "agents.max_depth"
+        | "agents.max_concurrent"
+        | "agents.max_spawns_per_turn"
+        | "tools.codemode_timeout_ms"
+        | "mcp.startup_timeout_ms" => ScalarKind::Integer,
+        _ => return None,
+    })
+}
+
+fn split_scalar_key(key: &str) -> Result<(&str, &str), ConfigError> {
+    if scalar_kind(key).is_none() {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` is not a supported scalar configuration key; edit other settings in the file"
+        )));
+    }
+
+    let (section, field) = key.split_once('.').ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "`{key}` is not a supported scalar configuration key"
+        ))
+    })?;
+
+    if section.is_empty() || field.is_empty() || field.contains('.') {
+        return Err(ConfigError::Invalid(format!(
+            "`{key}` is not a supported scalar configuration key"
+        )));
+    }
+
+    Ok((section, field))
+}
+
+fn scalar_literal(key: &str, value: &str) -> Result<String, ConfigError> {
+    let kind = scalar_kind(key).ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "`{key}` is not a supported scalar configuration key"
+        ))
+    })?;
+
+    match kind {
+        ScalarKind::Bool => match value {
+            "true" | "false" => Ok(value.to_owned()),
+            _ => Err(ConfigError::Invalid(format!(
+                "`{key}` must be `true` or `false`"
+            ))),
+        },
+        ScalarKind::Integer => {
+            let number: u64 = value.trim().parse().map_err(|_| {
+                ConfigError::Invalid(format!("`{key}` must be a non-negative integer"))
+            })?;
+            let positive = matches!(
+                key,
+                "provider.catalog_timeout_ms"
+                    | "agent.max_steps"
+                    | "agent.max_output_tokens"
+                    | "agent.context_limit"
+                    | "agent.context_limit_fallback"
+                    | "shell.max_output_bytes"
+                    | "ui.max_image_encoded_bytes"
+                    | "agents.max_concurrent"
+                    | "agents.max_spawns_per_turn"
+                    | "mcp.startup_timeout_ms"
+            );
+            if positive && number == 0 {
+                return Err(ConfigError::Invalid(format!("`{key}` must be at least 1")));
+            }
+            if key == "agent.compaction.threshold_percent" && !(1..=100).contains(&number) {
+                return Err(ConfigError::Invalid(format!(
+                    "`{key}` must be between 1 and 100"
+                )));
+            }
+            if key == "tools.codemode_timeout_ms"
+                && !((MIN_CODEMODE_TIMEOUT_MS as u64)..=(MAX_CODEMODE_TIMEOUT_MS as u64))
+                    .contains(&number)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "`{key}` must be between {MIN_CODEMODE_TIMEOUT_MS} and \
+                     {MAX_CODEMODE_TIMEOUT_MS}"
+                )));
+            }
+            Ok(number.to_string())
+        }
+        ScalarKind::String => {
+            let canonical = match key {
+                "provider.model" => crate::model_select::ModelPin::parse(value)
+                    .map(|pin| pin.to_string())
+                    .map_err(|error| ConfigError::Invalid(format!("`{key}`: {error}")))?,
+                "provider.litellm_base_url" => dx_litellm::url::LiteLlmUrl::parse(value)
+                    .map(|url| url.canonical())
+                    .map_err(|error| ConfigError::Invalid(format!("`{key}`: {error}")))?,
+                "network.proxy" => {
+                    dx_http::ProxyPolicy::parse(value).map_err(|error| {
+                        ConfigError::Invalid(format!("`{key}`: {error}"))
+                    })?;
+                    value.trim().to_owned()
+                }
+                "agent.mode" => Mode::parse(value)
+                    .map(|mode| mode.label().to_owned())
+                    .ok_or_else(|| {
+                        ConfigError::Invalid(format!(
+                            "`{key}` must be `plan` or `coding`"
+                        ))
+                    })?,
+                "agent.reasoning_effort" => ReasoningEffort::parse(value)
+                    .map(|level| level.label().to_owned())
+                    .ok_or_else(|| {
+                        ConfigError::Invalid(format!(
+                            "`{key}` must be default, off, minimal, low, medium, high, xhigh, or max"
+                        ))
+                    })?,
+                "swarm.budget_usd" => {
+                    dx_core::swarm::parse_usd(value).map_err(|error| {
+                        ConfigError::Invalid(format!("`{key}`: {error}"))
+                    })?;
+                    value.trim().to_owned()
+                }
+                "warming.interval" | "warming.duration" => {
+                    parse_warming_duration(value)
+                        .map_err(|error| ConfigError::Invalid(format!("`{key}`: {error}")))?;
+                    value.trim().to_owned()
+                }
+                _ => value.to_owned(),
+            };
+            serde_json::to_string(&canonical)
+                .map_err(|error| ConfigError::Invalid(format!("cannot encode `{key}`: {error}")))
+        }
+    }
+}
+
+fn config_lock(path: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, ConfigError> {
+    let lock_path = path.with_extension("lock");
+
+    crate::private_state::lock_exclusive(&lock_path).map_err(|source| ConfigError::Write {
+        path: lock_path,
+        source,
+    })
+}
+
+fn read_optional_config(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        }),
+    }
+}
+
+fn validate_config_text(path: &Path, text: &str) -> Result<(), ConfigError> {
+    parse_layer(path, text, &mut Vec::new()).map(|_| ())
+}
+
+fn write_config(path: &Path, text: &str) -> Result<(), ConfigError> {
+    crate::private_state::publish(path, text.as_bytes()).map_err(|source| ConfigError::Write {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// Edit one scalar setting in a user configuration file while preserving
+/// comments and unrelated text. Returns whether the file changed.
+pub fn set_user_config(path: &Path, key: &str, value: &str) -> Result<bool, ConfigError> {
+    let (section, field) = split_scalar_key(key)?;
+    let literal = scalar_literal(key, value)?;
+    let _lock = config_lock(path)?;
+    let existing = read_optional_config(path)?.unwrap_or_default();
+    validate_config_text(path, &existing)?;
+    let (updated, changed) = edit_document(&existing, section, field, key, Some(&literal))?;
+
+    if changed {
+        validate_config_text(path, &updated)?;
+        write_config(path, &updated)?;
+    }
+
+    Ok(changed)
+}
+
+/// Remove one scalar setting from a user configuration file while preserving
+/// comments and unrelated text. Returns whether the key was present.
+pub fn unset_user_config(path: &Path, key: &str) -> Result<bool, ConfigError> {
+    let (section, field) = split_scalar_key(key)?;
+
+    if !path.exists() {
+        return Ok(false);
+    }
+
+    let _lock = config_lock(path)?;
+    let Some(existing) = read_optional_config(path)? else {
+        return Ok(false);
+    };
+    validate_config_text(path, &existing)?;
+    let (updated, changed) = edit_document(&existing, section, field, key, None)?;
+
+    if changed {
+        validate_config_text(path, &updated)?;
+        write_config(path, &updated)?;
+    }
+
+    Ok(changed)
+}
+
+struct DocumentLine {
+    text: String,
+    ending: String,
+}
+
+fn split_document(content: &str) -> Vec<DocumentLine> {
+    content
+        .split_inclusive('\n')
+        .map(|line| {
+            if let Some(text) = line.strip_suffix("\r\n") {
+                DocumentLine {
+                    text: text.to_owned(),
+                    ending: "\r\n".to_owned(),
+                }
+            } else if let Some(text) = line.strip_suffix('\n') {
+                DocumentLine {
+                    text: text.to_owned(),
+                    ending: "\n".to_owned(),
+                }
+            } else {
+                DocumentLine {
+                    text: line.to_owned(),
+                    ending: String::new(),
+                }
+            }
+        })
+        .collect()
+}
+
+fn join_document(lines: &[DocumentLine]) -> String {
+    let mut out = String::new();
+
+    for line in lines {
+        out.push_str(&line.text);
+        out.push_str(&line.ending);
+    }
+
+    out
+}
+
+#[derive(Default)]
+struct MultilineState {
+    triple: Option<char>,
+    brackets: usize,
+    braces: usize,
+}
+
+impl MultilineState {
+    fn at_rest(&self) -> bool {
+        self.triple.is_none() && self.brackets == 0 && self.braces == 0
+    }
+}
+
+fn scan_multiline(text: &str, state: &mut MultilineState) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+
+    while index < chars.len() {
+        if let Some(quote) = state.triple {
+            if quote == '"' && chars[index] == '\\' {
+                index += 2;
+                continue;
+            }
+            if index + 2 < chars.len()
+                && chars[index] == quote
+                && chars[index + 1] == quote
+                && chars[index + 2] == quote
+            {
+                state.triple = None;
+                index += 3;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+
+        match chars[index] {
+            '#' => break,
+            '"' | '\'' => {
+                let quote = chars[index];
+                if index + 2 < chars.len() && chars[index + 1] == quote && chars[index + 2] == quote
+                {
+                    state.triple = Some(quote);
+                    index += 3;
+                    continue;
+                }
+                index += 1;
+                while index < chars.len() {
+                    if quote == '"' && chars[index] == '\\' {
+                        index += 2;
+                        continue;
+                    }
+                    let current = chars[index];
+                    index += 1;
+                    if current == quote {
+                        break;
+                    }
+                }
+            }
+            '[' => {
+                state.brackets += 1;
+                index += 1;
+            }
+            ']' => {
+                state.brackets = state.brackets.saturating_sub(1);
+                index += 1;
+            }
+            '{' => {
+                state.braces += 1;
+                index += 1;
+            }
+            '}' => {
+                state.braces = state.braces.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+}
+
+fn trailing_comment_suffix(rhs: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment = None;
+
+    for (index, ch) in rhs.char_indices() {
+        if let Some(current) = quote {
+            if current == '"' && escaped {
+                escaped = false;
+                continue;
+            }
+            if current == '"' && ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == current {
+                quote = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '#' => {
+                comment = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(mut start) = comment else {
+        return "";
+    };
+
+    while start > 0 && matches!(rhs.as_bytes()[start - 1], b' ' | b'\t') {
+        start -= 1;
+    }
+
+    &rhs[start..]
+}
+
+fn replace_assignment_line(text: &str, key: &str, literal: &str) -> String {
+    let indent_len = text.len() - text.trim_start().len();
+    let indent = &text[..indent_len];
+    let trimmed = text.trim_start();
+    let Some(eq) = trimmed.find('=') else {
+        return format!("{indent}{key} = {literal}");
+    };
+    let rhs = &trimmed[eq + 1..];
+    let suffix = trailing_comment_suffix(rhs);
+
+    format!("{indent}{key} = {literal}{suffix}")
+}
+
+/// Replace, remove, or append one scalar assignment without rewriting comments.
+fn edit_document(
+    content: &str,
+    section: &str,
+    field: &str,
+    full_key: &str,
+    literal: Option<&str>,
+) -> Result<(String, bool), ConfigError> {
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines = split_document(content);
+    let mut state = MultilineState::default();
+    let mut current_section: Option<String> = None;
+    let mut target_header = None;
+    let mut target_last_content = None;
+    let mut found = None;
+    let mut found_multiline = false;
+    let mut found_key = None;
+
+    for (index, line) in lines.iter().enumerate() {
+        if !state.at_rest() {
+            if current_section.as_deref() == Some(section) && !line.text.trim().is_empty() {
+                target_last_content = Some(index);
+            }
+            scan_multiline(&line.text, &mut state);
+            continue;
+        }
+
+        let trimmed = line.text.trim();
+
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if trimmed.starts_with('#') {
+            if current_section.as_deref() == Some(section) {
+                target_last_content = Some(index);
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            if !trimmed.starts_with("[[")
+                && let Some(end) = trimmed.find(']')
+            {
+                let name = trimmed[1..end].trim().trim_matches('"').to_owned();
+                if name == section {
+                    target_header = Some(index);
+                    target_last_content = Some(index);
+                }
+                current_section = Some(name);
+            } else {
+                current_section = None;
+            }
+            continue;
+        }
+
+        let Some(eq) = trimmed.find('=') else {
+            continue;
+        };
+        let key_part = trimmed[..eq].trim();
+        let in_section = current_section.as_deref() == Some(section);
+        let root_dotted = current_section.is_none() && key_part == full_key;
+
+        if in_section && !key_part.is_empty() {
+            target_last_content = Some(index);
+        }
+
+        if (in_section && key_part == field) || root_dotted {
+            scan_multiline(&trimmed[eq + 1..], &mut state);
+            found = Some(index);
+            found_multiline = !state.at_rest();
+            found_key = Some(key_part.to_owned());
+            break;
+        }
+
+        scan_multiline(&trimmed[eq + 1..], &mut state);
+    }
+
+    if let Some(index) = found {
+        if found_multiline {
+            return Err(ConfigError::Invalid(format!(
+                "existing value for `{full_key}` spans multiple lines; edit the file manually"
+            )));
+        }
+
+        match literal {
+            Some(literal) => {
+                let key = found_key.as_deref().unwrap_or(full_key);
+                let replaced = replace_assignment_line(&lines[index].text, key, literal);
+
+                if replaced == lines[index].text {
+                    return Ok((content.to_owned(), false));
+                }
+                lines[index].text = replaced;
+            }
+            None => {
+                lines.remove(index);
+            }
+        }
+
+        return Ok((join_document(&lines), true));
+    }
+
+    let Some(literal) = literal else {
+        return Ok((content.to_owned(), false));
+    };
+
+    if let Some(header) = target_header {
+        let insert_at = target_last_content.unwrap_or(header) + 1;
+
+        if let Some(previous) = lines.get_mut(insert_at.saturating_sub(1))
+            && previous.ending.is_empty()
+        {
+            previous.ending = newline.to_owned();
+        }
+        lines.insert(
+            insert_at,
+            DocumentLine {
+                text: format!("{field} = {literal}"),
+                ending: newline.to_owned(),
+            },
+        );
+    } else {
+        if let Some(last) = lines.last_mut() {
+            if last.ending.is_empty() {
+                last.ending = newline.to_owned();
+            }
+            if !last.text.trim().is_empty() {
+                lines.push(DocumentLine {
+                    text: String::new(),
+                    ending: newline.to_owned(),
+                });
+            }
+        }
+        lines.push(DocumentLine {
+            text: format!("[{section}]"),
+            ending: newline.to_owned(),
+        });
+        lines.push(DocumentLine {
+            text: format!("{field} = {literal}"),
+            ending: newline.to_owned(),
+        });
+    }
+
+    Ok((join_document(&lines), true))
 }
 
 #[cfg(test)]
@@ -5339,6 +6585,163 @@ mod tests {
                 .compaction
                 .threshold_for(Some("chatgpt"), "unknown-model"),
             Some(100)
+        );
+    }
+
+    #[test]
+    fn user_config_edits_preserve_comments_line_endings_and_other_keys() {
+        let fixture = Fixture::new();
+        let path = fixture.paths().user;
+        let original = "# header\r\n[provider]\r\n# pin comment\r\nmodel = \"openrouter:old/model\" # inline\r\ncatalog_timeout_ms = 1234 # keep\r\n\r\n[agent]\r\nmode = \"plan\" # stay\r\n";
+        fixture.write(&path, original);
+
+        assert!(super::set_user_config(&path, "provider.model", "openrouter:new/model").unwrap());
+        let edited = std::fs::read_to_string(&path).unwrap();
+
+        assert!(edited.contains("# header\r\n"), "{edited:?}");
+        assert!(edited.contains("# pin comment\r\n"), "{edited:?}");
+        assert!(
+            edited.contains("model = \"openrouter:new/model\" # inline\r\n"),
+            "{edited:?}"
+        );
+        assert!(
+            edited.contains("catalog_timeout_ms = 1234 # keep\r\n"),
+            "{edited:?}"
+        );
+        assert!(edited.contains("mode = \"plan\" # stay\r\n"), "{edited:?}");
+
+        assert!(super::unset_user_config(&path, "provider.model").unwrap());
+        let after_unset = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after_unset.contains("openrouter:new/model"),
+            "{after_unset:?}"
+        );
+        assert!(after_unset.contains("# header\r\n"), "{after_unset:?}");
+        assert!(after_unset.contains("# pin comment\r\n"), "{after_unset:?}");
+        assert!(
+            after_unset.contains("catalog_timeout_ms = 1234 # keep\r\n"),
+            "{after_unset:?}"
+        );
+    }
+
+    #[test]
+    fn user_config_edits_reject_invalid_pins_and_unsupported_keys_without_writing() {
+        let fixture = Fixture::new();
+        let path = fixture.paths().user;
+        let original = "[provider]\nmodel = \"openrouter:old/model\"\n";
+        fixture.write(&path, original);
+
+        let error = super::set_user_config(&path, "provider.model", "not-a-pin").unwrap_err();
+        assert!(error.to_string().contains("route:model-id"), "{error}");
+        let error = super::set_user_config(&path, "skills.paths", "value").unwrap_err();
+        assert!(
+            error.to_string().contains("not a supported scalar"),
+            "{error}"
+        );
+        assert!(!super::unset_user_config(&path, "agent.mode").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn user_config_edits_insert_a_section_or_a_key_and_unset_removes_only_that_key() {
+        let fixture = Fixture::new();
+        let path = fixture.paths().user;
+
+        assert!(
+            super::set_user_config(&path, "provider.model", "openrouter:vendor/model").unwrap()
+        );
+        let created = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(created, "[provider]\nmodel = \"openrouter:vendor/model\"\n");
+
+        fixture.write(&path, "[provider]\n# keep\ncatalog_timeout_ms = 10\n");
+        assert!(
+            super::set_user_config(&path, "provider.model", "openrouter:vendor/model").unwrap()
+        );
+        let inserted = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            inserted,
+            "[provider]\n# keep\ncatalog_timeout_ms = 10\nmodel = \"openrouter:vendor/model\"\n"
+        );
+        assert!(super::unset_user_config(&path, "provider.model").unwrap());
+        let removed = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(removed, "[provider]\n# keep\ncatalog_timeout_ms = 10\n");
+        assert!(!super::unset_user_config(&path, "provider.model").unwrap());
+    }
+
+    #[test]
+    fn user_config_edits_support_root_dotted_keys_and_escaped_strings() {
+        let fixture = Fixture::new();
+        let path = fixture.paths().user;
+        fixture.write(&path, "provider.model = \"openrouter:old/model\" # note\n");
+
+        super::set_user_config(&path, "provider.model", "openrouter:new/model").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "provider.model = \"openrouter:new/model\" # note\n");
+
+        super::set_user_config(&path, "agent.system_prompt_extra", "line one\nline two").unwrap();
+        let parsed = super::parse_layer(
+            &path,
+            &std::fs::read_to_string(&path).unwrap(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.agent.system_prompt_extra.as_deref(),
+            Some("line one\nline two")
+        );
+    }
+
+    #[test]
+    fn resolve_with_report_names_the_source_of_each_effective_setting() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        fixture.write(
+            &paths.system[0],
+            "[provider]\ncatalog_timeout_ms = 11\n[ui]\nmouse = true\n",
+        );
+        fixture.write(&paths.user, "[ui]\nmouse = false\n");
+        fixture.write(&paths.project, "[agent]\nmax_steps = 5\n");
+        let snapshot = super::ProjectConfigSnapshot::load(&paths.project).unwrap();
+        let env = EnvSource::Map(BTreeMap::from([
+            ("HOME".to_owned(), fixture.dir.path().display().to_string()),
+            ("DX_MODE".to_owned(), "plan".to_owned()),
+            ("OPENROUTER_API_KEY".to_owned(), "test-key".to_owned()),
+        ]));
+        let (_, report) = super::resolve_with_report(
+            fixture.root(),
+            fixture.root().path,
+            &paths,
+            &CliOverrides {
+                model: Some("openrouter:vendor/model".to_owned()),
+                ..CliOverrides::default()
+            },
+            &env,
+            false,
+            (&snapshot, super::ProjectTrust::Trusted),
+        )
+        .unwrap();
+        let row = |key: &str| {
+            report
+                .settings
+                .iter()
+                .find(|row| row.key == key)
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+
+        assert_eq!(row("provider.model").source, super::ConfigSource::Cli);
+        assert_eq!(row("agent.mode").source, super::ConfigSource::Environment);
+        assert_eq!(
+            row("provider.catalog_timeout_ms").source,
+            super::ConfigSource::System
+        );
+        assert_eq!(row("ui.mouse").source, super::ConfigSource::User);
+        assert_eq!(
+            row("agent.max_steps").source,
+            super::ConfigSource::TrustedProject
+        );
+        assert_eq!(
+            row("shell.notify_on_exit").source,
+            super::ConfigSource::Default
         );
     }
 }

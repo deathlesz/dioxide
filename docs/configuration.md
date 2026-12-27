@@ -53,6 +53,22 @@ A project config asks for trust only when it uses an authority-bearing value (mo
 
 Project instructions come from `AGENTS.md` then `CLAUDE.md` walking from launch directory to root; the first regular file wins. User instructions are `$XDG_CONFIG_HOME/dx/AGENTS.md`. Both are capped at 128 KiB. Skill roots, highest first: `<project>/.dx/skills`, `<project>/.agents/skills`, user `$XDG_CONFIG_HOME/dx/skills`, system `/etc/xdg/dx/skills`, then `skills.paths` in order.
 
+## Managing configuration
+
+These commands work offline. `dx config show` and `dx config validate` use the recorded project trust decision or `--trust-project`; they never prompt.
+
+- `dx config show` prints every effective setting with its value and source: `CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored` (a saved `auth.json` credential or URL), or `default`. Credentials are shown as `<redacted>` with their source. Ignored restricted settings and the trust decision are explained.
+- `dx config path` prints the user configuration file path.
+- `dx config validate` checks the effective configuration. Invalid syntax or values exit 1 with the file named; warnings and restricted settings are reported and the command still exits 0.
+- `dx config init` creates the user configuration with an owner-only template and refuses to overwrite an existing file.
+- `dx config edit` opens the user configuration (creating it if missing) in `$VISUAL`, then `$EDITOR`; an editor failure or non-zero exit fails the command.
+- `dx config set <key> <value>` and `dx config unset <key>` edit scalar settings in the user configuration. They preserve comments, unrelated keys, and line endings, validate the value (including canonical model pins) before writing atomically, and refuse collection or map settings that should be edited by hand. `provider.model` is the onboarding-supported pin; for example:
+
+```sh
+dx config set provider.model openrouter:anthropic/claude-sonnet-4
+dx config unset provider.model
+```
+
 ## `[provider]`
 
 | Key | Type | Default | Notes |

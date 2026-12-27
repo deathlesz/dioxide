@@ -25,11 +25,12 @@ use crate::trust::ProjectTrust;
 use dx_core::question::{Question, QuestionOption, QuestionRequest};
 
 mod cli;
+mod config;
 mod doctor;
 mod login;
 use dx_headless::{exit, swarm_command_guidance, text};
 use dx_session::{
-    AuthSources, SessionId, auth, chatgpt_auth, config, instructions, providers, root, runtime,
+    AuthSources, SessionId, auth, chatgpt_auth, instructions, providers, root, runtime,
     session_rows, skills, state, trust,
 };
 fn main() -> std::process::ExitCode {
@@ -140,6 +141,7 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         Some(Command::Usage(args)) => run_usage(args, paths),
         Some(Command::Skills(args)) => run_skills(&cli, args, paths),
         Some(Command::Trust(args)) => run_trust(args, paths),
+        Some(Command::Config(args)) => config::run(&cli, args, paths),
         Some(Command::Doctor(args)) => doctor::run(&cli, args, paths).await,
     }
 }
