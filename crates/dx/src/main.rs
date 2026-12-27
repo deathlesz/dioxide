@@ -1365,6 +1365,11 @@ fn show_session(args: &SessionsShowArgs, json: bool, paths: &StatePaths) -> i32 
     match export_saved_session(paths, &id, format) {
         Ok(text) => {
             eprintln!("dx: warning: {SENSITIVE_EXPORT_WARNING}");
+            let text = if json {
+                text
+            } else {
+                dx_headless::text::terminal_safe(&text)
+            };
             finish_stdout(&text)
         }
         Err(error) => {

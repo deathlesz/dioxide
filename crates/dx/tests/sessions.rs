@@ -396,6 +396,32 @@ fn sessions_show_and_export_emit_readable_markdown_and_structured_json() {
 }
 
 #[test]
+fn sessions_show_escapes_terminal_control_sequences_in_markdown() {
+    let fixture = Fixture::new();
+    fixture.write_session(
+        "controls",
+        1_700_000_000,
+        &[
+            ("user", "read the file"),
+            ("assistant", "before \u{1b}]0;owned\u{7} after"),
+        ],
+    );
+
+    let show = fixture
+        .command()
+        .args(["sessions", "show", "controls"])
+        .assert()
+        .success();
+    let bytes = &show.get_output().stdout;
+
+    assert!(!bytes.contains(&0x1b), "raw ESC reached stdout");
+    assert!(!bytes.contains(&0x07), "raw BEL reached stdout");
+    let out = stdout(bytes);
+    assert!(out.contains("\\x1B]0;owned\\x07"), "{out}");
+    assert!(out.contains("before") && out.contains("after"), "{out}");
+}
+
+#[test]
 fn sessions_commands_reject_path_traversal_and_symlinked_session_directories() {
     let fixture = Fixture::new();
     let victim = fixture.home.path().join("victim");
