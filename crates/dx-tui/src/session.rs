@@ -240,6 +240,7 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::Cancel
         | TuiCommand::CancelAll
         | TuiCommand::SelectModel(_)
+        | TuiCommand::FinishOnboardingModel(_)
         | TuiCommand::SetReasoningEffort(_)
         | TuiCommand::SetMode(_)
         | TuiCommand::NewSession { .. }
@@ -1199,6 +1200,10 @@ enum CommandOutcome {
     },
     History(Result<Vec<String>, dx_session::runtime::SessionError>),
     Files(Result<Vec<String>, tokio::task::JoinError>),
+    OnboardingModelSelected {
+        selected: bool,
+        message: Option<String>,
+    },
 }
 
 fn dispatch(
@@ -1265,6 +1270,33 @@ fn dispatch(
                         Err(error) => CommandOutcome::Error(session_error_message(&error)),
                     },
                     Err(error) => CommandOutcome::Error(error),
+                }
+            }
+            TuiCommand::FinishOnboardingModel(row) => {
+                match ModelPin::saved(row.provider.as_deref(), Some(&row.id)) {
+                    Ok(pin) => match handle.set_model(pin).await {
+                        Ok(()) => {
+                            let warning = handle
+                                .record_onboarding(
+                                    dx_session::onboarding::OnboardingStatus::Completed,
+                                )
+                                .await
+                                .err()
+                                .map(|error| session_error_message(&error));
+                            CommandOutcome::OnboardingModelSelected {
+                                selected: true,
+                                message: warning,
+                            }
+                        }
+                        Err(error) => CommandOutcome::OnboardingModelSelected {
+                            selected: false,
+                            message: Some(session_error_message(&error)),
+                        },
+                    },
+                    Err(error) => CommandOutcome::OnboardingModelSelected {
+                        selected: false,
+                        message: Some(error),
+                    },
                 }
             }
             TuiCommand::SetReasoningEffort(effort) => {
@@ -1534,6 +1566,14 @@ async fn apply_outcome(outcome: CommandOutcome, context: OutcomeContext<'_>) {
 
     match outcome {
         CommandOutcome::None => {}
+        CommandOutcome::OnboardingModelSelected { selected, message } => {
+            send_display_event(
+                event_tx,
+                control,
+                UiControl::OnboardingModelSelected { selected, message }.into(),
+            )
+            .await;
+        }
         CommandOutcome::Rejected {
             admission,
             epoch,
@@ -2131,6 +2171,7 @@ mod tests {
 
     struct AdapterHarness {
         _temp: tempfile::TempDir,
+        paths: StatePaths,
         handle: Arc<SessionHandle>,
         bridge: crate::TuiBridge,
         adapter: tokio::task::JoinHandle<()>,
@@ -2231,6 +2272,7 @@ mod tests {
         let _ = next_session(&mut bridge).await;
         AdapterHarness {
             _temp: temp,
+            paths,
             handle,
             bridge,
             adapter,
@@ -2276,6 +2318,63 @@ mod tests {
         .await
         .expect("model catalog settles");
         let _ = catalog_rx.borrow_and_update();
+    }
+
+    async fn wait_onboarding_outcome(bridge: &mut crate::TuiBridge) -> (bool, Option<String>) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let UiEvent::Control(UiControl::OnboardingModelSelected { selected, message }) =
+                    bridge.event_rx.recv().await.unwrap()
+                {
+                    return (selected, message);
+                }
+            }
+        })
+        .await
+        .expect("onboarding model outcome arrives")
+    }
+
+    #[tokio::test]
+    async fn finish_onboarding_model_records_completion_only_after_success() {
+        let mut harness = adapter_harness(vec![], None).await;
+        let file = harness.paths.root.join("onboarding.json");
+
+        harness
+            .bridge
+            .command_tx
+            .send(TuiCommand::FinishOnboardingModel(crate::bridge::ModelRow {
+                id: "vendor/model-a".to_owned(),
+                name: None,
+                provider: Some("unknown-route".to_owned()),
+            }))
+            .unwrap();
+        let (selected, message) = wait_onboarding_outcome(&mut harness.bridge).await;
+        assert!(!selected, "an invalid provider selection succeeded");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|message| message.contains("unsupported billing route")),
+            "{message:?}"
+        );
+        assert!(
+            !file.exists(),
+            "a failed model selection recorded onboarding completion"
+        );
+
+        harness
+            .bridge
+            .command_tx
+            .send(TuiCommand::FinishOnboardingModel(crate::bridge::ModelRow {
+                id: "vendor/model-a".to_owned(),
+                name: None,
+                provider: Some("litellm".to_owned()),
+            }))
+            .unwrap();
+        let (selected, message) = wait_onboarding_outcome(&mut harness.bridge).await;
+        assert!(selected, "a valid selection failed: {message:?}");
+        assert!(message.is_none(), "{message:?}");
+        let document = std::fs::read_to_string(&file).expect("completion is recorded");
+        assert!(document.contains("completed"), "{document}");
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use dx_session::onboarding::OnboardingStatus;
 
 use crate::bridge::{TuiCommand, TuiCommandSender};
-use crate::state::{AppState, LoginOrigin, OnboardingStep};
+use crate::state::{AppState, LoginOrigin, OnboardingChoice, OnboardingStep};
 
 use super::modals::{PickerInput, picker_input};
 
@@ -30,6 +30,7 @@ pub(super) fn handle_onboarding_key(
         OnboardingStep::Provider => handle_provider_key(state, key, commands),
         OnboardingStep::Models => handle_models_key(state, key, commands),
         OnboardingStep::ChoosingModel => handle_model_key(state, key, commands),
+        OnboardingStep::SelectingModel => {}
     }
 }
 
@@ -46,16 +47,17 @@ fn handle_provider_key(state: &mut AppState, key: KeyEvent, commands: &TuiComman
             }
         }
         KeyCode::Enter => {
-            let selected = state
+            let choice = state
                 .onboarding
                 .as_ref()
-                .and_then(|onboarding| onboarding.selected_provider());
+                .map(|onboarding| onboarding.selected_choice());
 
-            match selected {
-                Some(provider) => {
+            match choice {
+                Some(OnboardingChoice::Continue) => state.onboarding_continue(),
+                Some(OnboardingChoice::Provider(provider)) => {
                     super::commands::launch_login(state, commands, provider, LoginOrigin::Direct)
                 }
-                None => skip_onboarding(state, commands),
+                Some(OnboardingChoice::Skip) | None => skip_onboarding(state, commands),
             }
         }
         KeyCode::Esc => skip_onboarding(state, commands),
@@ -89,12 +91,15 @@ fn handle_model_key(state: &mut AppState, key: KeyEvent, commands: &TuiCommandSe
                 return;
             };
 
-            if commands.send(TuiCommand::SelectModel(model)).is_ok() {
-                state.close_onboarding();
-                let _ = commands.send(TuiCommand::RecordOnboarding {
-                    status: OnboardingStatus::Completed,
-                });
-                state.set_status("default model selected".to_owned());
+            if commands
+                .send(TuiCommand::FinishOnboardingModel(model))
+                .is_ok()
+            {
+                if let Some(onboarding) = state.onboarding.as_mut() {
+                    onboarding.step = OnboardingStep::SelectingModel;
+                }
+                state.close_picker();
+                state.set_status("saving default model…".to_owned());
             }
         }
         PickerInput::Ignore => {}
@@ -107,6 +112,7 @@ fn skip_onboarding(state: &mut AppState, commands: &TuiCommandSender) {
     let _ = commands.send(TuiCommand::RecordOnboarding {
         status: OnboardingStatus::Skipped,
     });
+    state.push_info("Onboarding skipped — /onboarding reopens.");
     state.set_status("onboarding skipped; run /onboarding to reopen".to_owned());
 }
 
@@ -117,12 +123,12 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::handle_onboarding_key;
-    use crate::bridge::{AuthKind, AuthSnapshot, CatalogSnapshot, ModelRow, TuiCommand};
+    use crate::bridge::{AuthKind, AuthSnapshot, CatalogSnapshot, ModelRow, TuiCommand, UiControl};
     use crate::run::commands::run_command;
     use crate::run::test_support::{press, state, type_text};
     use crate::state::{
         ONBOARDING_PROVIDERS as PROVIDERS, ONBOARDING_SKIP_LABEL as SKIP_LABEL, Onboarding,
-        OnboardingStep,
+        OnboardingChoice, OnboardingStep,
     };
 
     fn auth_for(provider: &str) -> AuthSnapshot {
@@ -289,20 +295,275 @@ mod tests {
             assert_eq!(state.catalog.picker, Some(0));
 
             press(&mut state, &commands, KeyCode::Enter);
-            assert!(state.onboarding.is_none(), "{label}: setup did not finish");
             match received.try_recv() {
-                Ok(TuiCommand::SelectModel(model)) => {
+                Ok(TuiCommand::FinishOnboardingModel(model)) => {
                     assert_eq!(model.provider.as_deref(), Some(route_id));
                 }
-                other => panic!("{label}: expected SelectModel, got {other:?}"),
+                other => panic!("{label}: expected FinishOnboardingModel, got {other:?}"),
             }
-            match received.try_recv() {
-                Ok(TuiCommand::RecordOnboarding { status }) => {
-                    assert_eq!(status, OnboardingStatus::Completed, "{label}");
-                }
-                other => panic!("{label}: expected completed onboarding, got {other:?}"),
-            }
+            assert_eq!(
+                state.onboarding.as_ref().map(|onboarding| onboarding.step),
+                Some(OnboardingStep::SelectingModel),
+                "{label}: setup closed before the runtime accepted the default"
+            );
             assert_eq!(state.catalog.picker, None);
+            state.apply_event(UiControl::OnboardingModelSelected {
+                selected: true,
+                message: None,
+            });
+            assert!(state.onboarding.is_none(), "{label}: setup did not finish");
+            assert!(state.status.contains("default model selected"));
+            assert!(
+                received.try_recv().is_err(),
+                "{label}: completion was sent separately instead of after selection"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_default_selection_keeps_setup_open_and_uncompleted() {
+        let mut state = state();
+        state.header.model.clear();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        state.begin_onboarding();
+        state.set_auth(auth_for(route::OPENROUTER));
+        state.onboarding_authenticated();
+        state.apply_catalog(CatalogSnapshot::Loaded {
+            models: vec![ModelRow {
+                id: "vendor/test-model".to_owned(),
+                name: Some("Test Model".to_owned()),
+                provider: Some(route::OPENROUTER.to_owned()),
+            }],
+        });
+        assert_eq!(state.catalog.picker, Some(0));
+
+        press(&mut state, &commands, KeyCode::Enter);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::FinishOnboardingModel(_))
+        ));
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::SelectingModel)
+        );
+
+        state.apply_event(UiControl::OnboardingModelSelected {
+            selected: false,
+            message: Some("cannot select model: invalid pin".to_owned()),
+        });
+
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::ChoosingModel),
+            "a failed selection closed setup"
+        );
+        assert_eq!(
+            state.catalog.picker,
+            Some(0),
+            "the picker was not restored after a failed selection"
+        );
+        assert!(
+            state.status.contains("could not select default model"),
+            "{}",
+            state.status
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "a failed selection recorded onboarding completion"
+        );
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.onboarding.is_none());
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::RecordOnboarding {
+                status: OnboardingStatus::Skipped
+            })
+        ));
+    }
+
+    #[test]
+    fn authenticated_reopen_continues_to_discovery_and_keeps_provider_choices() {
+        let mut state = state();
+        state.header.model.clear();
+        state.set_auth(auth_for(route::OPENROUTER));
+        state.apply_catalog(CatalogSnapshot::Loaded {
+            models: vec![ModelRow {
+                id: "vendor/test-model".to_owned(),
+                name: Some("Test Model".to_owned()),
+                provider: Some(route::OPENROUTER.to_owned()),
+            }],
+        });
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        run_command(&mut state, &commands, "/onboarding");
+        let onboarding = state.onboarding.as_ref().expect("reopened onboarding");
+        assert!(onboarding.offer_continue);
+        assert_eq!(
+            onboarding.visible_rows()[0].0,
+            "Continue with current sign-in"
+        );
+        assert_eq!(onboarding.selected_choice(), OnboardingChoice::Continue);
+
+        press(&mut state, &commands, KeyCode::Enter);
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::ChoosingModel),
+            "authenticated continue did not reach model discovery"
+        );
+        assert_eq!(state.catalog.picker, Some(0));
+        assert!(state.login.modal.is_none());
+        assert!(
+            received.try_recv().is_err(),
+            "continuing with the saved account requested sign-in again"
+        );
+
+        let mut choice = crate::run::test_support::state();
+        choice.set_auth(auth_for(route::OPENROUTER));
+        let (commands, mut received) = crate::bridge::command_channel();
+        run_command(&mut choice, &commands, "/onboarding");
+        press(&mut choice, &commands, KeyCode::Down);
+        press(&mut choice, &commands, KeyCode::Down);
+        assert_eq!(
+            choice.onboarding.as_ref().map(|o| o.selected_choice()),
+            Some(OnboardingChoice::Provider(route::OPENROUTER))
+        );
+        press(&mut choice, &commands, KeyCode::Enter);
+        assert_eq!(
+            choice
+                .login
+                .modal
+                .as_ref()
+                .and_then(|modal| modal.api_key_provider),
+            Some(route::OPENROUTER),
+            "provider sign-in was no longer reachable after an authenticated reopen"
+        );
+        assert!(received.try_recv().is_err());
+    }
+
+    fn draw_screen(state: &mut crate::state::AppState, width: u16, height: u16) -> String {
+        let mut layout = crate::ui::TranscriptLayout::default();
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+
+        terminal
+            .draw(|frame| crate::ui::render(frame, state, &mut layout))
+            .expect("draw succeeds");
+
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "));
+            }
+            screen.push('\n');
+        }
+        screen
+    }
+
+    fn prose(text: &str) -> String {
+        text.lines()
+            .map(|line| line.trim().trim_start_matches('┃').trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn onboarding_renders_compact_labels_and_hints_at_50x18_and_80x24() {
+        for (width, height) in [(50, 18), (80, 24)] {
+            let mut state = state();
+            state.begin_onboarding();
+            let (commands, _received) = crate::bridge::command_channel();
+            let screen = draw_screen(&mut state, width, height);
+
+            for needle in [
+                "Set up dx",
+                "ChatGPT",
+                "OpenRouter",
+                "OpenCode Go",
+                "LiteLLM",
+                "Skip for now",
+                "Enter select",
+                "Esc skip",
+                "Reopen later: /onboarding",
+            ] {
+                assert!(
+                    screen.contains(needle),
+                    "{width}x{height} onboarding lost {needle}:\n{screen}"
+                );
+            }
+
+            for _ in 0..PROVIDERS.len() {
+                press(&mut state, &commands, KeyCode::Down);
+            }
+            let screen = draw_screen(&mut state, width, height);
+            assert!(
+                prose(&screen).contains("Continue without signing in; reopen with /onboarding"),
+                "{width}x{height} skip description was clipped:\n{screen}"
+            );
+
+            press(&mut state, &commands, KeyCode::Esc);
+            let screen = draw_screen(&mut state, width, height);
+            assert!(
+                prose(&screen).contains("Onboarding skipped — /onboarding reopens."),
+                "{width}x{height} post-skip reopening hint was hidden:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_renders_authenticated_continue_and_discovery_hints_at_both_sizes() {
+        for (width, height) in [(50, 18), (80, 24)] {
+            let mut state = state();
+            state.set_auth(auth_for(route::OPENROUTER));
+            state.begin_onboarding();
+            let screen = draw_screen(&mut state, width, height);
+            for needle in [
+                "Continue with current sign-in",
+                "ChatGPT",
+                "OpenRouter",
+                "OpenCode Go",
+                "LiteLLM",
+                "Skip for now",
+                "Enter select",
+                "Esc skip",
+                "Reopen later: /onboarding",
+            ] {
+                assert!(
+                    screen.contains(needle),
+                    "{width}x{height} authenticated setup lost {needle}:\n{screen}"
+                );
+            }
+            assert!(
+                prose(&screen).contains("Use the saved account and discover models"),
+                "{width}x{height} continue description was clipped:\n{screen}"
+            );
+
+            let mut failed = crate::run::test_support::state();
+            failed.begin_onboarding();
+            failed.set_auth(auth_for(route::OPENROUTER));
+            failed.onboarding_authenticated();
+            failed.apply_catalog(CatalogSnapshot::Failed {
+                message: "provider offline while reading a long model catalog ".repeat(12),
+            });
+            let screen = draw_screen(&mut failed, width, height);
+            let description = prose(&screen);
+            assert!(
+                description.contains("Model discovery failed"),
+                "{width}x{height} discovery failure missing:\n{screen}"
+            );
+            assert!(
+                description.contains("Enter or Esc skip · /onboarding reopens"),
+                "{width}x{height} discovery hint was clipped:\n{screen}"
+            );
+            assert!(
+                description.contains('…'),
+                "{width}x{height} long warning was not capped:\n{screen}"
+            );
         }
     }
 

@@ -9258,7 +9258,7 @@ async fn onboarding_litellm_sign_in_discovers_models_and_proceeds_to_composer() 
         "the saved credential is not owner-only"
     );
     assert!(
-        !session.text().contains("Set up dx"),
+        session.wait_for_gone("Set up dx", timeout),
         "onboarding stayed open after model selection: {:?}",
         session.text()
     );
@@ -9369,4 +9369,79 @@ async fn non_interactive_launch_does_not_create_onboarding_state() {
             .exists(),
         "a non-interactive launch recorded onboarding state"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onboarding_authenticated_skip_reopen_reaches_models_without_reauthentication() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("REOPENED-ANSWER"))]).await;
+    let fixture = TuiFixture::with_config(&server, "");
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start_command(fixture.command_without_key());
+
+    assert!(session.wait_for_visible("Set up dx", timeout));
+    session.send(b"\x1b[B\x1b[B\x1b[B\r");
+    assert!(session.wait_for_visible("Gateway URL", timeout));
+    session.send(b"\r");
+    assert!(session.wait_for_visible("API key", timeout));
+    session.send(b"reopen-litellm-secret\r");
+    assert!(
+        session.wait_for_visible("vendor/test-model", timeout),
+        "authenticated setup never discovered models: {:?}",
+        session.screen
+    );
+
+    // Skip at the model picker, leaving a saved credential but no default.
+    session.send(b"\x1b");
+    assert!(session.wait_for_gone("Model", timeout));
+    let onboarding = fixture.home.path().join("state/dx/onboarding.json");
+    wait_for_file_contains(&onboarding, "skipped").await;
+    assert!(
+        session.wait_for_visible("/onboarding reopens", timeout),
+        "the post-skip reopening hint was not visible: {:?}",
+        session.screen
+    );
+
+    session.send(b"\r"); // ensure no stray state from the picker
+    session.send(b"\x15"); // clear whatever entered the composer
+    session.send(b"/onboarding\r");
+    assert!(
+        session.wait_for_visible("Continue with current sign-in", timeout),
+        "reopening did not offer the authenticated continue row: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("OpenRouter", timeout)
+            && session.wait_for_visible("Skip for now", timeout),
+        "reopening lost provider choices: {:?}",
+        session.screen
+    );
+
+    // The default row continues with the saved credential, without reauth.
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("vendor/test-model", timeout),
+        "continuing with the saved account did not reach model discovery: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.visible.contains("Gateway URL") && !session.visible.contains("API key"),
+        "model discovery asked for credentials again: {:?}",
+        session.visible
+    );
+    session.send(b"\r");
+    assert!(session.wait_for_gone("Model", timeout));
+    assert!(session.wait_for_visible("vendor/test-model", timeout));
+    wait_for_file_contains(&onboarding, "completed").await;
+    let remembered = fixture.home.path().join("state/dx/last_model.json");
+    wait_for_file_contains(&remembered, "litellm:vendor/test-model").await;
+
+    session.send(b"hello after reopen\r");
+    assert!(
+        session.wait_for("REOPENED-ANSWER", timeout),
+        "the composer did not run after authenticated reopen: {:?}",
+        session.screen
+    );
+    assert_eq!(server.requests().len(), 1, "{:?}", server.requests());
+    assert!(!session.screen.contains("reopen-litellm-secret"));
+    assert!(session.quit().0);
 }

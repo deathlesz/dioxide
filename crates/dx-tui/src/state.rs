@@ -50,7 +50,7 @@ pub use mention::{
     ComposerRoute, PromptRoute, SkillTarget, route_composer, route_prompt, skill_target,
 };
 pub use onboarding::{
-    Onboarding, OnboardingStep, PROVIDERS as ONBOARDING_PROVIDERS,
+    Onboarding, OnboardingChoice, OnboardingStep, PROVIDERS as ONBOARDING_PROVIDERS,
     SKIP_DESCRIPTION as ONBOARDING_SKIP_DESCRIPTION, SKIP_LABEL as ONBOARDING_SKIP_LABEL,
 };
 pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
@@ -1420,6 +1420,9 @@ impl AppState {
                     posts,
                     integration_branch,
                 );
+            }
+            UiControl::OnboardingModelSelected { selected, message } => {
+                self.apply_onboarding_model_result(selected, message);
             }
         }
     }

@@ -90,6 +90,9 @@ pub enum TuiCommand {
     /// Apply a model from the merged catalog. The chosen provider travels with
     /// the id because the same id can exist in both catalogs.
     SelectModel(ModelRow),
+    /// Apply the model chosen during guided setup and record completion only
+    /// after the runtime accepts it.
+    FinishOnboardingModel(ModelRow),
     SetReasoningEffort(ReasoningEffort),
     SetMode(Mode),
     /// Attach an image from a path or clipboard bytes.
@@ -753,6 +756,15 @@ pub enum UiControl {
         request_generation: u64,
         scope: dx_core::metrics::UsageScope,
         result: Result<Box<dx_core::metrics::UsageSnapshotV1>, String>,
+    },
+    /// The outcome of applying the model chosen in guided setup.
+    ///
+    /// `selected` reports whether the runtime accepted the default; `message`
+    /// carries a failure reason, or a persistence warning when the selection
+    /// succeeded but completion could not be saved.
+    OnboardingModelSelected {
+        selected: bool,
+        message: Option<String>,
     },
 }
 

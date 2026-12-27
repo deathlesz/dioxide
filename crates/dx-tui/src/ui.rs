@@ -375,34 +375,40 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
 
     if !menu_open && state.login.modal.is_none() {
         match state.onboarding.as_ref().map(|onboarding| onboarding.step) {
-            Some(crate::state::OnboardingStep::Provider)
-            | Some(crate::state::OnboardingStep::Models) => render_onboarding(frame, area, state),
+            Some(
+                crate::state::OnboardingStep::Provider
+                | crate::state::OnboardingStep::Models
+                | crate::state::OnboardingStep::SelectingModel,
+            ) => render_onboarding(frame, area, state),
             _ => {}
         }
     }
 }
 
 /// Draw the guided first-run setup over the dashboard.
+///
+/// Labels stay compact so every row fits a narrow terminal, while the selected
+/// row's description and the reopening hints wrap inside the panel.
 fn render_onboarding(frame: &mut Frame, area: Rect, state: &AppState) {
     let Some(onboarding) = state.onboarding.as_ref() else {
         return;
     };
     let theme = &state.theme;
     let dim = Style::default().fg(theme.dim);
-    let width = area.width.saturating_sub(4).clamp(36, 72);
+    let width = area.width.saturating_sub(4).clamp(36, 72).min(area.width);
     let inner_width = floating_content_width(width);
     let mut lines = Vec::new();
 
     match onboarding.step {
         crate::state::OnboardingStep::Provider => {
-            lines.push(Line::styled(
-                "Welcome to dx. Choose a provider to sign in.",
+            lines.extend(wrapped_line(
+                "Choose a provider to sign in.",
+                inner_width,
                 dim,
             ));
             lines.push(Line::default());
-            for (index, (_, label, description)) in
-                crate::state::ONBOARDING_PROVIDERS.iter().enumerate()
-            {
+            let rows = onboarding.visible_rows();
+            for (index, (label, _)) in rows.iter().enumerate() {
                 let chosen = index == onboarding.selected;
                 let marker = if chosen { "→ " } else { "  " };
                 let marker_style = if chosen {
@@ -422,66 +428,91 @@ fn render_onboarding(frame: &mut Frame, area: Rect, state: &AppState) {
                 lines.push(Line::from(vec![
                     Span::styled(marker, marker_style),
                     Span::styled(*label, label_style),
-                    Span::styled(format!(" — {description}"), dim),
                 ]));
             }
-            let chosen = onboarding.selected == crate::state::ONBOARDING_PROVIDERS.len();
-            let marker = if chosen { "→ " } else { "  " };
-            let marker_style = if chosen {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                dim
-            };
-            let label_style = if chosen {
-                Style::default()
-                    .fg(theme.accent)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(marker, marker_style),
-                Span::styled(crate::state::ONBOARDING_SKIP_LABEL, label_style),
-                Span::styled(
-                    format!(" — {}", crate::state::ONBOARDING_SKIP_DESCRIPTION),
+            if let Some((label, description)) = rows.get(onboarding.selected) {
+                lines.push(Line::default());
+                lines.extend(wrapped_line(
+                    &format!("{label}: {description}"),
+                    inner_width,
                     dim,
-                ),
-            ]));
+                ));
+            }
             lines.push(Line::default());
-            lines.push(Line::styled("↑/↓ move · enter select · esc skip", dim));
+            lines.extend(wrapped_line(
+                "↑/↓ move · Enter select · Esc skip",
+                inner_width,
+                dim,
+            ));
+            lines.extend(wrapped_line("Reopen later: /onboarding", inner_width, dim));
         }
         crate::state::OnboardingStep::Models => {
             lines.push(Line::styled("Signed in to dx.", dim));
             lines.push(Line::default());
-            if state.catalog_pending() {
-                lines.push(Line::styled("Discovering available models…", dim));
+            let hint = if state.catalog_pending() {
+                lines.extend(wrapped_line(
+                    "Discovering available models…",
+                    inner_width,
+                    Style::default().fg(theme.fg),
+                ));
+                "Esc skip · /onboarding reopens"
             } else if let Some(warning) = &state.catalog.warning {
                 lines.push(Line::styled(
                     "Model discovery failed:",
                     Style::default().fg(theme.error),
                 ));
-                lines.extend(
-                    wrap_words(warning, inner_width)
-                        .into_iter()
-                        .map(|line| Line::styled(line, Style::default().fg(theme.error))),
-                );
-            } else {
-                lines.push(Line::styled(
-                    "No models were discovered for this account.",
+                lines.extend(capped_wrap(
+                    warning,
+                    inner_width,
+                    5,
                     Style::default().fg(theme.error),
                 ));
-            }
+                "Enter or Esc skip · /onboarding reopens"
+            } else {
+                lines.extend(wrapped_line(
+                    "No models were discovered for this account.",
+                    inner_width,
+                    Style::default().fg(theme.error),
+                ));
+                "Enter or Esc skip · /onboarding reopens"
+            };
             lines.push(Line::default());
-            lines.push(Line::styled("esc skip", dim));
+            lines.extend(wrapped_line(hint, inner_width, dim));
         }
         crate::state::OnboardingStep::ChoosingModel => {}
+        crate::state::OnboardingStep::SelectingModel => {
+            lines.extend(wrapped_line(
+                "Saving default model…",
+                inner_width,
+                Style::default().fg(theme.fg),
+            ));
+        }
     }
 
     let popup = centered(area, width, floating_height(lines.len() + 1));
     let body = floating_panel(frame, popup, theme, "Set up dx");
     frame.render_widget(Paragraph::new(lines), body);
+}
+
+fn wrapped_line(text: &str, width: usize, style: Style) -> Vec<Line<'static>> {
+    wrap_words(text, width)
+        .into_iter()
+        .map(|line| Line::styled(line, style))
+        .collect()
+}
+
+fn capped_wrap(text: &str, width: usize, max_lines: usize, style: Style) -> Vec<Line<'static>> {
+    let mut lines = wrap_words(text, width);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines.max(1));
+        if let Some(last) = lines.last_mut() {
+            last.push('…');
+        }
+    }
+    lines
+        .into_iter()
+        .map(|line| Line::styled(line, style))
+        .collect()
 }
 
 /// The context window of the conversation on screen.
