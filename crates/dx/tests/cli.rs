@@ -173,6 +173,21 @@ fn completions_generate_bash_zsh_and_fish_scripts() {
     assert!(!sessions_line.contains("--mode"), "{sessions_line}");
     assert!(!sessions_line.contains("--resume"), "{sessions_line}");
 
+    assert!(
+        bash.contains("dx,acp)"),
+        "acp subcommand missing in:\n{bash}"
+    );
+    let acp_line = bash
+        .lines()
+        .skip_while(|line| line.trim() != "dx__subcmd__acp)")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing acp completion block in:\n{bash}"));
+    for flag in ["--config", "--log", "--mode", "--model", "--trust-project"] {
+        assert!(acp_line.contains(flag), "{acp_line}");
+    }
+    assert!(!acp_line.contains("--resume"), "{acp_line}");
+    assert!(!acp_line.contains("--continue"), "{acp_line}");
+
     let singular = fixture.run(&["completion", "bash"]);
     assert!(singular.status.success(), "{}", stderr(&singular));
     assert_eq!(
@@ -369,6 +384,11 @@ fn subcommand_help_only_advertises_applicable_global_options() {
                 "--trust-project",
             ],
             &[],
+        ),
+        (
+            &["acp", "--help"],
+            &["--config", "--log", "--mode", "--model", "--trust-project"],
+            &["--resume", "--continue"],
         ),
         (
             &["run", "--help"],

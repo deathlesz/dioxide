@@ -55,6 +55,7 @@ fn main() -> std::process::ExitCode {
     let started = std::time::Instant::now();
     let interface = match &cli.command {
         None => "tui",
+        Some(Command::Acp) => "acp",
         Some(Command::Run(_)) => "headless",
         _ => "cli",
     };
@@ -103,6 +104,7 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
 
     match &cli.command {
         None => run_tui(&cli, paths).await,
+        Some(Command::Acp) => run_acp(&cli, paths).await,
         Some(Command::Run(args)) => run_headless(&cli, args, paths).await,
         Some(Command::Models(args)) => run_models(&cli, args, paths).await,
         Some(Command::Login {
@@ -732,6 +734,25 @@ fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<Ap
         },
         litellm_url_source,
     })
+}
+
+async fn run_acp(cli: &Cli, paths: &StatePaths) -> i32 {
+    let options = dx_acp::AcpOptions {
+        paths: paths.clone(),
+        config: cli.config.clone(),
+        model: cli.model.clone(),
+        mode: cli.mode.map(Into::into),
+        trust_project: cli.trust_project,
+    };
+
+    match dx_acp::run(options).await {
+        Ok(()) => exit::SUCCESS,
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            exit::FAILURE
+        }
+    }
 }
 
 async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {

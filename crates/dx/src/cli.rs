@@ -63,6 +63,9 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Serve the Agent Client Protocol over stdin/stdout for editors.
+    Acp,
+
     /// Run one prompt without the full-screen interface.
     Run(RunArgs),
 
@@ -404,7 +407,7 @@ fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
         [] | ["run"] => ALL_GLOBALS,
         ["models"] | ["login"] | ["skills", ..] => CONFIG_LOG_TRUST,
         ["logout", ..] => CONFIG_LOG,
-        ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
+        ["acp"] | ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
         ["doctor", ..] => CONFIG_LOG_MODEL_TRUST,
         _ => LOG_GLOBAL,
     }
@@ -568,6 +571,34 @@ mod tests {
         let cli = Cli::try_parse_from(["dx"]).expect("parses");
 
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn acp_subcommand_accepts_its_global_options() {
+        let cli = Cli::try_parse_from([
+            "dx",
+            "acp",
+            "--config",
+            "config.toml",
+            "--log",
+            "off",
+            "--mode",
+            "plan",
+            "--model",
+            "litellm:vendor/model",
+            "--trust-project",
+        ])
+        .expect("parses");
+
+        assert!(matches!(cli.command, Some(Command::Acp)));
+        assert_eq!(
+            cli.config.as_deref(),
+            Some(std::path::Path::new("config.toml"))
+        );
+        assert_eq!(cli.log.as_deref(), Some("off"));
+        assert_eq!(cli.mode, Some(super::ModeArg::Plan));
+        assert_eq!(cli.model.as_deref(), Some("litellm:vendor/model"));
+        assert!(cli.trust_project);
     }
 
     #[test]
