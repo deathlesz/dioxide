@@ -1334,7 +1334,7 @@ struct LoadedConfig {
 }
 
 /// Resolve every existing configuration layer, lowest priority first.
-fn load(
+fn load<const REPORT: bool>(
     paths: &ConfigPaths,
     snapshot: &ProjectConfigSnapshot,
     project: ProjectTrust,
@@ -1381,7 +1381,9 @@ fn load(
             restrict_untrusted_layer(&mut parsed, &merged, kind, &path, &mut warnings);
         }
 
-        record_layer_sources(&parsed, layer_source(kind, project), &mut setting_sources);
+        if REPORT {
+            record_layer_sources(&parsed, layer_source(kind, project), &mut setting_sources);
+        }
         merged = merged.merge(parsed, may_grant_authority);
         sources.push(path);
 
@@ -1418,48 +1420,57 @@ fn record_layer_sources(
     let put = |sources: &mut BTreeMap<String, ConfigSource>, key: &str| {
         sources.insert(key.to_owned(), source);
     };
+    macro_rules! record_options {
+        ($($($field:ident).+),+ $(,)?) => {
+            $(if config.$($field).+.is_some() {
+                put(sources, stringify!($($field).+));
+            })+
+        };
+    }
+    record_options!(
+        provider.model,
+        provider.litellm_base_url,
+        provider.catalog_timeout_ms,
+        network.proxy,
+        agent.max_steps,
+        agent.max_output_tokens,
+        agent.context_limit,
+        agent.context_limit_fallback,
+        agent.mode,
+        agent.reasoning_effort,
+        agent.system_prompt_extra,
+        agent.compaction.threshold_percent,
+        shell.default_timeout_ms,
+        shell.max_output_bytes,
+        shell.deny_env,
+        shell.notify_on_exit,
+        ui.max_image_encoded_bytes,
+        ui.mouse,
+        ui.show_reasoning,
+        ui.notifications,
+        ui.notify_command,
+        agents.enabled,
+        agents.max_depth,
+        agents.max_concurrent,
+        agents.max_spawns_per_turn,
+        agents.worktree_root,
+        agents.shared_target_dir,
+        agents.wake_on_finish,
+        tools.lazy_mcp,
+        tools.codemode_timeout_ms,
+        swarm.budget_usd,
+        warming.enabled,
+        warming.interval,
+        warming.duration,
+        warming.prompt,
+        mcp.startup_timeout_ms,
+    );
 
-    if config.provider.model.is_some() {
-        put(sources, "provider.model");
-    }
-    if config.provider.litellm_base_url.is_some() {
-        put(sources, "provider.litellm_base_url");
-    }
-    if config.provider.catalog_timeout_ms.is_some() {
-        put(sources, "provider.catalog_timeout_ms");
-    }
-    if config.network.proxy.is_some() {
-        put(sources, "network.proxy");
-    }
-    if config.agent.max_steps.is_some() {
-        put(sources, "agent.max_steps");
-    }
-    if config.agent.max_output_tokens.is_some() {
-        put(sources, "agent.max_output_tokens");
-    }
-    if config.agent.context_limit.is_some() {
-        put(sources, "agent.context_limit");
-    }
-    if config.agent.context_limit_fallback.is_some() {
-        put(sources, "agent.context_limit_fallback");
-    }
-    if config.agent.mode.is_some() {
-        put(sources, "agent.mode");
-    }
-    if config.agent.reasoning_effort.is_some() {
-        put(sources, "agent.reasoning_effort");
-    }
-    if config.agent.system_prompt_extra.is_some() {
-        put(sources, "agent.system_prompt_extra");
-    }
     if !config.agent.models.is_empty() {
         put(sources, "agent.models");
         for name in config.agent.models.keys() {
             sources.insert(format!("agent.models.{name}"), source);
         }
-    }
-    if config.agent.compaction.threshold_percent.is_some() {
-        put(sources, "agent.compaction.threshold_percent");
     }
     if !config.agent.compaction.models.is_empty() {
         put(sources, "agent.compaction.models");
@@ -1467,56 +1478,8 @@ fn record_layer_sources(
             sources.insert(format!("agent.compaction.models.{pin}"), source);
         }
     }
-    if config.shell.default_timeout_ms.is_some() {
-        put(sources, "shell.default_timeout_ms");
-    }
-    if config.shell.max_output_bytes.is_some() {
-        put(sources, "shell.max_output_bytes");
-    }
-    if config.shell.deny_env.is_some() {
-        put(sources, "shell.deny_env");
-    }
-    if config.shell.notify_on_exit.is_some() {
-        put(sources, "shell.notify_on_exit");
-    }
-    if config.ui.max_image_encoded_bytes.is_some() {
-        put(sources, "ui.max_image_encoded_bytes");
-    }
-    if config.ui.mouse.is_some() {
-        put(sources, "ui.mouse");
-    }
-    if config.ui.show_reasoning.is_some() {
-        put(sources, "ui.show_reasoning");
-    }
-    if config.ui.notifications.is_some() {
-        put(sources, "ui.notifications");
-    }
-    if config.ui.notify_command.is_some() {
-        put(sources, "ui.notify_command");
-    }
     if !config.skills.paths.is_empty() {
         put(sources, "skills.paths");
-    }
-    if config.agents.enabled.is_some() {
-        put(sources, "agents.enabled");
-    }
-    if config.agents.max_depth.is_some() {
-        put(sources, "agents.max_depth");
-    }
-    if config.agents.max_concurrent.is_some() {
-        put(sources, "agents.max_concurrent");
-    }
-    if config.agents.max_spawns_per_turn.is_some() {
-        put(sources, "agents.max_spawns_per_turn");
-    }
-    if config.agents.worktree_root.is_some() {
-        put(sources, "agents.worktree_root");
-    }
-    if config.agents.shared_target_dir.is_some() {
-        put(sources, "agents.shared_target_dir");
-    }
-    if config.agents.wake_on_finish.is_some() {
-        put(sources, "agents.wake_on_finish");
     }
     if !config.agents.roles.is_empty() {
         put(sources, "agents.roles");
@@ -1526,30 +1489,6 @@ fn record_layer_sources(
     }
     if !config.tools.disabled.is_empty() {
         put(sources, "tools.disabled");
-    }
-    if config.tools.lazy_mcp.is_some() {
-        put(sources, "tools.lazy_mcp");
-    }
-    if config.tools.codemode_timeout_ms.is_some() {
-        put(sources, "tools.codemode_timeout_ms");
-    }
-    if config.swarm.budget_usd.is_some() {
-        put(sources, "swarm.budget_usd");
-    }
-    if config.warming.enabled.is_some() {
-        put(sources, "warming.enabled");
-    }
-    if config.warming.interval.is_some() {
-        put(sources, "warming.interval");
-    }
-    if config.warming.duration.is_some() {
-        put(sources, "warming.duration");
-    }
-    if config.warming.prompt.is_some() {
-        put(sources, "warming.prompt");
-    }
-    if config.mcp.startup_timeout_ms.is_some() {
-        put(sources, "mcp.startup_timeout_ms");
     }
     if !config.mcp.servers.is_empty() {
         put(sources, "mcp.servers");
@@ -2023,22 +1962,12 @@ fn parse_layer(
         });
     }
 
+    static SECTIONS: std::sync::LazyLock<toml::Value> = std::sync::LazyLock::new(|| {
+        toml::Value::try_from(FileConfig::default()).expect("default sections serialize")
+    });
     if let Some(table) = value.as_table() {
         for key in table.keys() {
-            if !matches!(
-                key.as_str(),
-                "provider"
-                    | "network"
-                    | "agent"
-                    | "shell"
-                    | "ui"
-                    | "skills"
-                    | "agents"
-                    | "tools"
-                    | "swarm"
-                    | "warming"
-                    | "mcp"
-            ) {
+            if SECTIONS.get(key).is_none() {
                 warnings.push(format!(
                     "unknown configuration section `{key}` in {}",
                     path.display()
@@ -2063,7 +1992,7 @@ pub fn resolve(
     require_model: bool,
     (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
 ) -> Result<Settings, ConfigError> {
-    resolve_with_report(
+    resolve_inner::<false>(
         root,
         launch_dir,
         paths,
@@ -2085,13 +2014,33 @@ pub fn resolve_with_report(
     require_model: bool,
     (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
 ) -> Result<(Settings, ConfigReport), ConfigError> {
+    resolve_inner::<true>(
+        root,
+        launch_dir,
+        paths,
+        cli,
+        env,
+        require_model,
+        (snapshot, project),
+    )
+}
+
+fn resolve_inner<const REPORT: bool>(
+    root: RootInfo,
+    launch_dir: PathBuf,
+    paths: &ConfigPaths,
+    cli: &CliOverrides,
+    env: &EnvSource,
+    require_model: bool,
+    (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
+) -> Result<(Settings, ConfigReport), ConfigError> {
     let project_root = root.path.clone();
     let LoadedConfig {
         mut merged,
         sources: config_sources,
         mut warnings,
         mut setting_sources,
-    } = load(paths, snapshot, project)?;
+    } = load::<REPORT>(paths, snapshot, project)?;
 
     merged.apply_env(env)?;
     if env.get("DX_MODEL").is_some() {
@@ -2222,7 +2171,11 @@ pub fn resolve_with_report(
         ));
     }
 
-    let configured_skill_paths = merged.skills.paths.clone();
+    let configured_skill_paths = if REPORT {
+        merged.skills.paths.clone()
+    } else {
+        Vec::new()
+    };
     let skill_roots = skill_roots(paths, &project_root, &merged.skills.paths);
     let mut agents = resolve_agents(merged.agents, &mut warnings)?;
     let swarm = resolve_swarm(merged.swarm)?;
@@ -2317,14 +2270,18 @@ pub fn resolve_with_report(
         warnings: std::mem::take(&mut warnings),
     };
 
-    let report = ConfigReport {
-        settings: build_setting_rows(
-            &settings,
-            &setting_sources,
-            &proxy_value,
-            &configured_skill_paths,
-        ),
-        warnings: settings.warnings.clone(),
+    let report = if REPORT {
+        ConfigReport {
+            settings: build_setting_rows(
+                &settings,
+                &setting_sources,
+                &proxy_value,
+                &configured_skill_paths,
+            ),
+            warnings: settings.warnings.clone(),
+        }
+    } else {
+        ConfigReport::default()
     };
 
     if require_model {
