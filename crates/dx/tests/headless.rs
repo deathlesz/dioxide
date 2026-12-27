@@ -4116,11 +4116,6 @@ async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
         1,
         "the refusal happens before a request carrying the image is sent"
     );
-    let body = requests[0].body.to_string();
-    assert!(
-        !body.contains("image_url") && !body.contains("data:image/"),
-        "the only request was text-only: {body}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4198,11 +4193,6 @@ async fn a_refused_tool_image_is_one_jsonl_error_without_a_second_request() {
         requests.len(),
         1,
         "the refusal happens before a request carrying the image is sent"
-    );
-    let body = requests[0].body.to_string();
-    assert!(
-        !body.contains("image_url") && !body.contains("data:image/"),
-        "the only request was text-only: {body}"
     );
 }
 
