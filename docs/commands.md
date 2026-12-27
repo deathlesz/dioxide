@@ -10,15 +10,15 @@ Global options may appear before or after a subcommand. Subcommand help and gene
 
 | Option | Effect | Shown on |
 | --- | --- | --- |
-| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `models`, `skills`, `login`, `logout`, `config show`, `config validate`, `doctor` |
-| `--log <LEVEL>`/`DX_LOG` | Diagnostics level (`error`, `warn`, `info`, `debug`, `trace`) | Every command and the TUI (TUI writes to `$XDG_STATE_HOME/dx/logs/dx.log`) |
+| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `acp`, `models`, `skills`, `login`, `logout`, `config show`, `config validate`, `doctor` |
+| `--log <LEVEL>`/`DX_LOG` | Diagnostics level (`error`, `warn`, `info`, `debug`, `trace`) | Every command (including `acp`) and the TUI (TUI writes to `$XDG_STATE_HOME/dx/logs/dx.log`) |
 | `--resume <ID>` | Resume an existing session by id | TUI, `run` |
 | `--continue` | Resume the most recent saved session for this project; conflicts with `--resume` | TUI, `run` |
-| `--mode coding\|plan` | Request a mode; only explicit input switches mode | TUI, `run`, `config show`, `config validate` |
-| `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `config show`, `config validate`, `doctor` |
-| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
+| `--mode coding\|plan` | Request a mode; only explicit input switches mode | TUI, `run`, `acp`, `config show`, `config validate` |
+| `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `acp`, `config show`, `config validate`, `doctor` |
+| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `acp`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 
-`login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--config` and `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
+`acp` shows `--config`, `--log`, `--mode`, `--model`, and `--trust-project` (not `--resume` or `--continue`). `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--config` and `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
 
 Scoping affects help and completion output only: global flags remain accepted at runtime for compatibility and are ignored by commands they do not affect.
 
@@ -28,6 +28,7 @@ Scoping affects help and completion output only: global flags remain accepted at
 | --- | --- |
 | `dx` | Full-screen TUI; requires stdin and stdout terminals. First launch on an unconfigured install opens guided setup. |
 | `dx run [OPTIONS] [PROMPT]` | Headless single-prompt run; see [Headless runs](#headless-runs). |
+| `dx acp` | Native Agent Client Protocol frontend over stdin/stdout for editors; see [ACP](acp.md). |
 | `dx models [--json]` | List models available to the configured account. Contacts the provider/catalog endpoints. |
 | `dx login <route> [--url URL]` | Sign in to `chatgpt`, `openrouter`, `opencode-go`, or `litellm`. `--url` is LiteLLM-only. See [Authentication](authentication.md). |
 | `dx logout <route>` | Remove that route's saved credential (and LiteLLM gateway URL). Local only. |
@@ -120,6 +121,10 @@ Options: `--format text|json` (default `text`), `--max-steps N`, `--attach PATH`
 | 129 / 130 / 143 | Terminated by `SIGHUP` / `SIGINT` / `SIGTERM` |
 
 Noninteractive tracing diagnostics default to `error`, so normal stderr stays quiet; use `--log warn`/`--log debug` or `DX_LOG` for tracing diagnostics. Startup configuration, trust, instruction, and skill warnings are still printed directly as `dx: warning: ...`; the TUI also warns when the planning sandbox is unavailable. ANSI formatting is enabled on a terminal stderr only (and disabled by `NO_COLOR`); redirected stderr is plain text. The TUI writes full-screen logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard.
+
+## ACP frontend
+
+`dx acp` serves the Agent Client Protocol over stdin/stdout for editor clients. stdout carries only ACP JSON-RPC; diagnostics and warnings go to stderr. Sessions are ordinary dx sessions (journals, configuration, trust, tools, and policy through `dx-session`); their lifecycle is negotiated over ACP (`session/new`, `session/load` in v1, `session/resume`, `session/list`, `session/close`), so `--resume`/`--continue` are not used. Applicable global options are `--config`, `--log`, `--mode`, `--model`, and `--trust-project`. ACP v1 and experimental v2 are negotiated through the official SDK router; see [ACP](acp.md) for capabilities, limits, editor setup, trust, and troubleshooting.
 
 ## Shell completions
 

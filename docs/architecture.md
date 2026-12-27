@@ -7,7 +7,8 @@
 ```text
 dx (binary, CLI, wiring)
 ├── dx-tui        full-screen terminal frontend
-└── dx-headless   noninteractive `dx run` frontend
+├── dx-headless   noninteractive `dx run` frontend
+└── dx-acp        Agent Client Protocol stdio frontend (`dx acp`)
         │
         ▼
    dx-session     actor, tools, routing, auth/catalog, MCP, subagents, swarms
@@ -32,6 +33,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 | `dx-session` | Shared application runtime: session actor, command/event boundary, journal persistence, config/trust/skills, route/auth/catalog, tool composition, MCP lifecycle, child runtime, swarms, worktrees, compaction/warming. |
 | `dx-tui` | Terminal frontend: input loop, state/transcript projection, rendering, bridge to the session actor, questions, notifications, images/clipboard. |
 | `dx-headless` | `dx run` frontend: prompt submission, ordered event pump, text/versioned JSONL output, signals and exit codes. |
+| `dx-acp` | `dx acp` frontend over stdio: ACP v1/experimental v2 SDK router and handlers, session lifecycle, event/plan updates, form-elicitation question bridge, client MCP validation, stderr diagnostics. |
 | `dx-tools` | Built-in tool implementations: files, edit, shell, managed processes, skills, recall, tasks, agent/swarm controls, questions, plans. |
 | `dx-http` | Shared TLS roots, proxy policy, capped body reads, SSE framing. |
 | `dx-openai` | OpenAI-compatible request serialization, SSE stream decoding, tool-call assembly, retry/replay guards, error mapping. |
@@ -44,7 +46,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 ## Control flow
 
 1. `dx` parses the CLI and resolves project root, startup instructions, settings layers, trust, auth sources, and state paths.
-2. Both frontends call `dx_session::open(OpenOptions)`. It loads or creates the session journal, composes `Session`, starts the actor task, and returns a non-cloneable `SessionHandle` plus the single ordered `SessionEvents` receiver.
+2. Frontends call `dx_session::open(OpenOptions)`. It loads or creates the session journal, composes `Session`, starts the actor task, and returns a non-cloneable `SessionHandle` plus the single ordered `SessionEvents` receiver.
 3. `SessionHandle` methods send typed `ActorCommand`s with oneshot acknowledgements. The actor owns mutable session state: queue/steering, turn scheduling, mode/model switches, discovery, MCP, subagents, swarms, and recovery.
 4. A turn runs through `dx_core::agent::Agent::run`: build messages, call the selected provider over `Provider::stream`, apply the central `Policy` gate, dispatch tools, emit journal records/events, and compact context when needed.
 5. `RoutingProvider` owns all configured route clients and routes each request by the canonical `route:model-id` pin. Missing credentials never fall back to another route.
@@ -64,7 +66,8 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 
 - **TUI** (`dx-tui`) owns terminal input, state, rendering, question routing, image/clipboard services, and local UI state (transcript scroll, expansion, composer draft). It translates input to `TuiCommand`, sends it through the bridge, and updates state from events/snapshots. `Esc` cancels; `Ctrl-C` also pauses members; rewind and fork are orchestrations over session commands.
 - **Headless** (`dx-headless`) is the minimal noninteractive consumer. It opens the session with `IdleWake::CallerDriven` and no interactive question handler, pumps the ordered event stream to text or JSONL, maps outcomes to exit codes, and rejects `/swarm` and active-swarm resume.
-- A future frontend (for example ACP) should sit beside `dx-headless` as a `dx-session` consumer, implement `QuestionRouter`, choose idle-wake/resume capabilities, and never move execution policy into the frontend.
+- **ACP** (`dx-acp`) sits beside `dx-headless` as a `dx-session` consumer for editors. It owns stdio JSON-RPC transport and v1/v2 protocol mapping through the official SDK router, session lifecycle and event/plan translation, the form-elicitation `QuestionRouter` bridge, and client MCP validation/trust; it opens sessions with `IdleWake::CallerDriven`, refuses active-swarm and pending-input resume, shuts down all open sessions on EOF/connection close, and keeps execution policy in `dx-session`/`dx-core`.
+- A future frontend should sit beside `dx-headless` as a `dx-session` consumer, implement `QuestionRouter`, choose idle-wake/resume capabilities, and never move execution policy into the frontend.
 
 ## Providers and transport
 

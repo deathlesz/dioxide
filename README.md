@@ -65,6 +65,8 @@ dx run --model openrouter:anthropic/claude-sonnet-4 - < prompt.md
 
 Model selection precedence: `--model`, then `DX_MODEL`, then `provider.model`. A headless resume/continue may use the session's saved model; headless runs never read the TUI's remembered `last_model.json`. Missing models or selected-route credentials fail before a turn starts or a new session is created, with exit code 2 and one concise `dx: ...` stderr line. Mid-turn failures report once on stdout (one `error:` line or one JSONL `error` event), keep stderr empty, and exit 1.
 
+Editors can use dx through the Agent Client Protocol: configure your editor's ACP agent to run `dx acp` over stdio. See [ACP](docs/acp.md) for Zed/Neovim setup, protocol support, and trust/MCP notes.
+
 ## Configure, trust, and autonomous coding
 
 Settings are TOML, merged highest-first: CLI flags, environment (`DX_MODEL`, `DX_MODE`, …), `--config <file>`, `<project>/.dx/config.toml`, `$XDG_CONFIG_HOME/dx/config.toml`, `/etc/xdg/dx/config.toml`, defaults.
@@ -91,6 +93,7 @@ disabled = ["recall"]
 - [Commands](docs/commands.md) — CLI and slash commands, scoped help/completions, verbose version, headless output/exit codes
 - [Keybindings](docs/keybindings.md) — composer, interruption, rewind, pickers, drawers, and onboarding keys
 - [Sessions](docs/sessions.md) — resume/continue, `dx sessions show/export/delete/prune`, sensitive exports, rewind
+- [ACP](docs/acp.md) — `dx acp` editor frontend, protocol v1/v2, editor setup, trust/MCP notes, troubleshooting
 - [Sandboxing](docs/sandboxing.md) — autonomous coding, plan mode, Bubblewrap limits, codemode isolation
 - [Troubleshooting](docs/troubleshooting.md) — `dx doctor`, actual diagnostics, common errors, sessions, terminal, MCP
 - [Features and reference](docs/features.md) — skills, MCP, codemode, compaction, subagents, swarms, HTTP proxy
