@@ -1318,20 +1318,19 @@ fn digest(bytes: &[u8]) -> String {
     hex
 }
 
+struct LoadedConfig {
+    merged: FileConfig,
+    sources: Vec<PathBuf>,
+    warnings: Vec<String>,
+    setting_sources: BTreeMap<String, ConfigSource>,
+}
+
 /// Resolve every existing configuration layer, lowest priority first.
 fn load(
     paths: &ConfigPaths,
     snapshot: &ProjectConfigSnapshot,
     project: ProjectTrust,
-) -> Result<
-    (
-        FileConfig,
-        Vec<PathBuf>,
-        Vec<String>,
-        BTreeMap<String, ConfigSource>,
-    ),
-    ConfigError,
-> {
+) -> Result<LoadedConfig, ConfigError> {
     let mut merged = FileConfig::default();
     let mut sources = Vec::new();
     let mut warnings = Vec::new();
@@ -1383,7 +1382,12 @@ fn load(
         }
     }
 
-    Ok((merged, sources, warnings, setting_sources))
+    Ok(LoadedConfig {
+        merged,
+        sources,
+        warnings,
+        setting_sources,
+    })
 }
 
 fn layer_source(kind: LayerKind, project: ProjectTrust) -> ConfigSource {
@@ -2074,8 +2078,12 @@ pub fn resolve_with_report(
     (snapshot, project): (&ProjectConfigSnapshot, ProjectTrust),
 ) -> Result<(Settings, ConfigReport), ConfigError> {
     let project_root = root.path.clone();
-    let (mut merged, config_sources, mut warnings, mut setting_sources) =
-        load(paths, snapshot, project)?;
+    let LoadedConfig {
+        mut merged,
+        sources: config_sources,
+        mut warnings,
+        mut setting_sources,
+    } = load(paths, snapshot, project)?;
 
     merged.apply_env(env)?;
     if env.get("DX_MODEL").is_some() {
@@ -2890,8 +2898,7 @@ fn scalar_literal(key: &str, value: &str) -> Result<String, ConfigError> {
                 )));
             }
             if key == "tools.codemode_timeout_ms"
-                && !((MIN_CODEMODE_TIMEOUT_MS as u64)..=(MAX_CODEMODE_TIMEOUT_MS as u64))
-                    .contains(&number)
+                && !(MIN_CODEMODE_TIMEOUT_MS..=MAX_CODEMODE_TIMEOUT_MS).contains(&number)
             {
                 return Err(ConfigError::Invalid(format!(
                     "`{key}` must be between {MIN_CODEMODE_TIMEOUT_MS} and \
@@ -4259,6 +4266,232 @@ mod tests {
         );
         assert_eq!(settings.max_steps, Some(4));
         assert_eq!(settings.agents.limits.max_concurrent, 2);
+    }
+
+    #[test]
+    fn ordinary_untrusted_settings_still_apply_while_authority_settings_require_trust() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+
+        fixture.write(
+            &paths.user,
+            "[provider]\nmodel = \"openrouter:vendor/user-model\"\n[agent]\nmode = \"plan\"\n",
+        );
+        fixture.write(
+            &paths.project,
+            r#"
+[provider]
+model = "openrouter:vendor/project-model"
+litellm_base_url = "https://gateway.project.test/proxy/"
+catalog_timeout_ms = 2500
+
+[network]
+proxy = "http://proxy.project.test:3128"
+
+[agent]
+max_steps = 7
+max_output_tokens = 4096
+context_limit = 200000
+context_limit_fallback = 8192
+mode = "coding"
+reasoning_effort = "high"
+system_prompt_extra = "project instructions"
+
+[agent.models."vendor/project".thinking_level_map]
+high = "project-high"
+
+[agent.compaction]
+threshold_percent = 80
+
+[shell]
+default_timeout_ms = 9000
+max_output_bytes = 1048576
+notify_on_exit = false
+deny_env = ["PROJECT_ONLY"]
+
+[ui]
+max_image_encoded_bytes = 4096
+mouse = false
+show_reasoning = true
+notifications = false
+notify_command = ["project-notifier"]
+
+[skills]
+paths = ["/project-extra"]
+
+[agents]
+enabled = false
+max_concurrent = 9
+max_spawns_per_turn = 32
+worktree_root = "/project-worktrees"
+shared_target_dir = "/project-target"
+wake_on_finish = false
+
+[agents.roles.project_role]
+instructions = "Follow project rules."
+tools = ["read_file"]
+isolation = "worktree"
+
+[tools]
+disabled = ["bash"]
+codemode_timeout_ms = 600000
+
+[swarm]
+budget_usd = "50"
+
+[warming]
+enabled = true
+interval = "2m"
+duration = "10m"
+prompt = "warm"
+
+[mcp]
+startup_timeout_ms = 5000
+
+[mcp.servers.project]
+command = ["true"]
+"#,
+        );
+
+        let keys = project_keys(&fixture).expect("keys");
+
+        for expected in [
+            "provider.model",
+            "provider.litellm_base_url",
+            "network.proxy",
+            "agent.mode = \"coding\"",
+            "agent.max_output_tokens",
+            "agent.reasoning_effort",
+            "agent.compaction",
+            "shell.max_output_bytes",
+            "ui.notify_command",
+            "skills.paths",
+            "agents.max_concurrent",
+            "agents.max_spawns_per_turn",
+            "tools.codemode_timeout_ms",
+            "swarm.budget_usd",
+            "warming",
+        ] {
+            assert!(
+                keys.iter().any(|key| key == expected),
+                "{expected}: {keys:?}"
+            );
+        }
+        assert!(
+            keys.iter()
+                .any(|key| key.starts_with("mcp.servers.project")),
+            "{keys:?}"
+        );
+        for ordinary in [
+            "agent.max_steps",
+            "agent.context_limit",
+            "agent.context_limit_fallback",
+            "agent.system_prompt_extra",
+            "agent.models",
+            "provider.catalog_timeout_ms",
+            "shell.default_timeout_ms",
+            "shell.notify_on_exit",
+            "ui.max_image_encoded_bytes",
+            "ui.mouse",
+            "ui.show_reasoning",
+            "ui.notifications",
+            "agents.enabled",
+            "agents.wake_on_finish",
+            "agents.worktree_root",
+            "agents.shared_target_dir",
+            "agents.roles",
+            "mcp.startup_timeout_ms",
+        ] {
+            assert!(
+                !keys.iter().any(|key| key == ordinary),
+                "{ordinary}: {keys:?}"
+            );
+        }
+
+        let settings = resolve_with_trust(
+            &fixture,
+            CliOverrides::default(),
+            &fixture.env(),
+            false,
+            super::ProjectTrust::Restricted,
+        )
+        .expect("settings");
+
+        assert_eq!(
+            settings.model.as_deref(),
+            Some("openrouter:vendor/user-model")
+        );
+        assert_eq!(settings.litellm_base_url, dx_litellm::DEFAULT_BASE_URL);
+        assert_eq!(format!("{:?}", settings.proxy), "ProxyPolicy(\"env\")");
+        assert_eq!(settings.mode, Mode::Plan);
+        assert_eq!(settings.max_output_tokens, None);
+        assert_eq!(settings.reasoning_effort, ReasoningEffort::Default);
+        assert_eq!(settings.compaction.threshold_percent, None);
+        assert_eq!(settings.notify_command, Vec::<String>::new());
+        assert!(
+            settings
+                .skill_roots
+                .iter()
+                .all(|root| root.path != Path::new("/project-extra"))
+        );
+        assert!(!settings.warming.enabled);
+        assert!(settings.mcp_servers.is_empty());
+        assert_eq!(settings.max_output_bytes, super::DEFAULT_MAX_OUTPUT_BYTES);
+        assert_eq!(
+            settings.codemode_timeout,
+            Duration::from_millis(super::DEFAULT_CODEMODE_TIMEOUT_MS)
+        );
+        let limits = dx_core::AgentLimits::default();
+        assert_eq!(settings.agents.limits.max_concurrent, limits.max_concurrent);
+        assert_eq!(
+            settings.agents.limits.max_spawns_per_turn,
+            limits.max_spawns_per_turn
+        );
+        assert_eq!(
+            settings.swarm.budget,
+            dx_core::usage::Decimal::parse(super::DEFAULT_SWARM_BUDGET_USD).unwrap()
+        );
+
+        assert_eq!(settings.max_steps, Some(7));
+        assert_eq!(settings.context_limit, Some(200_000));
+        assert_eq!(settings.context_limit_fallback, 8192);
+        assert_eq!(settings.system_prompt_extra, "project instructions");
+        assert_eq!(
+            settings
+                .reasoning_models
+                .get("vendor/project")
+                .and_then(|model| model.thinking_level_map.get("high")),
+            Some(&super::ThinkingLevelMapping::Value(
+                "project-high".to_owned()
+            ))
+        );
+        assert_eq!(settings.catalog_timeout, Duration::from_millis(2500));
+        assert_eq!(settings.default_timeout, Duration::from_millis(9000));
+        assert_eq!(settings.mcp_startup_timeout, Duration::from_millis(5000));
+        assert_eq!(settings.max_image_encoded_bytes, 4096);
+        assert!(!settings.mouse);
+        assert!(settings.show_reasoning);
+        assert!(!settings.notifications);
+        assert!(!settings.notify_on_exit);
+        assert!(settings.deny_env.iter().any(|name| name == "PROJECT_ONLY"));
+        assert!(settings.tool_disabled.contains("bash"));
+        assert!(!settings.agents.enabled);
+        assert!(!settings.agents.wake_on_finish);
+        assert_eq!(
+            settings.agents.worktree_root.as_deref(),
+            Some(Path::new("/project-worktrees"))
+        );
+        assert_eq!(
+            settings.agents.shared_target_dir.as_deref(),
+            Some(Path::new("/project-target"))
+        );
+        let role = settings
+            .agents
+            .roles
+            .get("project_role")
+            .expect("project role");
+        assert_eq!(role.instructions, "Follow project rules.");
+        assert_eq!(role.isolation, Some(dx_core::Isolation::Worktree));
     }
 
     #[test]
