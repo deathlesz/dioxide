@@ -75,12 +75,18 @@ impl Route {
     }
 
     /// The concise, actionable message for a selected route with no credential.
-    pub fn missing_credentials_message(self) -> String {
+    pub fn missing_credentials_message(self) -> &'static str {
         match self {
-            Self::OpenRouter => "OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.".to_owned(),
-            Self::OpencodeGo => "OpenCode Go credentials are missing. Run dx login opencode-go or set OPENCODE_GO_API_KEY.".to_owned(),
-            Self::Litellm => "LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.".to_owned(),
-            Self::ChatGpt => "ChatGPT credentials are missing. Run dx login chatgpt.".to_owned(),
+            Self::OpenRouter => {
+                "OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY."
+            }
+            Self::OpencodeGo => {
+                "OpenCode Go credentials are missing. Run dx login opencode-go or set OPENCODE_GO_API_KEY."
+            }
+            Self::Litellm => {
+                "LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY."
+            }
+            Self::ChatGpt => "ChatGPT credentials are missing. Run dx login chatgpt.",
         }
     }
 }
@@ -653,7 +659,7 @@ impl RoutingProvider {
 /// A route without a credential is an error, never a reason to send the same
 /// model id to another provider.
 fn unavailable(route: Route) -> ProviderError {
-    ProviderError::Auth(route.missing_credentials_message())
+    ProviderError::Auth(route.missing_credentials_message().to_owned())
 }
 
 struct ChatGptSource {
@@ -676,9 +682,7 @@ impl dx_chatgpt::SubscriptionCredentials for ChatGptSource {
 }
 
 fn subscription_unavailable() -> ProviderError {
-    ProviderError::Auth(
-        "ChatGPT subscription requires sign-in; run `dx login chatgpt` or `/login chatgpt`".into(),
-    )
+    ProviderError::Auth(Route::ChatGpt.missing_credentials_message().to_owned())
 }
 
 fn error_stream(error: ProviderError) -> ProviderStream {
@@ -1142,7 +1146,8 @@ mod tests {
             assert!(
                 matches!(routing.stream_with(missing, request.clone()).next().await,
                 Some(Err(ProviderError::Auth(message)))
-                    if message.contains(&format!("/login {}", missing.id()))),
+                    if message.contains("credentials are missing")
+                        && message.contains(&format!("dx login {}", missing.id()))),
                 "a missing key must name its own route instead of substituting another: {missing:?}"
             );
         }

@@ -240,23 +240,31 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
     assert_eq!(server.requests()[0].body["model"], "vendor/test-model");
 
     let state = project.home.path().join("state/dx/sessions");
-    let id = std::fs::read_dir(state)
+    let id = std::fs::read_dir(&state)
         .unwrap()
         .next()
         .unwrap()
         .unwrap()
         .file_name();
-    project
+    let journal = state.join(&id).join("journal.jsonl");
+    let original = std::fs::read(&journal).unwrap();
+    let output = project
         .command()
         .env_remove("LITELLM_API_KEY")
         .args(["--resume", id.to_str().unwrap(), "run", "continue"])
-        .assert()
-        .failure()
-        .stderr(
-            predicates::str::contains("LiteLLM credentials are missing")
-                .and(predicates::str::contains("dx login litellm"))
-                .and(predicates::str::contains("set LITELLM_API_KEY")),
-        );
+        .output()
+        .expect("resume missing credentials");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "dx: LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.\n"
+    );
+    assert_eq!(
+        std::fs::read(&journal).unwrap(),
+        original,
+        "a refused resume mutated the journal"
+    );
     project
         .command()
         .env("DX_MODEL", "openai:vendor/test-model")
@@ -274,12 +282,6 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
     // choose one (a configured model outranks the saved pin).
     project.write(".dx/config.toml", "[provider]\n");
 
-    let journal = project
-        .home
-        .path()
-        .join("state/dx/sessions")
-        .join(&id)
-        .join("journal.jsonl");
     let baseline = std::fs::read_to_string(&journal).unwrap();
     assert!(baseline.contains(r#""provider":"litellm""#));
     for (route, message) in [
@@ -294,12 +296,27 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
             ),
         )
         .unwrap();
-        project
+        let before = std::fs::read(&journal).unwrap();
+        let output = project
             .command()
             .args(["--resume", id.to_str().unwrap(), "run", "continue"])
-            .assert()
-            .failure()
-            .stderr(predicates::str::contains(message));
+            .output()
+            .expect("resume changed route");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.stdout.is_empty(), "{route}: {stderr}");
+        assert!(stderr.contains(message), "{route}: {stderr}");
+        if route == "chatgpt" {
+            assert_eq!(output.status.code(), Some(2), "{route}: {stderr}");
+            assert_eq!(
+                stderr,
+                "dx: ChatGPT credentials are missing. Run dx login chatgpt.\n"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            before,
+            "a refused {route} resume mutated the journal"
+        );
     }
     let invalid = baseline
         .lines()
@@ -2290,6 +2307,56 @@ async fn missing_credentials_fail_before_a_session_or_provider_request() {
     assert_eq!(entries, 0, "missing credentials created a saved session");
     assert!(server.requests().is_empty(), "{:?}", server.requests());
     assert_eq!(server.models_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_failure_uses_startup_contract_without_mutating_the_journal() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
+    let project = Project::new(&server);
+
+    project
+        .command()
+        .args(["run", "remember this"])
+        .assert()
+        .success();
+    let id = session_id(&project);
+    project.write(".dx/config.toml", "[provider]\n");
+
+    let journal = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let baseline = std::fs::read(&journal).unwrap();
+
+    for format in [None, Some("json")] {
+        let mut command = project.command();
+        command
+            .env_remove("LITELLM_API_KEY")
+            .env_remove("DX_LOG")
+            .env_remove("RUST_LOG")
+            .args(["--resume", &id, "run", "continue"]);
+        if let Some(format) = format {
+            command.args(["--format", format]);
+        }
+        let output = command.output().expect("resume without credentials");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(2), "{format:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{format:?}: {stderr}");
+        assert_eq!(
+            stderr,
+            "dx: LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.\n",
+            "{format:?}"
+        );
+        assert!(!stderr.contains('\u{1b}'), "{format:?}: {stderr:?}");
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            baseline,
+            "{format:?}: a refused resume mutated the journal"
+        );
+    }
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
