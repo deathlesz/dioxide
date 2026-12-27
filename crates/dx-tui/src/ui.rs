@@ -373,15 +373,15 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         render_login(frame, area, state);
     }
 
-    if !menu_open && state.login.modal.is_none() {
-        match state.onboarding.as_ref().map(|onboarding| onboarding.step) {
-            Some(
-                crate::state::OnboardingStep::Provider
-                | crate::state::OnboardingStep::Models
-                | crate::state::OnboardingStep::SelectingModel,
-            ) => render_onboarding(frame, area, state),
-            _ => {}
-        }
+    if !menu_open
+        && state.login.modal.is_none()
+        && let Some(
+            crate::state::OnboardingStep::Provider
+            | crate::state::OnboardingStep::Models
+            | crate::state::OnboardingStep::SelectingModel,
+        ) = state.onboarding.as_ref().map(|onboarding| onboarding.step)
+    {
+        render_onboarding(frame, area, state);
     }
 }
 

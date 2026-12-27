@@ -135,7 +135,7 @@ impl Onboarding {
             PROVIDERS
                 .get(self.selected)
                 .map_or(OnboardingChoice::Skip, |(route, _, _)| {
-                    OnboardingChoice::Provider(*route)
+                    OnboardingChoice::Provider(route)
                 })
         }
     }
