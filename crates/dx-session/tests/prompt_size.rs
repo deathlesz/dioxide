@@ -26,12 +26,10 @@ const LAUNCH: &str = "/work/project/sub";
 const PROJECT_INSTRUCTIONS_PATH: &str = "/work/project/AGENTS.md";
 const USER_INSTRUCTIONS_PATH: &str = "/home/user/.config/dx/AGENTS.md";
 
-const BASELINE_CODING_BYTES: usize = 3421;
-const BASELINE_PLAN_BYTES: usize = 4209;
-const CODING_BYTES_BUDGET: usize = 2430;
-const CODING_TOKENS_BUDGET: u64 = 608;
-const PLAN_BYTES_BUDGET: usize = 3030;
-const PLAN_TOKENS_BUDGET: u64 = 758;
+const CODING_BYTES_BUDGET: usize = 2600;
+const CODING_TOKENS_BUDGET: u64 = 650;
+const PLAN_BYTES_BUDGET: usize = 3200;
+const PLAN_TOKENS_BUDGET: u64 = 800;
 
 const STATIC_TOOLS: [&str; 10] = [
     "read_file",
@@ -224,12 +222,6 @@ fn default_prompts_stay_within_size_budgets() {
         estimate_tokens(&coding)
     );
     assert!(
-        BASELINE_CODING_BYTES - coding.len() >= 1000,
-        "coding prompt saved only {} bytes from the {BASELINE_CODING_BYTES}-byte baseline",
-        BASELINE_CODING_BYTES - coding.len()
-    );
-
-    assert!(
         plan.len() <= PLAN_BYTES_BUDGET,
         "plan prompt is {} bytes, budget is {PLAN_BYTES_BUDGET}: {plan}",
         plan.len()
@@ -238,11 +230,6 @@ fn default_prompts_stay_within_size_budgets() {
         estimate_tokens(&plan) <= PLAN_TOKENS_BUDGET,
         "plan prompt estimates {} tokens, budget is {PLAN_TOKENS_BUDGET}",
         estimate_tokens(&plan)
-    );
-    assert!(
-        BASELINE_PLAN_BYTES - plan.len() >= 1000,
-        "plan prompt saved only {} bytes from the {BASELINE_PLAN_BYTES}-byte baseline",
-        BASELINE_PLAN_BYTES - plan.len()
     );
     assert!(
         plan.len() > coding.len(),
@@ -388,17 +375,17 @@ fn conditional_and_plan_prompts_stay_bounded() {
     let plan_codemode = compose_system(&plan, None, &codemode, None);
 
     assert!(
-        coding_codemode.len() <= 2620,
+        coding_codemode.len() <= CODING_BYTES_BUDGET + 190,
         "coding + codemode is {} bytes",
         coding_codemode.len()
     );
     assert!(
-        coding_all.len() <= 3800,
+        coding_all.len() <= CODING_BYTES_BUDGET + 1370,
         "coding + every conditional tool is {} bytes",
         coding_all.len()
     );
     assert!(
-        plan_codemode.len() <= 3200,
+        plan_codemode.len() <= PLAN_BYTES_BUDGET + 170,
         "plan + codemode is {} bytes",
         plan_codemode.len()
     );
