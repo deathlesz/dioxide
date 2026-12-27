@@ -65,7 +65,9 @@ impl Runner for ProcessRunner {
         let read_budget = Arc::clone(&budget);
         let reader = tokio::spawn(async move {
             loop {
-                let frame = read_frame(&mut output, &read_budget).await;
+                let frame = read_frame(&mut output, &read_budget)
+                    .await
+                    .map_err(|(error, _)| error);
                 let failed = frame.is_err();
                 if inbound
                     .send(frame.map_err(|error| error.to_string()))
@@ -372,14 +374,14 @@ async fn probe_worker(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncRead + Unpin),
 ) -> Result<(), CodemodePreflightError> {
-    let mut budget = Budget::default();
-    let ready = read_probe_frame(output, &mut budget)
-        .await
-        .map_err(|detail| CodemodePreflightError::Incompatible {
+    let mut budget = Mutex::new(Budget::default());
+    let ready = read_frame(output, &budget).await.map_err(|(_, detail)| {
+        CodemodePreflightError::Incompatible {
             expected: VERSION,
             found: None,
             detail,
-        })?;
+        }
+    })?;
 
     match ready {
         FromWorker::Ready { version } if version == VERSION => {}
@@ -402,6 +404,8 @@ async fn probe_worker(
     let mut frame = Vec::new();
 
     budget
+        .get_mut()
+        .unwrap_or_else(|poison| poison.into_inner())
         .write(
             &mut frame,
             &ToWorker::Start {
@@ -420,9 +424,9 @@ async fn probe_worker(
             detail: "the worker closed its input before the probe started",
         })?;
 
-    let frame = read_probe_frame(output, &mut budget)
+    let frame = read_frame(output, &budget)
         .await
-        .map_err(|detail| CodemodePreflightError::Operation { detail })?;
+        .map_err(|(_, detail)| CodemodePreflightError::Operation { detail })?;
 
     match frame {
         FromWorker::Finished { result: Ok(value) } if value.0 == PREFLIGHT_RESULT => Ok(()),
@@ -443,39 +447,26 @@ async fn probe_worker(
     }
 }
 
-async fn read_probe_frame(
-    input: &mut (impl AsyncRead + Unpin),
-    budget: &mut Budget,
-) -> Result<FromWorker, &'static str> {
-    let len = input
-        .read_u32()
-        .await
-        .map_err(|_| "the worker closed or broke the protocol stream")? as usize;
-
-    budget
-        .charge(len)
-        .map_err(|_| "the worker sent an oversized protocol frame")?;
-    let mut bytes = vec![0; len];
-
-    input
-        .read_exact(&mut bytes)
-        .await
-        .map_err(|_| "the worker closed the protocol stream mid-frame")?;
-    serde_json::from_slice(&bytes).map_err(|_| "the worker sent a malformed protocol frame")
-}
-
 async fn read_frame(
     input: &mut (impl AsyncRead + Unpin),
     budget: &Mutex<Budget>,
-) -> io::Result<FromWorker> {
-    let len = input.read_u32().await? as usize;
+) -> Result<FromWorker, (io::Error, &'static str)> {
+    let len = input
+        .read_u32()
+        .await
+        .map_err(|e| (e, "the worker closed or broke the protocol stream"))? as usize;
     budget
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
-        .charge(len)?;
+        .charge(len)
+        .map_err(|e| (e, "the worker sent an oversized protocol frame"))?;
     let mut bytes = vec![0; len];
-    input.read_exact(&mut bytes).await?;
-    Ok(serde_json::from_slice(&bytes)?)
+    input
+        .read_exact(&mut bytes)
+        .await
+        .map_err(|e| (e, "the worker closed the protocol stream mid-frame"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| (e.into(), "the worker sent a malformed protocol frame"))
 }
 
 #[cfg(test)]
