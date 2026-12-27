@@ -188,7 +188,7 @@ impl ChatGptClient {
             .map_err(|error| AttemptFailure::rejected(transport_error(error)))?;
 
         if !response.status().is_success() {
-            return Err(AttemptFailure::rejected(rejection(response).await));
+            return Err(AttemptFailure::rejected(rejection(response, token).await));
         }
 
         let mut bytes = response.bytes_stream();
@@ -244,10 +244,13 @@ impl ChatGptClient {
     }
 }
 
-async fn rejection(response: reqwest::Response) -> ProviderError {
+async fn rejection(response: reqwest::Response, secret: &Secret) -> ProviderError {
     let status = response.status().as_u16();
     let retry_after_ms = parse_retry_after(response.headers());
     let body = bounded_error_body(response).await;
+    let redacted_body = dx_openai::redact(&body, secret.expose());
+    tracing::warn!(status, body = ?redacted_body, "ChatGPT error response");
+
     let error: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let message = subscription_error(error["error"]["code"].as_str())
         .map(|(_, message)| message)
@@ -353,7 +356,7 @@ impl Provider for ChatGptClient {
                 .await
                 .map_err(transport_error)?;
             if !response.status().is_success() {
-                return Err(rejection(response).await);
+                return Err(rejection(response, &token).await);
             }
             let body = read_capped_body(response, MAX_MODEL_CATALOG_BYTES).await?;
             let list: ModelList = serde_json::from_slice(&body)

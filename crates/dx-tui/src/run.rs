@@ -554,8 +554,9 @@ async fn run_interface<S: Screen>(
                 dirty = true;
             }
             () = watch_changed(&mut bridge.auth_rx) => {
-                state.set_auth(bridge.auth_rx.borrow_and_update().clone());
-                state.onboarding_authenticated();
+                let snapshot = bridge.auth_rx.borrow_and_update().clone();
+
+                state.apply_auth_snapshot(snapshot);
                 dirty = true;
             }
             () = watch_changed(&mut bridge.limits_rx) => {
@@ -1943,9 +1944,9 @@ mod tests {
                 .entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    crate::state::Entry::Info(text) | crate::state::Entry::Error(text) => {
-                        Some(text.clone())
-                    }
+                    crate::state::Entry::Info(text)
+                    | crate::state::Entry::Warning(text)
+                    | crate::state::Entry::Error(text) => Some(text.clone()),
                     _ => None,
                 })
                 .collect();

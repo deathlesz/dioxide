@@ -19,6 +19,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [features]
 # The loopback fake server shared by provider test suites. Off by default so a
@@ -29,6 +30,7 @@ test-support = ["dx-http/test-support"]
 dx-http = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

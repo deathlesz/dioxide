@@ -970,7 +970,10 @@ fn safe_classified_failure(route: Option<&str>, category: ProviderFailure) -> St
     };
 
     match route {
-        Some(route) => format!("{headline} · {route}\n{explanation} {next}"),
+        Some(route) => format!(
+            "{headline} · {}\n{explanation} {next}",
+            dx_core::route::display_name(route)
+        ),
         None => format!("{headline}\n{explanation} {next}"),
     }
 }
@@ -1010,7 +1013,7 @@ fn safe_provider_failure(provider: &dx_core::ProviderError, route: Option<&str>)
     };
 
     if let Some(route) = route {
-        format!("{wording} · {route}")
+        format!("{wording} · {}", dx_core::route::display_name(route))
     } else {
         wording
     }

@@ -371,7 +371,7 @@ impl AppState {
                 self.restore_draft(draft);
             }
             if current_view.agent.is_none() {
-                self.push_info(format!("warning: {message}"));
+                self.push_warning(message);
             } else {
                 self.refuse(format!("turn refused: {message}"));
             }
@@ -395,7 +395,7 @@ impl AppState {
             {
                 self.restore_draft(pending.draft);
                 if pending.view.agent.is_none() {
-                    self.push_info(format!("warning: {message}"));
+                    self.push_warning(message);
                 } else {
                     self.refuse(format!("skill not loaded: {message}"));
                 }
@@ -406,7 +406,7 @@ impl AppState {
 
         if agent.is_none() {
             if current_view.agent.is_none() {
-                self.push_info(format!("warning: {message}"));
+                self.push_warning(message);
             } else {
                 self.refuse(format!("turn refused: {message}"));
             }

@@ -335,6 +335,7 @@ pub enum Entry {
         status: String,
     },
     Error(String),
+    Warning(String),
     /// A standalone display-only member failure line, associated with the
     /// original agent rather than the current selection. The member transcript
     /// carries the full safe diagnostic and root carries its short reason.
@@ -399,6 +400,7 @@ impl Entry {
             Self::TurnSummary { .. } => "turn",
             Self::Notice { .. } => "notice",
             Self::Error(_) => "error",
+            Self::Warning(_) => "warning",
             Self::MemberFailure { .. } => "failure",
             Self::Info(_) => "info",
             Self::Plan { .. } => "plan",
@@ -413,6 +415,7 @@ impl Entry {
             Self::User(text, _)
             | Self::Assistant(text)
             | Self::Error(text)
+            | Self::Warning(text)
             | Self::Info(text)
             | Self::Reasoning { text, .. } => text,
             Self::Skill { content, .. } => content,
@@ -997,8 +1000,7 @@ impl AppState {
                 self.set_status("input required".to_owned());
             }
             AgentEvent::Warning { message } => {
-                self.transcript
-                    .push_row(Entry::Info(format!("warning: {message}")), None);
+                self.transcript.push_row(Entry::Warning(message), None);
                 self.set_status("warning".to_owned());
             }
             AgentEvent::CompactionFailed { message } => {
@@ -1007,8 +1009,7 @@ impl AppState {
                 if let Some(member) = self.member.as_mut() {
                     member.compacting = None;
                 }
-                self.transcript
-                    .push_row(Entry::Info(format!("warning: {message}")), None);
+                self.transcript.push_row(Entry::Warning(message), None);
                 self.set_status("warning".to_owned());
             }
             AgentEvent::CompactionStarted {
@@ -2458,8 +2459,8 @@ fn language_for_path(path: &str) -> Option<String> {
 }
 
 fn catalog_warning_entry(message: &str) -> Entry {
-    Entry::Info(format!(
-        "warning: model catalog unavailable ({message}); using fallback limits"
+    Entry::Warning(format!(
+        "model catalog unavailable ({message}); using fallback limits"
     ))
 }
 
@@ -3963,7 +3964,7 @@ mod tests {
                 .transcript
                 .entries
                 .iter()
-                .any(|entry| matches!(entry, Entry::Info(text) if text.contains("offline")))
+                .any(|entry| matches!(entry, Entry::Warning(text) if text.contains("offline")))
         );
     }
 
@@ -4055,7 +4056,7 @@ mod tests {
         state.apply_mcp(crate::bridge::McpSnapshot::Ready { servers: vec![row] });
         let warned = |state: &AppState| {
             state.transcript.entries.iter().any(|entry| {
-                matches!(entry, Entry::Info(text) if text.contains("could not stop MCP server `github`"))
+                matches!(entry, Entry::Warning(text) if text.contains("could not stop MCP server `github`"))
             })
         };
 
@@ -4104,7 +4105,9 @@ mod tests {
             .transcript
             .entries
             .iter()
-            .filter(|entry| matches!(entry, Entry::Info(text) if text.contains("provider offline")))
+            .filter(
+                |entry| matches!(entry, Entry::Warning(text) if text.contains("provider offline")),
+            )
             .count();
 
         assert_eq!(warnings, 1, "{:?}", state.transcript.entries);
@@ -4130,7 +4133,7 @@ mod tests {
 
         assert!(
             !state.transcript.entries.iter().any(
-                |entry| matches!(entry, Entry::Info(text) if text.contains("provider offline"))
+                |entry| matches!(entry, Entry::Warning(text) if text.contains("provider offline"))
             ),
             "stale catalog warning survived a successful load: {:?}",
             state.transcript.entries

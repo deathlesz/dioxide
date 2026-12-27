@@ -455,7 +455,7 @@ impl MemberView {
 
     fn apply_compaction_failed(&mut self, message: String) {
         self.compacting = None;
-        self.push(Entry::Info(format!("warning: {message}")), None);
+        self.push(Entry::Warning(message), None);
     }
 
     fn apply_compaction_finished(&mut self, covered_messages: usize, summary_chars: usize) {
@@ -1943,7 +1943,7 @@ impl AppState {
                 },
             }),
             AgentEvent::Warning { message } => {
-                member.push(Entry::Info(format!("warning: {message}")), None);
+                member.push(Entry::Warning(message.clone()), None);
                 status_update = Some("warning".to_owned());
             }
             AgentEvent::CompactionFailed { message } => {

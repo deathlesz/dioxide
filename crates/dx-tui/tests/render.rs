@@ -720,7 +720,7 @@ fn the_viewport_stays_anchored_when_content_arrives_while_scrolled_up() {
 
     let top = draw_with_layout(&mut app, &mut layout, 60, 12);
 
-    assert!(top.contains("line 01"), "{top}");
+    assert!(top.contains("Line 01"), "{top}");
 
     app.transcript
         .entries
@@ -728,14 +728,14 @@ fn the_viewport_stays_anchored_when_content_arrives_while_scrolled_up() {
 
     let after = draw_with_layout(&mut app, &mut layout, 60, 12);
 
-    assert!(after.contains("line 01"), "the viewport moved: {after}");
+    assert!(after.contains("Line 01"), "the viewport moved: {after}");
 
     // Following the tail still tracks new content.
     app.transcript.scroll = 0;
 
     let tail = draw_with_layout(&mut app, &mut layout, 60, 12);
 
-    assert!(tail.contains("line 41"), "{tail}");
+    assert!(tail.contains("Line 41"), "{tail}");
 }
 
 #[test]
@@ -786,7 +786,7 @@ fn toggling_reasoning_keeps_a_scrolled_viewport_anchored() {
         .line_text(app.transcript.start)
         .expect("a top line before the toggle");
 
-    assert!(top.contains("line 12"), "{top}");
+    assert!(top.contains("Line 12"), "{top}");
 
     let hidden_total = layout.total_lines();
 
@@ -1174,9 +1174,43 @@ fn error_entries_are_visible() {
     let screen = draw(&mut app, 90, 24);
 
     assert!(
-        screen.contains("error: provider authentication failed"),
+        screen.contains("Error: Provider authentication failed"),
         "{screen}"
     );
+}
+
+#[test]
+fn warning_entries_are_yellow_capitalized_and_labelled() {
+    let mut app = state();
+    app.apply_event(AgentEvent::Warning {
+        message: "model catalog unavailable".to_owned(),
+    });
+    let width = 90;
+    let height = 24;
+    let buffer = draw_buffer(&mut app, width, height);
+    let mut screen = String::new();
+    for y in 0..height {
+        for x in 0..width {
+            screen.push_str(buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" "));
+        }
+        screen.push('\n');
+    }
+
+    assert!(
+        screen.contains("▲ Warning: Model catalog unavailable"),
+        "{screen}"
+    );
+    let mut seen_warning = false;
+    for y in 0..height {
+        for x in 0..width {
+            let cell = buffer.cell((x, y)).expect("cell");
+            if cell.symbol() == "▲" {
+                assert_eq!(cell.fg, app.theme.warning);
+                seen_warning = true;
+            }
+        }
+    }
+    assert!(seen_warning, "no warning glyph was drawn: {screen}");
 }
 
 #[test]
@@ -4005,7 +4039,7 @@ fn resumed_swarm_history_omits_generated_name() {
 
     let resumed = draw(&mut app, 80, 30);
 
-    assert!(resumed.contains("swarm started"), "{resumed}");
+    assert!(resumed.contains("Swarm started"), "{resumed}");
     assert!(!resumed.contains("Start swarm"), "{resumed}");
     assert!(resumed.contains(&user_post), "user post lost: {resumed}");
     assert!(resumed.contains(&branch), "actual branch lost: {resumed}");

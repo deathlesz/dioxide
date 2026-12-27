@@ -771,6 +771,8 @@ async fn fetch(
 
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
 
+    let name = dx_core::route::display_name(id);
+
     Some(
         match tokio::time::timeout(timeout, provider.list_models()).await {
             Ok(Ok(models)) => Ok(models
@@ -780,9 +782,9 @@ async fn fetch(
                     model
                 })
                 .collect()),
-            Ok(Err(error)) => Err(format!("could not load the {id} model catalog: {error}")),
+            Ok(Err(error)) => Err(format!("could not load the {name} model catalog: {error}")),
             Err(_) => Err(format!(
-                "the {id} model catalog request timed out after {} ms",
+                "the {name} model catalog request timed out after {} ms",
                 timeout.as_millis()
             )),
         },
@@ -900,7 +902,7 @@ mod tests {
         assert_eq!(catalog.models[0].id, "vendor/shared");
         assert_eq!(catalog.warnings.len(), 1);
         assert!(
-            catalog.warnings[0].contains("opencode-go"),
+            catalog.warnings[0].contains("OpenCode Go"),
             "{:?}",
             catalog.warnings
         );
@@ -946,7 +948,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["router-model"]
         );
-        assert!(result.warnings[0].contains("openrouter"));
+        assert!(result.warnings[0].contains("OpenRouter"));
         assert_eq!(
             crate::catalog_cache::load(&openrouter, Route::OpenRouter),
             Some(result.models)
@@ -1111,7 +1113,7 @@ mod tests {
             ["vendor/shared"]
         );
         assert_eq!(catalog.warnings.len(), 1, "{catalog:?}");
-        assert!(catalog.warnings[0].contains("opencode-go"), "{catalog:?}");
+        assert!(catalog.warnings[0].contains("OpenCode Go"), "{catalog:?}");
     }
 
     #[tokio::test]

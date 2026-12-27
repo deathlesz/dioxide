@@ -1911,7 +1911,10 @@ fn provider_failure_message(route: &str, category: dx_core::error::ProviderFailu
         ),
     };
 
-    format!("{headline} · {route}\n{explanation} {next}")
+    format!(
+        "{headline} · {}\n{explanation} {next}",
+        dx_core::route::display_name(route)
+    )
 }
 
 #[cfg(test)]

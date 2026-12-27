@@ -15,8 +15,8 @@ pub type CategoryHook = fn(&Value) -> Option<ProviderFailure>;
 
 /// Classifies a refusal only the provider that sent it can explain.
 ///
-/// The arguments are the response status, the error envelope, its body collapsed
-/// into one line, and the wait the response's header named.
+/// The arguments are the response status, the error envelope, the safe error
+/// detail (or the generic fallback), and the wait the response's header named.
 pub type RefusalHook = fn(u16, &Value, &str, Option<u64>) -> Option<ProviderError>;
 
 /// The wait a refusal of the provider's own class is worth, when waiting can

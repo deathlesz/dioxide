@@ -1751,9 +1751,9 @@ mod tests {
 
     fn no_cancel_notice(state: &AppState) -> bool {
         state.transcript.entries.iter().all(|entry| match entry {
-            crate::state::Entry::Info(text) | crate::state::Entry::Error(text) => {
-                !text.to_ascii_lowercase().contains("cancel")
-            }
+            crate::state::Entry::Info(text)
+            | crate::state::Entry::Warning(text)
+            | crate::state::Entry::Error(text) => !text.to_ascii_lowercase().contains("cancel"),
             _ => true,
         })
     }

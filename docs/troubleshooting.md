@@ -103,11 +103,15 @@ Image previews probe terminal graphics support once after entering raw mode and 
 
 See [Sessions](sessions.md#rewind) for rewind behavior and [Keybindings](keybindings.md) for how to open rewind or pickers.
 
+### Provider errors
+
+Provider failures show the documented JSON `error.message` when the response parses into the provider's error envelope; unstructured bodies (for example an HTML error page) and missing fields fall back to a generic `provider returned HTTP <status>` message instead of echoing the body. OpenCode Go's `GoUsageLimitError` is classified as `Quota exhausted`, and route labels use display names such as `ChatGPT`, `OpenCode Go`, and `LiteLLM`. The full redacted error response is written to the diagnostic log at `warn` level.
+
 ### Headless output and diagnostics
 
 Expected user errors are concise: startup/preflight failures print one `dx: ...` line to stderr, leave stdout empty, exit 2, and create no new session (a resumed journal is left unchanged). Mid-turn failures print once on stdout (one `error:` line in text mode or one versioned `error` event in `--format json`), keep stderr empty, exit 1, and leave the prompt and failed model attempt in session history without inventing an assistant message.
 
-Tracing diagnostics default to `error` for noninteractive commands, so warning/info tracing is hidden unless you pass `--log warn`/`--log debug` or set `DX_LOG`. Startup configuration, trust, instruction, and skill warnings are still printed directly to stderr as `dx: warning: ...`; the TUI also warns when the planning sandbox is unavailable. ANSI colors are enabled only when stderr is a terminal and `NO_COLOR` is unset/empty; redirected stderr is plain text. The full-screen TUI writes logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard. No provider response bodies, tokens, tool arguments, or prompts are logged by default; include `dx --version --verbose` and sanitized output when asking for help.
+Tracing diagnostics default to `error` for noninteractive commands, so warning/info tracing is hidden unless you pass `--log warn`/`--log debug` or set `DX_LOG`. Startup configuration, trust, instruction, and skill warnings are still printed directly to stderr as `dx: warning: ...`; the TUI also warns when the planning sandbox is unavailable. ANSI colors are enabled only when stderr is a terminal and `NO_COLOR` is unset/empty; redirected stderr is plain text. The full-screen TUI writes logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard. Provider HTTP error bodies are logged at `warn` with the active bearer credential redacted, so the log keeps the full diagnostic detail; tokens, tool arguments, and prompts are not logged by default. Include `dx --version --verbose` and sanitized output when asking for help.
 
 ### Unanswered questions and swarms in headless runs
 

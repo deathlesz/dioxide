@@ -218,6 +218,7 @@ impl AppState {
 
         if selected {
             self.close_onboarding();
+            self.push_info("Onboarding complete — default model selected.");
             if let Some(message) = message {
                 self.refuse(format!(
                     "default model selected, but onboarding state was not saved: {message}"

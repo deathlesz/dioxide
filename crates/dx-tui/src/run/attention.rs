@@ -861,7 +861,7 @@ mod tests {
                 .transcript
                 .entries
                 .iter()
-                .any(|entry| matches!(entry, Entry::Info(text) if text.contains("keep me"))),
+                .any(|entry| matches!(entry, Entry::Warning(text) if text.contains("keep me"))),
             "{:?}",
             state.transcript.entries
         );

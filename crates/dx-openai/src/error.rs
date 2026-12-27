@@ -126,12 +126,15 @@ fn classify_with_secret(
     hooks: WireHooks,
     secret: Option<&str>,
 ) -> ProviderError {
+    let redacted_body = redact(body, secret.unwrap_or_default());
+    tracing::warn!(status, body = ?redacted_body, "provider error response");
+
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let payload = &parsed["error"];
-    let summary = summarize_redacted(body, secret);
+    let detail = error_detail(&parsed, secret);
 
     if let Some(refusal) = hooks.refusal
-        && let Some(error) = refusal(status, payload, &summary, retry_after_ms)
+        && let Some(error) = refusal(status, payload, &detail, retry_after_ms)
     {
         return scrub(error, secret);
     }
@@ -150,9 +153,30 @@ fn classify_with_secret(
     }
 
     scrub(
-        status_error(status, summary, retry_after_ms).classified(category),
+        status_error(status, detail, retry_after_ms).classified(category),
         secret,
     )
+}
+
+/// The user-facing detail for a rejected response.
+///
+/// Only a message carried by the documented JSON error envelope is shown; a
+/// body without a readable schema (HTML error pages, plain text) becomes a
+/// generic message instead of being echoed.
+fn error_detail(parsed: &serde_json::Value, secret: Option<&str>) -> String {
+    if let Some(message) = parsed
+        .get("error")
+        .and_then(|error| match error {
+            serde_json::Value::String(message) => Some(message.as_str()),
+            error => error.get("message").and_then(serde_json::Value::as_str),
+        })
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+    {
+        return summarize_redacted(message, secret);
+    }
+
+    "no error detail was provided".to_owned()
 }
 
 fn scrub(error: ProviderError, secret: Option<&str>) -> ProviderError {
@@ -207,6 +231,13 @@ pub fn in_band_error_with_secret(
     // error-body limit an HTTP rejection goes through. Summarize it too, so a
     // huge provider message cannot grow an event or an error display.
     let secret = secret.map(Secret::expose);
+    let redacted_payload = redact(&payload.to_string(), secret.unwrap_or_default());
+    let redacted_message = redact(&message, secret.unwrap_or_default());
+    tracing::warn!(
+        payload = ?redacted_payload,
+        message = ?redacted_message,
+        "provider in-band error"
+    );
     let message = summarize_redacted(&message, secret);
     let error = match status {
         Some(status) => status_error(status, message, None).classified(category),
@@ -508,8 +539,89 @@ mod tests {
 
         assert_eq!(
             bare.to_string(),
-            "provider payment required: no body detail"
+            "provider payment required: no error detail was provided"
         );
+        assert!(!bare.to_string().contains("no body detail"), "{bare}");
+    }
+
+    #[test]
+    fn only_schema_messages_are_shown_and_unstructured_bodies_stay_generic() {
+        let schema = classify(
+            500,
+            r#"{"error":{"type":"server_error","message":"gateway is warming up"}}"#,
+            None,
+            WireHooks::default(),
+        );
+        assert!(
+            schema.to_string().contains("gateway is warming up"),
+            "{schema}"
+        );
+        assert!(!schema.to_string().contains("\"error\""), "{schema}");
+
+        for body in [
+            "<html><body><h1>500 Unable to connect</h1></body></html>",
+            "plain text failure",
+            r#"{"unexpected":"raw envelope"}"#,
+        ] {
+            let error = classify(500, body, None, WireHooks::default());
+            let message = error.to_string();
+
+            assert!(
+                message.contains("provider returned HTTP 500"),
+                "{body}: {message}"
+            );
+            assert!(
+                message.contains("no error detail was provided"),
+                "{body}: {message}"
+            );
+            assert!(!message.contains(body), "{body}: {message}");
+        }
+    }
+
+    #[test]
+    fn the_full_provider_error_body_is_logged_with_the_secret_redacted() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("capture").extend_from_slice(bytes);
+
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let secret = "sk-CANARY-LOG-SECRET-TOKEN";
+        let body = format!("<html>full provider body {secret}</html>");
+        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let error = classify_with_secret(500, &body, None, WireHooks::default(), Some(secret));
+        let logged = String::from_utf8(capture.0.lock().expect("capture").clone()).unwrap();
+
+        assert!(logged.contains("full provider body"), "{logged}");
+        assert!(!logged.contains(secret), "{logged}");
+        assert!(logged.contains("[redacted]"), "{logged}");
+        assert!(!error.to_string().contains("full provider body"), "{error}");
     }
 
     #[test]

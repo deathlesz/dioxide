@@ -506,6 +506,16 @@ impl AppState {
         }
     }
 
+    /// Append one warning line and follow it when the transcript is at its tail.
+    pub fn push_warning(&mut self, text: impl Into<String>) {
+        let follow = !self.transcript.detached();
+        self.transcript.push_row(Entry::Warning(text.into()), None);
+
+        if follow {
+            self.transcript.jump_to_latest();
+        }
+    }
+
     /// Mark one committed entry rewritten in place.
     ///
     /// The layout rebuilds that entry alone: an append is already detected by

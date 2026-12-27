@@ -317,6 +317,14 @@ mod tests {
             assert!(state.onboarding.is_none(), "{label}: setup did not finish");
             assert!(state.status.contains("default model selected"));
             assert!(
+                state.transcript.entries.iter().any(|entry| matches!(
+                    entry,
+                    crate::state::Entry::Info(text)
+                        if text == "Onboarding complete — default model selected."
+                )),
+                "{label}: onboarding close left no transcript message"
+            );
+            assert!(
                 received.try_recv().is_err(),
                 "{label}: completion was sent separately instead of after selection"
             );
@@ -473,6 +481,37 @@ mod tests {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn unchanged_auth_snapshot_does_not_advance_onboarding() {
+        let mut state = state();
+        state.set_auth(auth_for(route::OPENROUTER));
+        state.begin_onboarding();
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::Provider)
+        );
+        assert!(
+            state.onboarding.as_ref().is_some_and(|o| o.offer_continue),
+            "an authenticated reopen should keep the provider step"
+        );
+
+        assert!(!state.apply_auth_snapshot(auth_for(route::OPENROUTER)));
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::Provider),
+            "a republished auth snapshot closed the provider step"
+        );
+
+        let mut connected = auth_for(route::OPENROUTER);
+        connected.chatgpt = crate::bridge::AuthKind::Stored;
+        assert!(state.apply_auth_snapshot(connected));
+        assert_eq!(
+            state.onboarding.as_ref().map(|onboarding| onboarding.step),
+            Some(OnboardingStep::Models),
+            "a new credential did not advance onboarding"
+        );
     }
 
     #[test]

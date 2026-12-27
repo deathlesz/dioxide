@@ -1908,7 +1908,7 @@ async fn a_catalog_failure_with_no_models_is_reported_once() {
 
     assert_eq!(
         stderr
-            .matches("could not load the litellm model catalog")
+            .matches("could not load the LiteLLM model catalog")
             .count(),
         1,
         "the failing catalog was reported more than once: {stderr}"

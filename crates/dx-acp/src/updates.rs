@@ -287,7 +287,10 @@ pub(crate) fn provider_failure_message(route: &str, category: ProviderFailure) -
         ),
     };
 
-    format!("{headline} · {route}\n{explanation} {next}")
+    format!(
+        "{headline} · {}\n{explanation} {next}",
+        dx_core::route::display_name(route)
+    )
 }
 
 fn content_v1(content: OutContent) -> v1::ContentBlock {
@@ -825,9 +828,9 @@ mod tests {
     }
 
     #[test]
-    fn provider_failure_wording_does_not_include_raw_response_text() {
+    fn provider_failure_wording_names_the_display_route_without_raw_response_text() {
         let message = provider_failure_message("litellm", ProviderFailure::CreditsExhausted);
         assert!(message.contains("Credits exhausted"));
-        assert!(message.contains("litellm"));
+        assert!(message.contains("· LiteLLM"), "{message}");
     }
 }

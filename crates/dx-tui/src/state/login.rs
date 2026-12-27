@@ -164,8 +164,27 @@ pub struct LoginApply {
 }
 
 impl AppState {
-    pub fn set_auth(&mut self, auth: AuthSnapshot) {
+    pub fn set_auth(&mut self, auth: AuthSnapshot) -> bool {
+        let changed = self.login.auth != auth;
         self.login.auth = auth;
+
+        changed
+    }
+
+    /// Apply a runtime auth publication and advance onboarding only when the
+    /// credential snapshot actually changed.
+    ///
+    /// Catalog settlement republishes the same snapshot; treating that as new
+    /// credentials would advance a reopened onboarding over the provider step
+    /// without the user choosing anything.
+    pub fn apply_auth_snapshot(&mut self, auth: AuthSnapshot) -> bool {
+        let changed = self.set_auth(auth);
+
+        if changed {
+            self.onboarding_authenticated();
+        }
+
+        changed
     }
 
     /// Open the provider picker, as bare `/login` does.

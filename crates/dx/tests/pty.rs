@@ -1522,7 +1522,7 @@ async fn a_session_without_a_configured_model_starts_model_less_and_remembers_th
     );
     session.send(b"\r");
     assert!(
-        session.wait_for_gone("Model", Duration::from_secs(20)),
+        session.wait_for_gone("Search:", Duration::from_secs(20)),
         "the picker never closed: {:?}",
         session.screen
     );
@@ -1918,7 +1918,7 @@ async fn the_terminal_is_restored_after_a_provider_error() {
     session.send(b"trigger an error\r");
 
     assert!(
-        session.wait_for("error:", Duration::from_secs(20)),
+        session.wait_for("Error:", Duration::from_secs(20)),
         "the provider error never appeared: {:?}",
         session.screen
     );
@@ -2159,7 +2159,7 @@ async fn classified_provider_errors_render_one_safe_route_labeled_row() {
     assert!(session.wait_for("Credits exhausted", Duration::from_secs(20)));
     let text = session.text();
     assert_eq!(text.matches("Credits exhausted").count(), 1, "{text}");
-    assert!(text.contains("Credits exhausted · litellm"), "{text}");
+    assert!(text.contains("Credits exhausted · LiteLLM"), "{text}");
     assert!(!session.screen.contains("private-provider-body"));
     let (success, _) = session.quit();
     assert!(success);
@@ -3210,7 +3210,7 @@ async fn a_failed_turn_holds_the_queue_until_alt_up() {
     gate.notify_one();
 
     assert!(
-        session.wait_for("error:", Duration::from_secs(20)),
+        session.wait_for("Error:", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -3298,7 +3298,7 @@ async fn the_picker_is_available_before_a_model_is_configured() {
     // The picker closes immediately, but the footer model is updated by the
     // driver's ModelChanged event, so the redraw is what proves the switch.
     assert!(
-        session.wait_for_gone("Model", Duration::from_secs(20)),
+        session.wait_for_gone("Search:", Duration::from_secs(20)),
         "the picker never closed: {:?}",
         session.screen
     );
@@ -7399,7 +7399,7 @@ async fn cancel_stops_an_in_flight_turn_and_says_so() {
         !session
             .screen
             .contains("turn cancelled while waiting for the model")
-            && !session.screen.contains("error:"),
+            && !session.screen.contains("Error:"),
         "cancellation added a synthetic error line: {:?}",
         session.screen
     );
@@ -9350,7 +9350,7 @@ async fn onboarding_litellm_sign_in_discovers_models_and_proceeds_to_composer() 
 
     session.send(b"\r");
     assert!(
-        session.wait_for_gone("Model", timeout),
+        session.wait_for_gone("Search:", timeout),
         "selecting a default model did not close the picker: {:?}",
         session.screen
     );
@@ -9383,6 +9383,11 @@ async fn onboarding_litellm_sign_in_discovers_models_and_proceeds_to_composer() 
         session.wait_for_gone("Set up dx", timeout),
         "onboarding stayed open after model selection: {:?}",
         session.text()
+    );
+    assert!(
+        session.wait_for_visible("Onboarding complete", timeout),
+        "onboarding close left no transcript message: {:?}",
+        session.screen
     );
 
     session.send(b"hello after onboarding\r");
@@ -9514,7 +9519,7 @@ async fn onboarding_authenticated_skip_reopen_reaches_models_without_reauthentic
 
     // Skip at the model picker, leaving a saved credential but no default.
     session.send(b"\x1b");
-    assert!(session.wait_for_gone("Model", timeout));
+    assert!(session.wait_for_gone("Search:", timeout));
     let onboarding = fixture.home.path().join("state/dx/onboarding.json");
     wait_for_file_contains(&onboarding, "skipped").await;
     assert!(
@@ -9551,7 +9556,7 @@ async fn onboarding_authenticated_skip_reopen_reaches_models_without_reauthentic
         session.visible
     );
     session.send(b"\r");
-    assert!(session.wait_for_gone("Model", timeout));
+    assert!(session.wait_for_gone("Search:", timeout));
     assert!(session.wait_for_visible("vendor/test-model", timeout));
     wait_for_file_contains(&onboarding, "completed").await;
     let remembered = fixture.home.path().join("state/dx/last_model.json");

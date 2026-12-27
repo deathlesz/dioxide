@@ -788,6 +788,49 @@ async fn opencode_non_retryable_statuses_and_quota_429_are_not_retried() {
 }
 
 #[tokio::test]
+async fn opencode_go_usage_limit_schema_is_classified_without_the_raw_envelope() {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": "GoUsageLimitError",
+            "message": "OpenCode Go usage limit reached (weekly, resets in 4h 11m)."
+        },
+        "metadata": {
+            "workspace": "ws-private-canary",
+            "limitName": "weekly",
+            "product": "go"
+        }
+    })
+    .to_string();
+    let server = FakeServer::start(vec![
+        Reply::status(429, body).with_header("retry-after", "0"),
+        Reply::sse(success_chunks("sentinel")),
+    ])
+    .await;
+    let client = retrying_client(&server);
+    let events = collect(&client, request("hi")).await;
+    let error = events
+        .iter()
+        .find_map(|event| event.as_ref().err())
+        .expect("an error");
+
+    assert_eq!(
+        error.category(),
+        Some(dx_core::error::ProviderFailure::QuotaExhausted),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("OpenCode Go usage limit reached"),
+        "{message}"
+    );
+    assert!(!message.contains("\"metadata\""), "{message}");
+    assert!(!message.contains("ws-private-canary"), "{message}");
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_eq!(server.requests().len(), 1, "a quota refusal is not retried");
+}
+
+#[tokio::test]
 async fn opencode_in_band_error_before_output_retries() {
     for status in [429, 500] {
         let frame = json!({

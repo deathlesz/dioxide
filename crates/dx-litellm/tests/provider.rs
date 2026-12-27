@@ -824,15 +824,18 @@ async fn gateway_refusals_never_echo_a_secret_from_the_error_body() {
 async fn ordinary_and_in_band_errors_never_echo_the_bearer_token() {
     let secret = "sk-litellm-CANARY-SECRET-TOKEN";
     let message = format!("{}{secret}", "x".repeat(500));
-    for reply in [
-        Reply::status(500, message.clone()),
-        Reply::sse(vec![
-            format!(
-                "data: {}\n\n",
-                json!({"error":{"code":502,"message":message}})
-            )
-            .into_bytes(),
-        ]),
+    for (reply, structured) in [
+        (Reply::status(500, message.clone()), false),
+        (
+            Reply::sse(vec![
+                format!(
+                    "data: {}\n\n",
+                    json!({"error":{"code":502,"message":message}})
+                )
+                .into_bytes(),
+            ]),
+            true,
+        ),
     ] {
         let server = FakeServer::start(vec![reply]).await;
         let client = LiteLlmClient::with_base_url(server.base_url(), secret).expect("client");
@@ -841,7 +844,15 @@ async fn ordinary_and_in_band_errors_never_echo_the_bearer_token() {
         let events = collect(&client, prompt).await;
         let error = failure(&events);
         assert!(!format!("{error:?}").contains("sk-litellm"));
-        assert!(error.to_string().contains("[redacted]"), "{error}");
+        if structured {
+            assert!(error.to_string().contains("[redacted]"), "{error}");
+        } else {
+            assert!(
+                error.to_string().contains("no error detail was provided"),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&"x".repeat(500)), "{error}");
+        }
     }
 }
 

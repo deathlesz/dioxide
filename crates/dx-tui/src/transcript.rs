@@ -4368,14 +4368,33 @@ fn build_entry_with_images(
 
             (layout, placements)
         }
-        Entry::Info(text) => (notice_entry(text, "", "info", width, theme), Vec::new()),
+        Entry::Info(text) => (
+            notice_entry(&capitalize_initial(text), "", "info", width, theme),
+            Vec::new(),
+        ),
+        Entry::Warning(text) => (
+            notice_entry(
+                &format!("Warning: {}", capitalize_initial(text)),
+                "",
+                "warning",
+                width,
+                theme,
+            ),
+            Vec::new(),
+        ),
         Entry::Notice {
             title,
             body,
             status,
         } => (notice_entry(title, body, status, width, theme), Vec::new()),
         Entry::Error(text) => (
-            notice_entry(&format!("error: {text}"), "", "error", width, theme),
+            notice_entry(
+                &format!("Error: {}", capitalize_initial(text)),
+                "",
+                "error",
+                width,
+                theme,
+            ),
             Vec::new(),
         ),
         Entry::MemberFailure { agent, message } => (
@@ -4630,19 +4649,18 @@ fn markdown_entry(text: &str, width: usize, theme: &Theme) -> EntryLayout {
 }
 
 fn notice_entry(title: &str, body: &str, status: &str, width: usize, theme: &Theme) -> EntryLayout {
-    let failed = status == "error";
-    let color = if failed { theme.error } else { theme.fg };
+    let (color, glyph, glyph_color) = match status {
+        "error" => (theme.error, "✗ ", theme.error),
+        "warning" => (theme.warning, "▲ ", theme.warning),
+        _ => (theme.fg, "◆ ", theme.accent),
+    };
     let dim = Style::default().fg(theme.dim);
     let inner = width.saturating_sub(2).max(1);
     let mut title_rows = text_rows(title, inner, Style::default().fg(color));
     let mut header = title_rows.next().unwrap_or_default();
-    header.spans.insert(
-        0,
-        Span::styled(
-            if failed { "✗ " } else { "◆ " },
-            Style::default().fg(if failed { theme.error } else { theme.accent }),
-        ),
-    );
+    header
+        .spans
+        .insert(0, Span::styled(glyph, Style::default().fg(glyph_color)));
     let mut lines = vec![header];
     lines.extend(title_rows.map(indent_details));
     if !body.trim().is_empty() {
@@ -4654,6 +4672,15 @@ fn notice_entry(title: &str, body: &str, status: &str, width: usize, theme: &The
 fn indent_details(mut line: Line<'static>) -> Line<'static> {
     line.spans.insert(0, Span::raw("  "));
     line
+}
+
+fn capitalize_initial(text: &str) -> String {
+    let mut chars = text.chars();
+
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn reasoning_entry(
@@ -5741,7 +5768,7 @@ mod tests {
         let restored = plain(&layout);
 
         assert_eq!(restored.len(), 1);
-        assert!(restored[0].contains("restored"), "{restored:?}");
+        assert!(restored[0].contains("Restored"), "{restored:?}");
     }
 
     #[test]
@@ -6345,7 +6372,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("compacted 4 messages")),
+                .any(|line| line.contains("Compacted 4 messages")),
             "{lines:?}"
         );
     }

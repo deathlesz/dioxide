@@ -1,6 +1,6 @@
 //! What OpenCode Go adds to the shared chat-completions wire.
 
-use dx_core::error::ProviderError;
+use dx_core::error::{ProviderError, ProviderFailure};
 use dx_core::metrics::ChargeSource;
 use dx_core::provider::{ProviderRequest, ReasoningEffort};
 use dx_core::usage::Usage;
@@ -35,8 +35,17 @@ pub fn chat_body(request: &ProviderRequest) -> Result<Value, ProviderError> {
 pub fn hooks() -> WireHooks {
     WireHooks {
         usage: Some(opencode_usage),
+        category: Some(category),
         replay_reasoning: true,
         ..WireHooks::default()
+    }
+}
+
+/// OpenCode Go's public error envelope names quota failures in `error.type`.
+fn category(payload: &Value) -> Option<ProviderFailure> {
+    match payload.get("type").and_then(Value::as_str)? {
+        "GoUsageLimitError" => Some(ProviderFailure::QuotaExhausted),
+        _ => None,
     }
 }
 
