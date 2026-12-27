@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::model_select::ModelPin;
 use crate::private_state;
-use crate::providers::Route;
 use crate::state::StatePaths;
 
 /// File name inside the dx state directory.
@@ -65,20 +64,7 @@ pub(crate) fn load_authenticated(
 ) -> Option<ModelPin> {
     let pin = load(paths)?;
 
-    route_authenticated(auth, pin.route).then_some(pin)
-}
-
-/// Whether one route's credential is currently configured, by the source table
-/// a frontend already resolved.
-pub(crate) fn route_authenticated(auth: &crate::AuthSources, route: Route) -> bool {
-    let source = match route {
-        Route::OpenRouter => auth.openrouter,
-        Route::OpencodeGo => auth.opencode_go,
-        Route::ChatGpt => auth.chatgpt,
-        Route::Litellm => auth.litellm,
-    };
-
-    source != crate::auth::AuthSource::Missing
+    auth.route_authenticated(pin.route).then_some(pin)
 }
 
 fn read_document(file: &Path) -> std::io::Result<Option<Vec<u8>>> {

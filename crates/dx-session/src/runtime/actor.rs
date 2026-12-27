@@ -2445,6 +2445,7 @@ pub(super) async fn open_with_capacity(
         session_id: session_id.clone(),
         project_root: project_root.clone(),
         model: session.agent.model().to_owned(),
+        route: session.selected_route(),
         mode: session.mode,
         reasoning_effort: session.agent.reasoning_effort(),
         supports_reasoning: session.agent.supports_reasoning(),

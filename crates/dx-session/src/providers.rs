@@ -73,6 +73,16 @@ impl Route {
             Self::Litellm => "LiteLLM",
         }
     }
+
+    /// The concise, actionable message for a selected route with no credential.
+    pub fn missing_credentials_message(self) -> String {
+        match self {
+            Self::OpenRouter => "OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.".to_owned(),
+            Self::OpencodeGo => "OpenCode Go credentials are missing. Run dx login opencode-go or set OPENCODE_GO_API_KEY.".to_owned(),
+            Self::Litellm => "LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.".to_owned(),
+            Self::ChatGpt => "ChatGPT credentials are missing. Run dx login chatgpt.".to_owned(),
+        }
+    }
 }
 
 /// The merged catalog: every discovered model, plus one warning per
@@ -643,15 +653,7 @@ impl RoutingProvider {
 /// A route without a credential is an error, never a reason to send the same
 /// model id to another provider.
 fn unavailable(route: Route) -> ProviderError {
-    match route {
-        Route::ChatGpt => subscription_unavailable(),
-        Route::OpenRouter | Route::OpencodeGo | Route::Litellm => ProviderError::Auth(format!(
-            "no {} credential is configured; run `dx login {}` or `/login {}` and try again",
-            route.id(),
-            route.id(),
-            route.id()
-        )),
-    }
+    ProviderError::Auth(route.missing_credentials_message())
 }
 
 struct ChatGptSource {
@@ -1027,7 +1029,7 @@ mod tests {
         catalog(&routing).await;
         assert!(
             matches!(routing.stream_with(Route::ChatGpt, request).next().await,
-        Some(Err(ProviderError::Auth(message))) if message.contains("requires sign-in"))
+        Some(Err(ProviderError::Auth(message))) if message.contains("ChatGPT credentials are missing"))
         );
     }
 

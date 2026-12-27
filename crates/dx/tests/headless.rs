@@ -110,7 +110,8 @@ impl Project {
             .env_remove("DX_TEST_CODEMODE_WORKER")
             .env_remove("DX_TEST_CODEMODE_PROBE")
             .env_remove("DX_MODEL")
-            .env_remove("DX_MODE");
+            .env_remove("DX_MODE")
+            .env_remove("NO_COLOR");
 
         // The loopback fake server is the only endpoint; a proxy from the
         // developer shell would intercept it.
@@ -154,6 +155,8 @@ async fn diagnostics_correlate_requests_without_logging_content() {
         command.env_remove("RUST_LOG").env_remove("DX_LOG");
         if debug {
             command.env("DX_LOG", "debug");
+        } else if fail {
+            command.env("DX_LOG", "warn");
         }
 
         let output = command
@@ -187,6 +190,10 @@ async fn diagnostics_correlate_requests_without_logging_content() {
                 "{line}"
             );
         }
+        assert!(
+            !log.contains('\u{1b}'),
+            "ANSI on redirected stderr: {log:?}"
+        );
         assert!(!json_lines(&output.stdout).is_empty());
     }
 }
@@ -246,9 +253,9 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .assert()
         .failure()
         .stderr(
-            predicates::str::contains("no litellm credential")
+            predicates::str::contains("LiteLLM credentials are missing")
                 .and(predicates::str::contains("dx login litellm"))
-                .and(predicates::str::contains("/login litellm")),
+                .and(predicates::str::contains("set LITELLM_API_KEY")),
         );
     project
         .command()
@@ -262,9 +269,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
         .args(["run", "go", "--model", "chatgpt:vendor/test-model"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains(
-            "ChatGPT subscription requires sign-in",
-        ));
+        .stderr(predicates::str::contains("ChatGPT credentials are missing"));
     // Resume follows the session's saved pin when configuration does not
     // choose one (a configured model outranks the saved pin).
     project.write(".dx/config.toml", "[provider]\n");
@@ -278,7 +283,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
     let baseline = std::fs::read_to_string(&journal).unwrap();
     assert!(baseline.contains(r#""provider":"litellm""#));
     for (route, message) in [
-        ("chatgpt", "ChatGPT subscription requires sign-in"),
+        ("chatgpt", "ChatGPT credentials are missing"),
         ("openai", "unsupported billing route"),
     ] {
         std::fs::write(
@@ -2206,17 +2211,198 @@ async fn provider_failures_are_actionable_and_nonzero() {
 
     assert_eq!(output.status.code(), Some(1));
 
-    let events = json_lines(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.is_empty(), "failure repeated on stderr: {stderr:?}");
 
+    let events = json_lines(&output.stdout);
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"]["type"] == json!("error"))
+        .collect();
+
+    assert_eq!(errors.len(), 1, "{events:?}");
     assert!(
-        events.iter().any(|event| {
-            event["event"]["type"] == json!("error")
-                && event["event"]["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("authentication")
-        }),
+        errors[0]["event"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("authentication"),
         "{events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_credentials_fail_before_a_session_or_provider_request() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
+    let project = Project::new(&server);
+    let sessions = project.home.path().join("state/dx/sessions");
+
+    for (pin, message) in [
+        (
+            "openrouter:vendor/test-model",
+            "OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.",
+        ),
+        (
+            "opencode-go:vendor/test-model",
+            "OpenCode Go credentials are missing. Run dx login opencode-go or set OPENCODE_GO_API_KEY.",
+        ),
+        (
+            "litellm:vendor/test-model",
+            "LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.",
+        ),
+        (
+            "chatgpt:vendor/test-model",
+            "ChatGPT credentials are missing. Run dx login chatgpt.",
+        ),
+    ] {
+        project.write(
+            ".dx/config.toml",
+            &format!("[provider]\nmodel = \"{pin}\"\n"),
+        );
+
+        for args in [
+            vec!["run", "hello"],
+            vec!["run", "hello", "--format", "json"],
+        ] {
+            let mut command = project.command();
+            command
+                .env_remove("LITELLM_API_KEY")
+                .env_remove("DX_LOG")
+                .env_remove("RUST_LOG")
+                .args(&args);
+            let output = command.output().expect("run dx");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(2), "{pin} {args:?}: {stderr}");
+            assert!(
+                output.stdout.is_empty(),
+                "{pin} {args:?}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert_eq!(stderr, format!("dx: {message}\n"), "{pin} {args:?}");
+        }
+    }
+
+    let entries = match std::fs::read_dir(&sessions) {
+        Ok(entries) => entries.filter_map(Result::ok).count(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => panic!("sessions dir: {error}"),
+    };
+    assert_eq!(entries, 0, "missing credentials created a saved session");
+    assert!(server.requests().is_empty(), "{:?}", server.requests());
+    assert_eq!(server.models_requests(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_failure_is_reported_once_and_kept_in_session_history() {
+    let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
+    let project = Project::new(&server);
+
+    let mut command = project.command();
+    command.env_remove("DX_LOG").env_remove("RUST_LOG");
+    let output = command
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.is_empty(), "failure repeated on stderr: {stderr:?}");
+
+    let events = json_lines(&output.stdout);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["v"], json!(1));
+        assert_eq!(event["seq"], json!(index as u64 + 1));
+    }
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"]["type"] == json!("error"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert!(
+        errors[0]["event"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("authentication"),
+        "{events:?}"
+    );
+
+    let id = session_id(&project);
+    let journal = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let messages = journal_records(&journal, "message");
+    assert!(
+        messages.iter().any(|record| {
+            record["message"]["role"] == json!("user")
+                && record["message"]["content"]
+                    .as_array()
+                    .is_some_and(|content| {
+                        content.iter().any(|part| part["text"] == json!("hello"))
+                    })
+        }),
+        "{messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|record| record["message"]["role"] == json!("assistant")),
+        "a failed attempt has no assistant message: {messages:?}"
+    );
+    assert_eq!(journal_records(&journal, "model_attempt").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mid_turn_failure_in_text_mode_is_reported_once_on_stdout() {
+    let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
+    let project = Project::new(&server);
+
+    let mut command = project.command();
+    command.env_remove("DX_LOG").env_remove("RUST_LOG");
+    let output = command.args(["run", "hello"]).output().expect("run dx");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.is_empty(), "failure repeated on stderr: {stderr:?}");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("error:"))
+            .count(),
+        1,
+        "{stdout}"
+    );
+    assert!(stdout.contains("authentication"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirected_stderr_has_no_ansi_at_warn_verbosity() {
+    let server = FakeServer::start_with_models_reply(
+        vec![Reply::body(text_stream("fallback answer"))],
+        Reply::status(500, "{\"error\":\"catalog down\"}"),
+    )
+    .await;
+    let project = Project::new(&server);
+
+    let mut command = project.command();
+    command.env("DX_LOG", "warn").env_remove("RUST_LOG");
+    let output = command
+        .args(["run", "hello", "--format", "json"])
+        .output()
+        .expect("run dx");
+
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("could not load model metadata"),
+        "{stderr:?}"
+    );
+    assert!(
+        !stderr.contains('\u{1b}'),
+        "ANSI on redirected stderr: {stderr:?}"
     );
 }
 

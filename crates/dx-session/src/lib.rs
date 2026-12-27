@@ -60,5 +60,19 @@ pub struct AuthSources {
     pub litellm: auth::AuthSource,
 }
 
+impl AuthSources {
+    /// Whether one route's credential is configured in the resolved sources.
+    pub fn route_authenticated(&self, route: providers::Route) -> bool {
+        let source = match route {
+            providers::Route::OpenRouter => self.openrouter,
+            providers::Route::OpencodeGo => self.opencode_go,
+            providers::Route::ChatGpt => self.chatgpt,
+            providers::Route::Litellm => self.litellm,
+        };
+
+        source != auth::AuthSource::Missing
+    }
+}
+
 #[cfg(test)]
 mod journal_read;

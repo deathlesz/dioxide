@@ -319,9 +319,12 @@ fn litellm_logout_cli(paths: &StatePaths) -> i32 {
 }
 
 fn init_tracing(level: Option<&str>, full_screen: bool, paths: &StatePaths) {
+    // The full-screen interface logs to a private file; other commands keep
+    // stderr to concise user errors unless diagnostics are requested.
+    let default = if full_screen { "warn" } else { "error" };
     let filter = match level {
-        Some(level) => EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("warn")),
-        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
+        Some(level) => EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new(default)),
+        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default)),
     };
 
     if full_screen {
@@ -329,8 +332,10 @@ fn init_tracing(level: Option<&str>, full_screen: bool, paths: &StatePaths) {
 
         install_diagnostics(DashboardLog::new(path), filter, Some(false));
     } else {
-        // Keep the subscriber's own color decision, including `NO_COLOR`.
-        install_diagnostics(std::io::stderr, filter, None);
+        let ansi = std::io::stderr().is_terminal()
+            && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+
+        install_diagnostics(std::io::stderr, filter, Some(ansi));
     }
 }
 
@@ -826,7 +831,7 @@ fn headless_inputs(
 
             exit::USAGE
         })?),
-        None => runtime::OpenTarget::New { lazy: false },
+        None => runtime::OpenTarget::New { lazy: true },
     };
 
     // Any configured model (--model, DX_MODEL or provider.model) outranks a

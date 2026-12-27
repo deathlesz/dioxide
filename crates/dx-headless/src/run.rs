@@ -46,6 +46,7 @@ enum PumpOutcome {
 struct PumpResult {
     outcome: PumpOutcome,
     writer_stop: WriterStop,
+    rendered_error: bool,
 }
 
 /// The supervisor's handle to the task that owns the event receiver and
@@ -94,6 +95,7 @@ impl RunningPump {
                 Err(_) => PumpResult {
                     outcome: PumpOutcome::WriterClosed,
                     writer_stop: WriterStop::Abandoned,
+                    rendered_error: false,
                 },
             });
         }
@@ -116,6 +118,7 @@ async fn pump_loop(
     mut tail: watch::Receiver<Option<tokio::time::Instant>>,
 ) -> PumpResult {
     let mut delivered_seq = 0_u64;
+    let mut rendered_error = false;
     let mut tail_deadline = *tail.borrow_and_update();
 
     let outcome = loop {
@@ -132,6 +135,10 @@ async fn pump_loop(
                 let EventKind::Agent { event, .. } = record.kind else {
                     continue;
                 };
+                let is_error = matches!(
+                    event.as_ref(),
+                    dx_core::event::AgentEvent::Error { .. }
+                );
 
                 delivered_seq += 1;
                 let sequenced = SequencedEvent {
@@ -140,7 +147,7 @@ async fn pump_loop(
                 };
 
                 match send_public(&writer, sequenced, &mut tail, &mut tail_deadline).await {
-                    PumpSend::Queued => {}
+                    PumpSend::Queued => rendered_error |= is_error,
                     PumpSend::Closed => break PumpOutcome::WriterClosed,
                     PumpSend::Stalled => break PumpOutcome::TailStalled,
                 }
@@ -152,6 +159,7 @@ async fn pump_loop(
     PumpResult {
         outcome,
         writer_stop,
+        rendered_error,
     }
 }
 
@@ -255,6 +263,19 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
             refuse_pending_input: true,
         },
     };
+    let auth_sources = options.services.auth_sources;
+    if let Some(route) = options
+        .settings
+        .model
+        .as_deref()
+        .and_then(|model| dx_session::ModelPin::parse(model).ok())
+        .map(|pin| pin.route)
+        && !auth_sources.route_authenticated(route)
+    {
+        eprintln!("dx: {}", route.missing_credentials_message());
+        return exit::USAGE;
+    }
+
     let model_error = options.settings.require_model().err();
     let already_reported: Vec<_> = options
         .settings
@@ -285,6 +306,14 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
         && let Some(error) = model_error
     {
         eprintln!("dx: {error}");
+        let _ = handle.shutdown().await;
+
+        return exit::USAGE;
+    }
+
+    let info = handle.startup_info();
+    if !info.model.trim().is_empty() && !auth_sources.route_authenticated(info.route) {
+        eprintln!("dx: {}", info.route.missing_credentials_message());
         let _ = handle.shutdown().await;
 
         return exit::USAGE;
@@ -425,8 +454,19 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
     signal_task.abort();
 
     let pump_result = pump_result.expect("the pump loop stops with a result");
-
+    let rendered_error = pump_result.rendered_error;
     let write_error = pump_write_error(pump_result).or(write_error);
+
+    if termination.is_none()
+        && write_error.is_none()
+        && setup_error.is_none()
+        && !rendered_error
+        && let Some(Err(error)) = &turn_outcome
+        && !matches!(error, SessionError::Agent(dx_core::AgentError::Cancelled))
+    {
+        eprintln!("dx: {error}");
+    }
+
     headless_exit_code(turn_outcome, setup_error, write_error, termination)
 }
 
@@ -575,11 +615,7 @@ pub(crate) fn headless_exit_code(
         }
         Ok(_) => exit::SUCCESS,
         Err(SessionError::Agent(dx_core::AgentError::Cancelled)) => exit::INTERRUPTED,
-        Err(error) => {
-            eprintln!("dx: {error}");
-
-            exit::FAILURE
-        }
+        Err(_) => exit::FAILURE,
     }
 }
 

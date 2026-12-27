@@ -33,6 +33,8 @@ pub struct StartupInfo {
     pub session_id: String,
     pub project_root: std::path::PathBuf,
     pub model: String,
+    /// The billing route the opened model pin selects.
+    pub route: crate::providers::Route,
     pub mode: Mode,
     pub reasoning_effort: ReasoningEffort,
     pub supports_reasoning: Option<bool>,
