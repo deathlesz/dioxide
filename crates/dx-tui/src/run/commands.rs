@@ -109,6 +109,7 @@ fn dispatch_command_with_delivery(
         "/compact" => compact_context(state, commands),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
+        "/onboarding" => open_onboarding(state),
         "/latest" => state.jump_to_latest(),
         "/model" => select_model(state, commands, argument),
         "/attach" => attach_file(state, commands, argument),
@@ -248,6 +249,21 @@ fn log_out(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, arg
             "usage: /logout <litellm|openrouter|opencode-go|chatgpt> (litellm removes its saved URL too)",
         );
     }
+}
+
+/// Reopen guided setup at the provider step.
+fn open_onboarding(state: &mut AppState) {
+    if state.busy {
+        state.refuse("finish the current turn before opening onboarding");
+
+        return;
+    }
+    if state.login.modal.is_some() || state.login.picker.is_some() {
+        state.refuse("finish signing in before opening onboarding");
+
+        return;
+    }
+    state.begin_onboarding();
 }
 
 /// Open the drawer `↓` opens for the state on screen.

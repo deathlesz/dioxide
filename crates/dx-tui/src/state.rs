@@ -24,6 +24,7 @@ mod history;
 mod login;
 mod member;
 mod mention;
+mod onboarding;
 mod overlays;
 mod processes;
 mod queue;
@@ -47,6 +48,10 @@ pub use login::{LitellmLoginStage, Login, LoginApply, LoginModal, LoginOrigin};
 pub use member::MemberView;
 pub use mention::{
     ComposerRoute, PromptRoute, SkillTarget, route_composer, route_prompt, skill_target,
+};
+pub use onboarding::{
+    Onboarding, OnboardingStep, PROVIDERS as ONBOARDING_PROVIDERS,
+    SKIP_DESCRIPTION as ONBOARDING_SKIP_DESCRIPTION, SKIP_LABEL as ONBOARDING_SKIP_LABEL,
 };
 pub use overlays::{Overlays, PlanAction, PlanChoice, UsagePanel, UsagePanelScope, UsageSection};
 pub(crate) use overlays::{UsagePanelData, picker_position, tab_step};
@@ -603,6 +608,8 @@ pub struct AppState {
     pub queue: Queue,
     /// The active credential and the `/login` modal.
     pub login: Login,
+    /// Guided first-run setup while it is open.
+    pub onboarding: Option<Onboarding>,
     /// The merged catalog, the model picker, and the selected route's limits.
     pub catalog: Catalog,
     /// The selected model's reasoning capability, effort, and picker.
@@ -670,6 +677,7 @@ impl AppState {
             usage: UsageTotals::default(),
             queue: Queue::default(),
             login: Login::default(),
+            onboarding: None,
             catalog: Catalog::default(),
             reasoning: Reasoning::default(),
             completions: Completions::default(),

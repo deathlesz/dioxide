@@ -77,6 +77,7 @@ impl AppState {
         if !self.completions.dismissed {
             self.refresh_completions_after_catalog();
         }
+        self.sync_onboarding_models();
     }
 
     /// Replace the model list used by the picker, preserving the selection.

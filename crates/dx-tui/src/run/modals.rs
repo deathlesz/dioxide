@@ -12,7 +12,7 @@ use crate::state::AppState;
 
 use super::commands::activate_command;
 
-enum PickerInput {
+pub(super) enum PickerInput {
     Close,
     Confirm,
     Move(bool),
@@ -20,7 +20,7 @@ enum PickerInput {
     Ignore,
 }
 
-fn picker_input(key: KeyEvent, search: Option<&mut crate::edit::Editor>) -> PickerInput {
+pub(super) fn picker_input(key: KeyEvent, search: Option<&mut crate::edit::Editor>) -> PickerInput {
     match key.code {
         KeyCode::Esc => PickerInput::Close,
         KeyCode::Enter => PickerInput::Confirm,

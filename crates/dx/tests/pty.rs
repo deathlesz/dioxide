@@ -9034,3 +9034,339 @@ async fn pty_removed_slash_forms_are_rejected_inline() {
     let (success, _screen) = session.quit();
     assert!(success);
 }
+
+/// Wait for a state file to contain `needle`, both for async writes landing.
+async fn wait_for_file_contains(path: &std::path::Path, needle: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && text.contains(needle)
+        {
+            return text;
+        }
+
+        assert!(
+            Instant::now() < deadline,
+            "{} never contained {needle:?}: {}",
+            path.display(),
+            std::fs::read_to_string(path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_run_onboarding_skips_persists_and_reopens() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::with_config(&server, "");
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start_command(fixture.command_without_key());
+
+    assert!(
+        session.wait_for_visible("Set up dx", timeout),
+        "the unconfigured launch did not open onboarding: {:?}",
+        session.screen
+    );
+    assert!(session.wait_for_visible("Skip for now", timeout));
+    for provider in ["ChatGPT", "OpenRouter", "OpenCode Go", "LiteLLM"] {
+        assert!(
+            session.wait_for_visible(provider, timeout),
+            "onboarding did not offer {provider}: {:?}",
+            session.screen
+        );
+    }
+
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("Set up dx", timeout),
+        "Escape did not skip onboarding: {:?}",
+        session.screen
+    );
+    let onboarding = fixture.home.path().join("state/dx/onboarding.json");
+    let document = wait_for_file_contains(&onboarding, "skipped").await;
+    assert!(document.contains("skipped"), "{document}");
+
+    let (success, _screen) = session.quit();
+    assert!(success);
+
+    let mut again = Session::start_command(fixture.command_without_key());
+    assert!(again.wait_for_ready(timeout));
+    assert!(
+        again.wait_for_input_ready(timeout),
+        "the skipped start never reached the composer: {:?}",
+        again.screen
+    );
+    assert!(
+        !again.text().contains("Set up dx"),
+        "a skipped installation opened onboarding again: {:?}",
+        again.text()
+    );
+
+    again.send(b"/onboarding\r");
+    assert!(
+        again.wait_for_visible("Set up dx", timeout),
+        "/onboarding did not reopen onboarding: {:?}",
+        again.screen
+    );
+    for _ in 0..4 {
+        again.send(b"\x1b[B");
+    }
+    again.send(b"\r");
+    assert!(
+        again.wait_for_gone("Set up dx", timeout),
+        "selecting Skip for now did not close onboarding: {:?}",
+        again.screen
+    );
+    assert!(again.quit().0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onboarding_offers_all_four_sign_in_flows_and_cancel_returns() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::with_config(&server, "");
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start_command(fixture.command_without_key());
+
+    assert!(session.wait_for_visible("Set up dx", timeout));
+    assert!(session.wait_for_visible("ChatGPT", timeout));
+
+    // ChatGPT is first and already highlighted.
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("auth.openai.com", timeout),
+        "onboarding did not start ChatGPT sign-in: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.text().contains("Set up dx"),
+        "the login prompt did not cover the onboarding overlay: {:?}",
+        session.text()
+    );
+    session.send(b"\x1b");
+    assert!(
+        session.wait_for_gone("ctrl+o open browser", timeout),
+        "cancelling ChatGPT sign-in did not close the modal: {:?}",
+        session.screen
+    );
+    assert!(session.wait_for_visible("Set up dx", timeout));
+
+    // Walk the remaining providers from OpenRouter (index 1) down in order.
+    for (label, prompt) in [
+        ("OpenRouter", "API key"),
+        ("OpenCode Go", "API key"),
+        ("LiteLLM", "Gateway URL"),
+    ] {
+        session.send(b"\x1b[B\r");
+        assert!(
+            session.wait_for_gone("Set up dx", timeout),
+            "onboarding did not cover itself for {label} sign-in: {:?}",
+            session.text()
+        );
+        assert!(
+            session.wait_for_visible(prompt, timeout) && session.wait_for_visible(label, timeout),
+            "onboarding did not start {label} sign-in: {:?}",
+            session.text()
+        );
+        session.send(b"\x1b");
+        assert!(
+            session.wait_for_visible("Set up dx", timeout),
+            "cancelling {label} sign-in did not return to onboarding: {:?}",
+            session.text()
+        );
+    }
+
+    session.send(b"\x1b");
+    assert!(session.wait_for_gone("Set up dx", timeout));
+    let (success, screen) = session.quit();
+    assert!(success, "{screen:?}");
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onboarding_litellm_sign_in_discovers_models_and_proceeds_to_composer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeServer::start(vec![Reply::body(text_stream("ONBOARDED-ANSWER"))]).await;
+    let fixture = TuiFixture::with_config(&server, "");
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start_command(fixture.command_without_key());
+
+    assert!(session.wait_for_visible("Set up dx", timeout));
+
+    // LiteLLM is the fourth provider.
+    session.send(b"\x1b[B\x1b[B\x1b[B\r");
+    assert!(
+        session.wait_for_visible("Gateway URL", timeout),
+        "LiteLLM sign-in did not ask for the gateway URL: {:?}",
+        session.screen
+    );
+    // Blank keeps LITELLM_BASE_URL, which points at the loopback server.
+    session.send(b"\r");
+    assert!(
+        session.wait_for_visible("API key", timeout),
+        "LiteLLM sign-in did not ask for the masked key: {:?}",
+        session.screen
+    );
+    session.send(b"onboarding-litellm-secret\r");
+
+    assert!(
+        session.wait_for_visible("vendor/test-model", timeout),
+        "authenticated onboarding never discovered models: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("Model", timeout),
+        "model discovery did not open the model picker: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.screen.contains("onboarding-litellm-secret"),
+        "the saved key appeared on the terminal: {:?}",
+        session.screen
+    );
+
+    session.send(b"\r");
+    assert!(
+        session.wait_for_gone("Model", timeout),
+        "selecting a default model did not close the picker: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_visible("vendor/test-model", timeout),
+        "the selected default model did not reach the footer: {:?}",
+        session.screen
+    );
+
+    let state = fixture.home.path().join("state/dx/onboarding.json");
+    let document = wait_for_file_contains(&state, "completed").await;
+    assert_eq!(
+        std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "onboarding state is not owner-only"
+    );
+    let _ = document;
+    let remembered = fixture.home.path().join("state/dx/last_model.json");
+    let remembered = wait_for_file_contains(&remembered, "litellm:vendor/test-model").await;
+    assert!(remembered.contains("litellm:vendor/test-model"));
+    let auth = fixture.home.path().join("state/dx/auth.json");
+    let auth_document = wait_for_file_contains(&auth, "onboarding-litellm-secret").await;
+    assert!(auth_document.contains("onboarding-litellm-secret"));
+    assert_eq!(
+        std::fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the saved credential is not owner-only"
+    );
+    assert!(
+        !session.text().contains("Set up dx"),
+        "onboarding stayed open after model selection: {:?}",
+        session.text()
+    );
+
+    session.send(b"hello after onboarding\r");
+    assert!(
+        session.wait_for("ONBOARDED-ANSWER", timeout),
+        "the composer did not proceed directly after setup: {:?}",
+        session.screen
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(
+        requests[0].body["model"],
+        serde_json::json!("vendor/test-model")
+    );
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer onboarding-litellm-secret")
+    );
+
+    let (success, screen) = session.quit();
+    assert!(success, "{screen:?}");
+    assert!(!screen.contains("onboarding-litellm-secret"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_tui_bypasses_onboarding_even_when_unconfigured() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("RESUME-BYPASS-ANSWER"))]).await;
+    let fixture = TuiFixture::new(&server);
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(timeout));
+    session.send(b"RESUME-BYPASS-PROMPT\r");
+    assert!(session.wait_for("RESUME-BYPASS-ANSWER", timeout));
+    let id = single_session_id(&fixture);
+    assert!(session.quit().0);
+
+    // The installation now looks unconfigured: no model, no credentials.
+    std::fs::write(fixture.project.path().join(".dx/config.toml"), "").expect("clear config");
+    let mut command = fixture.command_without_key();
+    command.arg("--resume");
+    command.arg(&id);
+    let mut resumed = Session::start_command(command);
+
+    assert!(resumed.wait_for_ready(timeout));
+    assert!(
+        resumed.wait_for_visible("RESUME-BYPASS-PROMPT", timeout),
+        "the resumed session did not restore its transcript: {:?}",
+        resumed.screen
+    );
+    resumed.drain();
+    assert!(
+        !resumed.text().contains("Set up dx"),
+        "resuming a session opened onboarding: {:?}",
+        resumed.text()
+    );
+    assert!(resumed.quit().0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_tui_never_opens_onboarding() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::new(&server);
+    let timeout = Duration::from_secs(20);
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(timeout));
+    assert!(
+        session.wait_for_input_ready(timeout),
+        "the configured interface never reached the composer: {:?}",
+        session.screen
+    );
+    assert!(
+        !session.text().contains("Set up dx"),
+        "a configured installation opened onboarding: {:?}",
+        session.text()
+    );
+    assert!(session.quit().0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_interactive_launch_does_not_create_onboarding_state() {
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = TuiFixture::with_config(&server, "");
+    let mut command = fixture.cli_command();
+
+    for variable in [
+        "LITELLM_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        command.env_remove(variable);
+    }
+
+    let output = command.output().expect("run bare dx without a terminal");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(
+        !fixture
+            .home
+            .path()
+            .join("state/dx/onboarding.json")
+            .exists(),
+        "a non-interactive launch recorded onboarding state"
+    );
+}

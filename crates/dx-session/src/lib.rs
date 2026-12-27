@@ -25,6 +25,7 @@ mod listing;
 mod manage;
 mod metrics;
 pub mod model_select;
+pub mod onboarding;
 mod private_state;
 mod project_fs;
 pub mod providers;
@@ -82,6 +83,13 @@ impl AuthSources {
         };
 
         source != auth::AuthSource::Missing
+    }
+
+    /// Whether any route has an active credential.
+    pub fn any_authenticated(&self) -> bool {
+        providers::Route::ALL
+            .into_iter()
+            .any(|route| self.route_authenticated(route))
     }
 }
 

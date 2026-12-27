@@ -245,6 +245,10 @@ pub(super) enum ActorCommand {
         provider: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    RecordOnboarding {
+        status: crate::onboarding::OnboardingStatus,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     ListSessions {
         reply: oneshot::Sender<Result<Vec<super::requests::SessionSummary>, SessionError>>,
     },
@@ -5449,6 +5453,16 @@ impl ActorState {
                 let result = self.logout_command(provider).await;
                 reply(response, result);
             }
+            ActorCommand::RecordOnboarding {
+                status,
+                reply: response,
+            } => {
+                let paths = self.paths.clone();
+                let result = crate::onboarding::record_async(paths, status)
+                    .await
+                    .map_err(SessionError::Storage);
+                reply(response, result);
+            }
             ActorCommand::ListSessions { reply: response } => {
                 self.list_sessions_reply(response);
             }
@@ -8649,6 +8663,15 @@ impl ActiveTurns<'_> {
                         "finish the current turn before logging in/out".to_owned(),
                     );
                 });
+                reply(response, result);
+            }
+            ActorCommand::RecordOnboarding {
+                status,
+                reply: response,
+            } => {
+                let result = crate::onboarding::record_async((*self.paths).clone(), status)
+                    .await
+                    .map_err(SessionError::Storage);
                 reply(response, result);
             }
             ActorCommand::ChatGptPaste {

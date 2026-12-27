@@ -773,6 +773,16 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Some(id) => runtime::OpenTarget::Resume(id),
         None => runtime::OpenTarget::New { lazy: true },
     };
+    // Guided onboarding only appears for an unconfigured interactive launch.
+    // Resuming a session, even one opened through `--continue`, never
+    // interrupts it; configured installs and scripts skip it.
+    let start_onboarding = std::io::stdin().is_terminal()
+        && dx_session::onboarding::should_offer(
+            paths,
+            settings.model.as_deref(),
+            &auth_sources,
+            matches!(&target, runtime::OpenTarget::Resume(_)),
+        );
     // A configured model (--model, DX_MODEL or provider.model) outranks a
     // resumed session's saved pin and the remembered last model. The global
     // `--model` flag is merged into `settings.model` by `trust_gate`.
@@ -849,6 +859,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
             reasoning_effort: info.reasoning_effort,
             models: Vec::new(),
             mouse: settings.mouse,
+            start_onboarding,
             notifications: settings.notifications,
             notify_command: settings.notify_command.clone(),
         },

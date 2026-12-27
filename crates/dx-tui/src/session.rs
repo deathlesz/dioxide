@@ -236,6 +236,7 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::ChatGptPaste { .. }
         | TuiCommand::ChatGptCancel { .. }
         | TuiCommand::Logout { .. }
+        | TuiCommand::RecordOnboarding { .. }
         | TuiCommand::Cancel
         | TuiCommand::CancelAll
         | TuiCommand::SelectModel(_)
@@ -1254,6 +1255,9 @@ fn dispatch(
                 outcome_unit(handle.chatgpt_cancel(generation).await)
             }
             TuiCommand::Logout { provider } => outcome_unit(handle.logout(provider).await),
+            TuiCommand::RecordOnboarding { status } => {
+                outcome_unit(handle.record_onboarding(status).await)
+            }
             TuiCommand::SelectModel(row) => {
                 match ModelPin::saved(row.provider.as_deref(), Some(&row.id)) {
                     Ok(pin) => match handle.set_model(pin).await {

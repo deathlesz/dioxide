@@ -372,6 +372,116 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     if !menu_open && state.login.modal.is_some() {
         render_login(frame, area, state);
     }
+
+    if !menu_open && state.login.modal.is_none() {
+        match state.onboarding.as_ref().map(|onboarding| onboarding.step) {
+            Some(crate::state::OnboardingStep::Provider)
+            | Some(crate::state::OnboardingStep::Models) => render_onboarding(frame, area, state),
+            _ => {}
+        }
+    }
+}
+
+/// Draw the guided first-run setup over the dashboard.
+fn render_onboarding(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(onboarding) = state.onboarding.as_ref() else {
+        return;
+    };
+    let theme = &state.theme;
+    let dim = Style::default().fg(theme.dim);
+    let width = area.width.saturating_sub(4).clamp(36, 72);
+    let inner_width = floating_content_width(width);
+    let mut lines = Vec::new();
+
+    match onboarding.step {
+        crate::state::OnboardingStep::Provider => {
+            lines.push(Line::styled(
+                "Welcome to dx. Choose a provider to sign in.",
+                dim,
+            ));
+            lines.push(Line::default());
+            for (index, (_, label, description)) in
+                crate::state::ONBOARDING_PROVIDERS.iter().enumerate()
+            {
+                let chosen = index == onboarding.selected;
+                let marker = if chosen { "→ " } else { "  " };
+                let marker_style = if chosen {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    dim
+                };
+                let label_style = if chosen {
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(marker, marker_style),
+                    Span::styled(*label, label_style),
+                    Span::styled(format!(" — {description}"), dim),
+                ]));
+            }
+            let chosen = onboarding.selected == crate::state::ONBOARDING_PROVIDERS.len();
+            let marker = if chosen { "→ " } else { "  " };
+            let marker_style = if chosen {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                dim
+            };
+            let label_style = if chosen {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(marker, marker_style),
+                Span::styled(crate::state::ONBOARDING_SKIP_LABEL, label_style),
+                Span::styled(
+                    format!(" — {}", crate::state::ONBOARDING_SKIP_DESCRIPTION),
+                    dim,
+                ),
+            ]));
+            lines.push(Line::default());
+            lines.push(Line::styled("↑/↓ move · enter select · esc skip", dim));
+        }
+        crate::state::OnboardingStep::Models => {
+            lines.push(Line::styled("Signed in to dx.", dim));
+            lines.push(Line::default());
+            if state.catalog_pending() {
+                lines.push(Line::styled("Discovering available models…", dim));
+            } else if let Some(warning) = &state.catalog.warning {
+                lines.push(Line::styled(
+                    "Model discovery failed:",
+                    Style::default().fg(theme.error),
+                ));
+                lines.extend(
+                    wrap_words(warning, inner_width)
+                        .into_iter()
+                        .map(|line| Line::styled(line, Style::default().fg(theme.error))),
+                );
+            } else {
+                lines.push(Line::styled(
+                    "No models were discovered for this account.",
+                    Style::default().fg(theme.error),
+                ));
+            }
+            lines.push(Line::default());
+            lines.push(Line::styled("esc skip", dim));
+        }
+        crate::state::OnboardingStep::ChoosingModel => {}
+    }
+
+    let popup = centered(area, width, floating_height(lines.len() + 1));
+    let body = floating_panel(frame, popup, theme, "Set up dx");
+    frame.render_widget(Paragraph::new(lines), body);
 }
 
 /// The context window of the conversation on screen.
@@ -2859,6 +2969,7 @@ fn render_composer_text(
         composer,
         state,
         state.login.modal.is_none()
+            && state.onboarding.is_none()
             && state.login.picker.is_none()
             && !state.help
             && state.catalog.picker.is_none()

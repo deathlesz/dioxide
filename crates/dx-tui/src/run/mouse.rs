@@ -122,6 +122,7 @@ fn row_action_blocked(state: &AppState, column: u16, row: u16) -> bool {
         || state.activity.shown()
         || state.login.modal.is_some()
         || state.login.picker.is_some()
+        || state.onboarding.is_some()
         || state.catalog.picker.is_some()
         || state.sessions.picker.is_some()
         || state.reasoning.picker.is_some()
@@ -172,7 +173,8 @@ fn handle_active_view(
     commands: &TuiCommandSender,
     enqueue: &mut dyn FnMut(String),
 ) {
-    if state.catalog.picker.is_some()
+    if state.onboarding.is_some()
+        || state.catalog.picker.is_some()
         || state.sessions.picker.is_some()
         || state.reasoning.picker.is_some()
         || state.overlays.question.is_some()

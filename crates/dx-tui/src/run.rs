@@ -21,6 +21,7 @@ mod copy;
 mod keys;
 mod modals;
 mod mouse;
+mod onboarding;
 
 use self::attention::{absorb_one, drain_events};
 use self::commands::apply_skill_snapshot;
@@ -59,6 +60,8 @@ pub struct TuiConfig {
     pub reasoning_effort: ReasoningEffort,
     pub models: Vec<crate::bridge::ModelRow>,
     pub mouse: bool,
+    /// Open guided first-run setup at launch.
+    pub start_onboarding: bool,
     /// Ring the terminal bell and raise a desktop notification.
     pub notifications: bool,
     /// Command that replaces the `notify-send` fallback.
@@ -276,6 +279,7 @@ async fn run_interface<S: Screen>(
 ) -> Result<(), TuiError> {
     let browser = services.browser;
     let mut attention = Attention::new(services.notifier);
+    let start_onboarding = config.start_onboarding;
     let mut state = AppState::new(config.header);
     state.usage = config.usage;
     state.reasoning.show_reasoning = config.show_reasoning;
@@ -293,6 +297,9 @@ async fn run_interface<S: Screen>(
     state.apply_agents(bridge.agents_rx.borrow_and_update().clone());
     state.apply_tasks(bridge.tasks_rx.borrow_and_update().clone());
     state.apply_context(bridge.context_rx.borrow_and_update().clone());
+    if start_onboarding {
+        state.begin_onboarding();
+    }
 
     let mut copies = CopyCoordinator::new(services.clipboard);
     let mut pending_question = None;
@@ -548,6 +555,7 @@ async fn run_interface<S: Screen>(
             }
             () = watch_changed(&mut bridge.auth_rx) => {
                 state.set_auth(bridge.auth_rx.borrow_and_update().clone());
+                state.onboarding_authenticated();
                 dirty = true;
             }
             () = watch_changed(&mut bridge.limits_rx) => {
@@ -758,6 +766,7 @@ fn handle_input_event(
         }
         Event::Paste(value)
             if state.overlays.question.is_none()
+                && state.onboarding.is_none()
                 && !state.help
                 && state.login.picker.is_none()
                 && state.sessions.picker.is_none()
@@ -1431,6 +1440,7 @@ mod tests {
 
     fn interface_config() -> TuiConfig {
         TuiConfig {
+            start_onboarding: false,
             header: Header {
                 model: "vendor/model".to_owned(),
                 mode: Mode::Coding,

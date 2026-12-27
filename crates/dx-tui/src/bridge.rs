@@ -74,6 +74,10 @@ pub enum TuiCommand {
     Logout {
         provider: String,
     },
+    /// Persist how guided first-run setup was answered.
+    RecordOnboarding {
+        status: dx_session::onboarding::OnboardingStatus,
+    },
     /// Interrupt the running turn. The members keep working: they run in their
     /// own contexts, and stopping them is Ctrl-C or `/swarm finish`.
     Cancel,

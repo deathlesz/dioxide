@@ -12,6 +12,7 @@ use super::modals::{
     handle_login_key, handle_palette_key, handle_picker_key, handle_plan_choice_key,
     handle_reasoning_picker_key, handle_session_picker_key, open_palette,
 };
+use super::onboarding::handle_onboarding_key;
 
 /// Apply one key press.
 ///
@@ -74,6 +75,12 @@ pub(super) fn handle_key(
 
     if state.login.picker.is_some() {
         super::modals::handle_provider_key(state, key, commands);
+        return;
+    }
+
+    if let Some(step) = state.onboarding.as_ref().map(|onboarding| onboarding.step) {
+        handle_onboarding_key(state, key, commands, step);
+
         return;
     }
 

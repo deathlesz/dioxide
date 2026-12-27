@@ -581,6 +581,14 @@ impl SessionHandle {
             .await
     }
 
+    pub async fn record_onboarding(
+        &self,
+        status: crate::onboarding::OnboardingStatus,
+    ) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::RecordOnboarding { status, reply })
+            .await
+    }
+
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>, SessionError> {
         self.request(|reply| ActorCommand::ListSessions { reply })
             .await

@@ -66,6 +66,7 @@ impl CommandSpec {
             | "/compact" | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff" | "/quit"
             | "/process" => ArgumentRule::None,
             "/model" | "/reasoning" | "/resume" | "/login" => ArgumentRule::OptionalToken,
+            "/onboarding" => ArgumentRule::None,
             "/logout" => ArgumentRule::RequiredToken,
             "/attach" | "/btw" => ArgumentRule::RequiredRest,
             "/swarm" => ArgumentRule::Rest,
@@ -330,6 +331,13 @@ pub const COMMANDS: &[CommandSpec] = &[
         hint: "<provider>",
         description: "sign in to a provider",
         values: PROVIDERS,
+    },
+    CommandSpec {
+        name: "/onboarding",
+        usage: "/onboarding",
+        hint: "",
+        description: "set up a provider and default model",
+        values: &[],
     },
     CommandSpec {
         name: "/logout",
