@@ -6198,12 +6198,56 @@ mod tests {
     }
 
     #[test]
+    fn reopening_a_cached_suffix_keeps_the_prefix_before_the_tool() {
+        let mut state = state();
+        let view = member("a2", Some("worker"), ChildStatus::Working);
+        let thought = occurrence(1, HistoryRole::Reasoning, 1);
+        state.cache_member_event_identified(
+            "a2",
+            &AgentEvent::ReasoningDelta {
+                text: "suffix".to_owned(),
+            },
+            Some(identity(thought, None, Some((6, 12)))),
+        );
+        state.open_member(&view);
+        state.close_member();
+        state.open_member(&view);
+        let epoch = state.session_epoch();
+        let generation = state.member.as_ref().unwrap().open_generation;
+        apply_identified_history(
+            &mut state,
+            "a2",
+            vec![
+                identified(HistoryRole::Reasoning, "prefix", thought, None),
+                tool_identified(
+                    "c",
+                    "ls",
+                    "ok",
+                    false,
+                    occurrence(1, HistoryRole::Tool, 1),
+                    scope(1, "c", 1),
+                ),
+            ],
+            Vec::new(),
+            epoch,
+            generation,
+        );
+        let entries = &state.member.as_ref().unwrap().transcript.entries;
+        assert_eq!(entries[0].body(), "prefixsuffix");
+        assert_eq!(entries[1].placement().unwrap().anchor, 1);
+        assert_eq!(
+            markers(&mut state, &[("thought", "prefixsuffix"), ("tool", "ls")]),
+            ["thought", "tool"]
+        );
+    }
+
+    #[test]
     fn reopening_a_member_reuses_committed_markdown_renders() {
         crate::markdown::reset_render_cache_for_tests();
         let answer = "## Member report\n\n```rust\nfn checked() -> bool { true }\n```\n\n"
             .to_owned()
             + &"member body ".repeat(40);
-        let entries = vec![
+        let mut entries = vec![
             identified(
                 HistoryRole::Assistant,
                 &answer,
@@ -6217,6 +6261,14 @@ mod tests {
                 None,
             ),
         ];
+        entries.extend((3..=400).map(|n| {
+            identified(
+                HistoryRole::Assistant,
+                &format!("Step {n}: checked `cargo test`"),
+                occurrence(1, HistoryRole::Assistant, n),
+                None,
+            )
+        }));
         let draw = |state: &mut AppState| {
             let mut layout = crate::transcript::TranscriptLayout::default();
 
@@ -6244,7 +6296,7 @@ mod tests {
         let first_lines = draw(&mut state);
         let rendered = crate::markdown::render_cache_stats().renders;
 
-        assert_eq!(rendered, 2);
+        assert_eq!(rendered, entries.len());
         assert!(first_lines.iter().any(|line| line.contains("checked")));
 
         // Closing and reopening the same member rebuilds its view and replays

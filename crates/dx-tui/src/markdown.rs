@@ -59,7 +59,9 @@ fn render_uncached(text: &str, width: usize, theme: &Theme) -> Vec<RenderedLine>
     renderer.finish()
 }
 
-const MAX_RENDERED_ENTRIES: usize = 64;
+// Leave room for two long member views with many short blocks. Byte and row
+// limits still bound large renderings.
+const MAX_RENDERED_ENTRIES: usize = 1024;
 const MAX_RENDERED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RENDERED_ROWS: usize = 16_384;
 

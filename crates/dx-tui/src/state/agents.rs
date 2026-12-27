@@ -90,7 +90,11 @@ impl LiveBlock {
         self.occurrence
             .map(|occurrence| dx_core::event::EventIdentity {
                 occurrence: Some(occurrence),
-                byte_span: Some((0, self.bytes.max(self.text.len() as u64))),
+                // A view opened mid-block may have cached only the suffix.
+                byte_span: Some((
+                    self.bytes.saturating_sub(self.text.len() as u64),
+                    self.bytes,
+                )),
                 call: None,
             })
     }
@@ -138,11 +142,7 @@ pub(crate) fn fold_live_block(
             block.bytes.max(span.1)
         });
     } else {
-        let bytes = if completed {
-            span.map_or(text.len() as u64, |span| span.1)
-        } else {
-            span.map_or(text.len() as u64, |span| span.1)
-        };
+        let bytes = span.map_or(text.len() as u64, |span| span.1);
         blocks.push(LiveBlock {
             occurrence,
             text: text.to_owned(),
