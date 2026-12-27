@@ -31,6 +31,21 @@ const INIT_TEMPLATE: &str = "\
 # model = \"openrouter:vendor/model\"
 ";
 
+/// Longest configuration key printed in `dx config show`, in characters.
+const MAX_SHOWN_KEY_CHARS: usize = 200;
+
+fn terminal_safe_key(key: &str) -> String {
+    let safe = terminal_safe_line(key);
+
+    if safe.chars().count() <= MAX_SHOWN_KEY_CHARS {
+        return safe;
+    }
+
+    let mut bounded: String = safe.chars().take(MAX_SHOWN_KEY_CHARS).collect();
+    bounded.push_str("...");
+    bounded
+}
+
 pub(crate) fn run(cli: &Cli, args: &ConfigArgs, paths: &StatePaths) -> i32 {
     match &args.command {
         ConfigCommand::Show => show(cli, paths),
@@ -199,7 +214,7 @@ fn show(cli: &Cli, paths: &StatePaths) -> i32 {
         let _ = writeln!(
             out,
             "{} = {}  [{}]",
-            row.key,
+            terminal_safe_key(&row.key),
             terminal_safe_line(&row.value),
             row.source.label()
         );
@@ -347,28 +362,6 @@ fn edit() -> i32 {
         Err(code) => return code,
     };
 
-    if let Some(parent) = path.parent()
-        && let Err(error) = dx_session::state::ensure_private_dir(parent)
-    {
-        eprintln!("dx: cannot create {}: {error}", parent.display());
-
-        return exit::FAILURE;
-    }
-
-    if !path.exists()
-        && let Err(error) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-    {
-        if error.kind() != std::io::ErrorKind::AlreadyExists {
-            eprintln!("dx: cannot create {}: {error}", path.display());
-
-            return exit::FAILURE;
-        }
-    }
-
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -389,6 +382,28 @@ fn edit() -> i32 {
 
         return exit::FAILURE;
     };
+
+    if let Some(parent) = path.parent()
+        && let Err(error) = dx_session::state::ensure_private_dir(parent)
+    {
+        eprintln!("dx: cannot create {}: {error}", parent.display());
+
+        return exit::FAILURE;
+    }
+
+    if !path.exists()
+        && let Err(error) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        && error.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        eprintln!("dx: cannot create {}: {error}", path.display());
+
+        return exit::FAILURE;
+    }
+
     let mut command = ProcessCommand::new(program);
     command.args(parts).arg(&path);
 

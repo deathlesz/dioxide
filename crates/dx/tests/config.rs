@@ -503,6 +503,71 @@ fn config_edit_runs_the_editor_and_reports_failures() {
 }
 
 #[test]
+fn config_show_sanitizes_and_bounds_configuration_key_names() {
+    let fixture = ConfigFixture::new();
+    let long_name = "x".repeat(1_000);
+
+    fixture.write_file(
+        &fixture.project_config(),
+        &format!(
+            "[agent.models.\"\\u001B]0;title\\u0007\"]\nthinking_level_map = {{ high = \"safe\" }}\n\
+             [agent.models.\"{long_name}\"]\n"
+        ),
+    );
+
+    let output = fixture.run(&["config", "show"]);
+    assert_success(&output);
+    let bytes = &output.stdout;
+    assert!(!bytes.contains(&0x1b), "raw ESC reached stdout");
+    assert!(!bytes.contains(&0x07), "raw BEL reached stdout");
+    let text = stdout(&output);
+    assert!(
+        text.contains("agent.models.\\x1B]0;title\\x07 = "),
+        "control characters in a key must be escaped: {text}"
+    );
+    assert!(
+        !text.contains(&long_name),
+        "an unbounded key reached stdout: {text}"
+    );
+    assert!(
+        text.contains("... = "),
+        "the long key was not bounded: {text}"
+    );
+    assert!(
+        text.lines().all(|line| line.chars().count() < 300),
+        "a bounded key line is still too long: {text}"
+    );
+}
+
+#[test]
+fn config_edit_without_an_editor_does_not_create_the_config_file() {
+    let fixture = ConfigFixture::new();
+    let missing = fixture.run(&["config", "edit"]);
+
+    assert!(
+        !missing.status.success(),
+        "edit must fail without an editor"
+    );
+    assert!(
+        stderr(&missing).contains("EDITOR") || stderr(&missing).contains("VISUAL"),
+        "{}",
+        stderr(&missing)
+    );
+    assert!(
+        !fixture.user_config().exists(),
+        "config edit created the user config without an editor"
+    );
+    assert!(
+        !fixture
+            .user_config()
+            .parent()
+            .expect("config parent")
+            .exists(),
+        "config edit created the config directory without an editor"
+    );
+}
+
+#[test]
 fn config_set_edits_a_dotted_section_scalar_key() {
     let fixture = ConfigFixture::new();
     fixture.write_file(
