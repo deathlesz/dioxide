@@ -382,6 +382,7 @@ fn remote(url: String, token: Option<&str>, headers: &[(&str, &str)]) -> ServerC
                 .collect(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: PlanTrust::Mutating,
     }
 }

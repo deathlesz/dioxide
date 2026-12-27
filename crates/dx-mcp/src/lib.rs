@@ -220,6 +220,7 @@ fn resolve_server(
         transport,
         // A remote server has no process environment to pass into.
         pass_env: if remote { Vec::new() } else { pass_env },
+        literal_env: BTreeMap::new(),
         plan,
     })
 }

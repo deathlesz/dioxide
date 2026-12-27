@@ -1321,6 +1321,7 @@ mod tests {
                         cwd: std::env::temp_dir(),
                     },
                     pass_env: Vec::new(),
+                    literal_env: Default::default(),
                     plan: dx_mcp::PlanTrust::ReadOnly,
                 })
                 .collect(),

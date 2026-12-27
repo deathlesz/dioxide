@@ -140,6 +140,7 @@ async fn a_plan_mode_local_server_runs_in_the_sandbox() {
             cwd: project.path().to_path_buf(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: PlanTrust::ReadOnly,
     };
 
@@ -191,6 +192,7 @@ async fn a_plan_generation_server_tool_is_allowed_in_plan_mode() {
             cwd: project.path().to_path_buf(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: PlanTrust::ReadOnly,
     };
 
@@ -255,6 +257,7 @@ async fn a_plan_mode_local_server_cannot_read_a_withheld_credential() {
             cwd: project.path().to_path_buf(),
         },
         pass_env: vec![dx_mcp::EnvName::new("DX_TEST_MCP_TOKEN")],
+        literal_env: Default::default(),
         plan: PlanTrust::ReadOnly,
     };
 
@@ -308,6 +311,7 @@ async fn plan_mode_refuses_a_local_server_without_a_sandbox() {
             cwd: project.path().to_path_buf(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: PlanTrust::ReadOnly,
     };
 

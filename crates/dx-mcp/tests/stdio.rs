@@ -77,6 +77,7 @@ fn server(name: &str, mode: &str) -> ServerConfig {
             cwd: std::env::temp_dir(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: PlanTrust::Mutating,
     }
 }
@@ -454,6 +455,7 @@ async fn a_remote_server_is_skipped_in_plan_mode_unless_trusted() {
             headers: Default::default(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan,
     };
 

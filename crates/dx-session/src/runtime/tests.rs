@@ -3939,6 +3939,7 @@ async fn mcp_discovery_gates_the_first_turn_and_installs_tools() {
             cwd: fixture.project.clone(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: dx_mcp::PlanTrust::Mutating,
     }];
     let (handle, mut events) = open(fixture.options(&settings, OpenTarget::New { lazy: true }))
@@ -3986,6 +3987,7 @@ fn fake_mcp_config_named(fixture: &Fixture, name: &str, args: &[&str]) -> dx_mcp
             cwd: fixture.project.clone(),
         },
         pass_env: Vec::new(),
+        literal_env: Default::default(),
         plan: dx_mcp::PlanTrust::Mutating,
     }
 }

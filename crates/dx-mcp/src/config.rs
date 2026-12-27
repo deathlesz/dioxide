@@ -1,7 +1,9 @@
 //! Resolved MCP server configuration.
 //!
-//! [`ServerConfig`] holds no secrets. A credential appears here only as the
-//! *name* of an environment variable, which the hub reads at spawn time. The
+//! [`ServerConfig`] holds no credentials read from dx's environment: they
+//! appear here only as the *name* of an environment variable, which the hub
+//! reads at spawn time. An ephemeral client-supplied server may also carry
+//! literal environment values for its child, held as [`dx_core::Secret`]. The
 //! `Debug` implementation prints those names and nothing else, so a server
 //! configuration can be logged or journaled without leaking a token.
 //!
@@ -13,6 +15,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use dx_core::Secret;
 
 /// Where a server's environment values come from.
 pub trait Env: Send + Sync {
@@ -143,6 +147,11 @@ pub struct ServerConfig {
     pub transport: Transport,
     /// Variables the server's own process receives, by name.
     pub pass_env: Vec<EnvName>,
+    /// Literal environment values for this server's child process.
+    ///
+    /// Used by ephemeral client-supplied servers. These values are handed to
+    /// the child directly and never placed in dx's own process environment.
+    pub literal_env: BTreeMap<String, Secret>,
     pub plan: PlanTrust,
 }
 
@@ -152,6 +161,7 @@ impl fmt::Debug for ServerConfig {
             .field("name", &self.name)
             .field("transport", &self.transport)
             .field("pass_env", &self.pass_env)
+            .field("literal_env", &self.literal_env)
             .field("plan", &self.plan)
             .finish()
     }
@@ -160,6 +170,47 @@ impl fmt::Debug for ServerConfig {
 impl ServerConfig {
     pub fn is_remote(&self) -> bool {
         matches!(self.transport, Transport::Http { .. })
+    }
+
+    /// Build an ephemeral stdio server from a client-supplied definition.
+    ///
+    /// Client-supplied servers are mutating: the user never marked them
+    /// trusted for planning. They carry no inherited variable names, only the
+    /// literal environment supplied with the definition.
+    pub fn ephemeral_stdio(
+        name: impl Into<String>,
+        command: Vec<String>,
+        cwd: PathBuf,
+        literal_env: BTreeMap<String, Secret>,
+    ) -> Result<Self, ConfigError> {
+        let name = name.into();
+
+        if name.trim().is_empty() {
+            return Err(ConfigError::server("", "a server name must not be empty"));
+        }
+
+        if command.is_empty() || command[0].trim().is_empty() {
+            return Err(ConfigError::server(
+                &name,
+                "`command` must name a program to run",
+            ));
+        }
+
+        let server = Self {
+            name,
+            transport: Transport::Stdio { command, cwd },
+            pass_env: Vec::new(),
+            literal_env,
+            plan: PlanTrust::Mutating,
+        };
+
+        for (variable, value) in &server.literal_env {
+            validate_env_name(&server.name, variable)?;
+            server.reject_protected_credential(variable)?;
+            validate_env_value(&server.name, variable, value)?;
+        }
+
+        Ok(server)
     }
 
     /// Every environment variable name this server's credentials come from.
@@ -171,6 +222,7 @@ impl ServerConfig {
             .pass_env
             .iter()
             .map(EnvName::as_str)
+            .chain(self.literal_env.keys().map(String::as_str))
             .collect::<Vec<_>>();
 
         if let Transport::Http {
@@ -190,14 +242,11 @@ impl ServerConfig {
     }
 
     /// Reject an environment variable that holds a dx provider credential.
-    fn reject_protected_credential(&self, name: &EnvName) -> Result<(), ConfigError> {
-        if dx_core::is_credential_variable(name.as_str()) {
+    fn reject_protected_credential(&self, name: &str) -> Result<(), ConfigError> {
+        if dx_core::is_credential_variable(name) {
             return Err(ConfigError::server(
                 &self.name,
-                format!(
-                    "environment variable `{}` is a protected credential",
-                    name.as_str()
-                ),
+                format!("environment variable `{name}` is a protected credential"),
             ));
         }
 
@@ -208,8 +257,9 @@ impl ServerConfig {
     ///
     /// The child does not inherit dx's environment: only `PATH` (so a
     /// `command` such as `npx` resolves), `HOME` and `TMPDIR` (so a package
-    /// cache resolves), plus the configured names. A listed variable that is
-    /// absent is an error rather than a silent omission.
+    /// cache resolves), plus the configured names and literal entries. A
+    /// listed variable that is absent is an error rather than a silent
+    /// omission.
     pub fn stdio_env(&self, env: &dyn Env) -> Result<BTreeMap<String, String>, ConfigError> {
         let mut values = BTreeMap::new();
 
@@ -220,8 +270,15 @@ impl ServerConfig {
         }
 
         for name in &self.pass_env {
-            self.reject_protected_credential(name)?;
+            self.reject_protected_credential(name.as_str())?;
             values.insert(name.as_str().to_owned(), name.value(env)?);
+        }
+
+        for (name, value) in &self.literal_env {
+            validate_env_name(&self.name, name)?;
+            self.reject_protected_credential(name)?;
+            validate_env_value(&self.name, name, value)?;
+            values.insert(name.clone(), value.expose().to_owned());
         }
 
         Ok(values)
@@ -242,10 +299,10 @@ impl ServerConfig {
         };
 
         if let Some(name) = bearer_token_env {
-            self.reject_protected_credential(name)?;
+            self.reject_protected_credential(name.as_str())?;
         }
         for name in headers.values() {
-            self.reject_protected_credential(name)?;
+            self.reject_protected_credential(name.as_str())?;
         }
 
         let token = match bearer_token_env {
@@ -260,6 +317,40 @@ impl ServerConfig {
 
         Ok((token, resolved))
     }
+}
+
+/// Reject an environment variable name a child process cannot carry.
+fn validate_env_name(server: &str, name: &str) -> Result<(), ConfigError> {
+    if name.trim().is_empty() {
+        return Err(ConfigError::server(
+            server,
+            "environment variable names must not be empty",
+        ));
+    }
+
+    if name.contains('=') || name.contains('\0') {
+        return Err(ConfigError::server(
+            server,
+            format!(
+                "environment variable name `{}` must not contain `=` or NUL",
+                name.escape_debug()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Reject a literal environment value a child process cannot carry.
+fn validate_env_value(server: &str, name: &str, value: &Secret) -> Result<(), ConfigError> {
+    if value.expose().contains('\0') {
+        return Err(ConfigError::server(
+            server,
+            format!("environment variable `{name}` has a value containing NUL"),
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -312,6 +403,7 @@ mod tests {
     use super::{
         ConfigError, Env, EnvName, MapEnv, PlanTrust, ProcessEnv, ServerConfig, Transport,
     };
+    use dx_core::Secret;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -323,7 +415,18 @@ mod tests {
                 cwd: PathBuf::from("/"),
             },
             pass_env: pass_env.iter().map(|name| EnvName::new(*name)).collect(),
+            literal_env: BTreeMap::new(),
             plan: PlanTrust::default(),
+        }
+    }
+
+    fn stdio_with_literal(name: &str, literal_env: &[(&str, &str)]) -> ServerConfig {
+        ServerConfig {
+            literal_env: literal_env
+                .iter()
+                .map(|(variable, value)| ((*variable).to_owned(), Secret::new(*value)))
+                .collect(),
+            ..stdio(name, &[])
         }
     }
 
@@ -339,6 +442,7 @@ mod tests {
                     .collect::<BTreeMap<_, _>>(),
             },
             pass_env: Vec::new(),
+            literal_env: BTreeMap::new(),
             plan: PlanTrust::default(),
         }
     }
@@ -395,6 +499,182 @@ mod tests {
             !values.contains_key("DX_TEST_UNRELATED_SECRET"),
             "{values:?}"
         );
+    }
+
+    #[test]
+    fn literal_env_reaches_the_child_without_inheriting_the_parent_environment() {
+        let env = MapEnv::from_pairs(&[
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/tester"),
+            ("TMPDIR", "/tmp"),
+            ("DX_TEST_PARENT_ONLY", "parent-value"),
+        ]);
+        let server = stdio_with_literal("client", &[("DX_TEST_CLIENT_LITERAL", "literal-value")]);
+        let values = server.stdio_env(&env).expect("literal env is valid");
+
+        assert_eq!(values.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(values.get("HOME").map(String::as_str), Some("/home/tester"));
+        assert_eq!(values.get("TMPDIR").map(String::as_str), Some("/tmp"));
+        assert_eq!(
+            values.get("DX_TEST_CLIENT_LITERAL").map(String::as_str),
+            Some("literal-value")
+        );
+        assert!(!values.contains_key("DX_TEST_PARENT_ONLY"), "{values:?}");
+        assert!(
+            std::env::var("DX_TEST_CLIENT_LITERAL").is_err(),
+            "a literal value must not be placed in dx's own environment"
+        );
+    }
+
+    #[test]
+    fn literal_env_refuses_protected_credentials_without_leaking_values() {
+        let synthetic = "DX_CHATGPT_SAMPLE_TOKEN";
+        let secret = "synthetic-secret-value";
+        let server = stdio_with_literal("local", &[(synthetic, secret)]);
+        let error = server
+            .stdio_env(&MapEnv::default())
+            .expect_err("a protected credential must not be passed literally");
+        let message = error.for_server("local").to_string();
+
+        assert!(message.contains(synthetic), "{message}");
+        assert!(message.contains("protected credential"), "{message}");
+        assert!(!message.contains(secret), "{message}");
+
+        let rendered = format!("{server:?}");
+        assert!(rendered.contains(synthetic), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    #[test]
+    fn credential_variables_include_literal_env_names() {
+        let server = stdio_with_literal(
+            "local",
+            &[("DX_TEST_LITERAL_A", "a"), ("DX_TEST_LITERAL_B", "b")],
+        );
+
+        assert_eq!(
+            server.credential_variables(),
+            vec!["DX_TEST_LITERAL_A", "DX_TEST_LITERAL_B"]
+        );
+    }
+
+    #[test]
+    fn ephemeral_stdio_validates_its_shape_and_defaults_to_mutating() {
+        let literal_env =
+            BTreeMap::from([("DX_TEST_LITERAL".to_owned(), Secret::new("literal-value"))]);
+        let server = ServerConfig::ephemeral_stdio(
+            "acp-client",
+            vec!["server".to_owned(), "--flag".to_owned()],
+            PathBuf::from("/work"),
+            literal_env.clone(),
+        )
+        .expect("valid ephemeral server");
+
+        assert_eq!(server.name, "acp-client");
+        assert_eq!(
+            server.transport,
+            Transport::Stdio {
+                command: vec!["server".to_owned(), "--flag".to_owned()],
+                cwd: PathBuf::from("/work"),
+            }
+        );
+        assert!(server.pass_env.is_empty());
+        assert_eq!(server.literal_env, literal_env);
+        assert_eq!(server.plan, PlanTrust::Mutating);
+        assert!(!server.is_remote());
+
+        let secret = "synthetic-secret-value";
+        let invalid = [
+            (
+                "empty name",
+                ServerConfig::ephemeral_stdio(
+                    "",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "blank name",
+                ServerConfig::ephemeral_stdio(
+                    "  ",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "empty command",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    Vec::new(),
+                    PathBuf::from("/"),
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "empty program",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec![String::new()],
+                    PathBuf::from("/"),
+                    BTreeMap::new(),
+                ),
+            ),
+            (
+                "empty env name",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::from([(String::new(), Secret::new(secret))]),
+                ),
+            ),
+            (
+                "equals in env name",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::from([("A=B".to_owned(), Secret::new(secret))]),
+                ),
+            ),
+            (
+                "NUL in env name",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::from([("A\0B".to_owned(), Secret::new(secret))]),
+                ),
+            ),
+            (
+                "NUL in env value",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::from([("DX_TEST_VALUE".to_owned(), Secret::new("a\0b"))]),
+                ),
+            ),
+            (
+                "protected env name",
+                ServerConfig::ephemeral_stdio(
+                    "server",
+                    vec!["true".to_owned()],
+                    PathBuf::from("/"),
+                    BTreeMap::from([("DX_CHATGPT_SAMPLE_TOKEN".to_owned(), Secret::new(secret))]),
+                ),
+            ),
+        ];
+
+        for (label, result) in invalid {
+            let error = result.expect_err(label);
+            let message = error.to_string();
+
+            assert!(message.contains("mcp server"), "{label}: {message}");
+            assert!(!message.contains(secret), "{label}: {message}");
+        }
     }
 
     #[test]

@@ -4270,6 +4270,7 @@ mod member_tests {
                 cwd: dir.path().to_path_buf(),
             },
             pass_env: Vec::new(),
+            literal_env: Default::default(),
             // Trusted for planning, so the trust rule is not what denies the
             // call: the coding generation is.
             plan: dx_mcp::PlanTrust::ReadOnly,

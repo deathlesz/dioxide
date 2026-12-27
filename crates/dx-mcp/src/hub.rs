@@ -1195,6 +1195,7 @@ mod tests {
                 cwd: PathBuf::from("/tmp"),
             },
             pass_env: Vec::new(),
+            literal_env: BTreeMap::new(),
             plan,
         }
     }
@@ -1208,6 +1209,7 @@ mod tests {
                 headers: BTreeMap::new(),
             },
             pass_env: Vec::new(),
+            literal_env: BTreeMap::new(),
             plan,
         }
     }
