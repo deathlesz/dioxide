@@ -1277,8 +1277,6 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
 }
 
 fn list_sessions(json: bool, paths: &StatePaths) -> i32 {
-    use std::fmt::Write as _;
-
     let (rows, warnings) = match session_rows(paths) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1329,23 +1327,24 @@ fn list_sessions(json: bool, paths: &StatePaths) -> i32 {
             }
         }
     } else {
-        let mut text = String::from("ID\tLAST\tMESSAGES\tMODE\tMODEL\tROOT\tTITLE\n");
-
-        for row in &rows {
-            let _ = writeln!(
-                text,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        let mut table =
+            vec![["ID", "LAST", "MESSAGES", "MODE", "MODEL", "ROOT", "TITLE"].map(String::from)];
+        table.extend(rows.iter().map(|row| {
+            [
                 terminal_safe_line(&row.id.to_string()),
-                row.last_message_at,
-                row.messages,
-                row.mode.label(),
+                row.last_message_at.to_string(),
+                row.messages.to_string(),
+                row.mode.label().to_owned(),
                 terminal_safe_line(row.model.as_deref().unwrap_or("-")),
                 terminal_safe_line(&row.project_root.display().to_string()),
-                terminal_safe_line(&row.title)
-            );
+                terminal_safe_line(&row.title),
+            ]
+        }));
+        if std::io::stdout().is_terminal() {
+            dx_tui::terminal::aligned_rows(&table, ["  "; 7])
+        } else {
+            table.iter().map(|row| row.join("\t") + "\n").collect()
         }
-
-        text
     };
 
     finish_stdout(&text)

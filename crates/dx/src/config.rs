@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
+use std::io::IsTerminal;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
@@ -208,17 +209,24 @@ fn show(cli: &Cli, paths: &StatePaths) -> i32 {
     rows.push(credential_row("credentials.litellm", auth_sources.litellm));
     rows.push(credential_row("credentials.chatgpt", auth_sources.chatgpt));
 
-    let mut out = String::new();
-
-    for row in rows {
-        let _ = writeln!(
-            out,
-            "{} = {}  [{}]",
-            terminal_safe_key(&row.key),
-            terminal_safe_line(&row.value),
-            row.source.label()
-        );
-    }
+    let table = rows
+        .into_iter()
+        .map(|row| {
+            [
+                terminal_safe_key(&row.key),
+                terminal_safe_line(&row.value),
+                format!("[{}]", row.source.label()),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let mut out = if std::io::stdout().is_terminal() {
+        dx_tui::terminal::aligned_rows(&table, [" = ", "  ", ""])
+    } else {
+        table
+            .iter()
+            .map(|[key, value, source]| format!("{key} = {value}  {source}\n"))
+            .collect()
+    };
 
     let _ = writeln!(out, "\ntrust: {}", terminal_safe_line(&trust_line));
 
