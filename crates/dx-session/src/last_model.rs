@@ -54,6 +54,13 @@ pub(crate) fn load(paths: &StatePaths) -> Option<ModelPin> {
     parse(&bytes)
 }
 
+/// Read the remembered TUI model for read-only diagnostics.
+///
+/// Callers decide whether its route is authenticated; this does not mutate state.
+pub fn remembered_model(paths: &StatePaths) -> Option<ModelPin> {
+    load(paths)
+}
+
 /// The remembered model when one is stored and its route is authenticated.
 ///
 /// An unauthenticated remembered route is ignored: the TUI starts model-less

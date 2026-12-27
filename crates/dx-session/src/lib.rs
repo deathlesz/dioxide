@@ -41,6 +41,7 @@ mod usage;
 mod worktrees;
 pub use codemode::{CodemodePreflightError, preflight as codemode_preflight};
 pub use compose::sandbox_available;
+pub use last_model::remembered_model;
 pub use listing::{SessionRow, session_rows};
 pub use metrics::load_snapshot;
 pub use model_select::ModelPin;

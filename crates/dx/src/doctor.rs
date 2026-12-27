@@ -19,7 +19,7 @@ use dx_mcp::{McpHub, ServerState};
 use dx_sandbox::Bubblewrap;
 use dx_session::model_select::ModelPin;
 use dx_session::providers::Route;
-use dx_session::{CodemodePreflightError, codemode_preflight};
+use dx_session::{CodemodePreflightError, codemode_preflight, remembered_model};
 use dx_tui::images::ImageEnv;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -57,8 +57,12 @@ fi
 scratch=
 for dir in /tmp /var/tmp; do
     test -d "$dir" || continue
-    probe="$dir/dx-doctor-$$"
-    if ! (mkdir "$probe" && printf probe > "$probe/file" && rm -rf "$probe") >/dev/null 2>&1; then
+    probe="$dir/dx-doctor-$$-$RANDOM"
+    if ! mkdir "$probe" 2>/dev/null; then
+        echo "cannot write scratch space in $dir" >&2
+        exit 12
+    fi
+    if ! (printf probe > "$probe/file" && rm -f "$probe/file" && rmdir "$probe") >/dev/null 2>&1; then
         echo "cannot write scratch space in $dir" >&2
         exit 12
     fi
@@ -68,9 +72,9 @@ if test -z "$scratch"; then
     echo "no writable scratch directory is available" >&2
     exit 12
 fi
-write_probe="./.dx-doctor-probe-$$"
-if (: > "$write_probe") 2>/dev/null; then
-    rm -f "$write_probe"
+write_probe="./.dx-doctor-probe-$$-$RANDOM"
+if mkdir "$write_probe" 2>/dev/null; then
+    rmdir "$write_probe" 2>/dev/null
     echo "the sandbox allowed a write to the project directory" >&2
     exit 13
 fi
@@ -100,8 +104,51 @@ impl Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SandboxState {
     Disabled,
+    /// Bubblewrap could not create or launch the planning sandbox at all.
     Unavailable,
+    /// Planning filesystem properties failed, but empty-root codemode isolation
+    /// still depends only on bubblewrap discovery and may work independently.
+    PlanningBroken,
     Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CredentialSources {
+    openrouter: AuthSource,
+    opencode_go: AuthSource,
+    litellm: AuthSource,
+    chatgpt: AuthSource,
+}
+
+impl CredentialSources {
+    fn for_route(self, route: Route) -> AuthSource {
+        match route {
+            Route::OpenRouter => self.openrouter,
+            Route::OpencodeGo => self.opencode_go,
+            Route::ChatGpt => self.chatgpt,
+            Route::Litellm => self.litellm,
+        }
+    }
+
+    fn route_authenticated(self, route: Route) -> bool {
+        self.for_route(route) != AuthSource::Missing
+    }
+}
+
+/// The remembered TUI model, only when the run has no configured model and its
+/// route is authenticated (the TUI ignores an unauthenticated remembered route).
+fn remembered_fallback(
+    paths: &StatePaths,
+    settings: Option<&Settings>,
+    sources: Option<&CredentialSources>,
+) -> Option<ModelPin> {
+    if settings?.model.is_some() {
+        return None;
+    }
+
+    let pin = remembered_model(paths)?;
+
+    sources?.route_authenticated(pin.route).then_some(pin)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,10 +271,12 @@ pub(crate) async fn run(cli: &Cli, args: &DoctorArgs, paths: &StatePaths) -> i32
 
 async fn diagnose(cli: &Cli, paths: &StatePaths) -> DoctorReport {
     let launch_dir = std::env::current_dir().ok();
-    let (config, trust_check, settings) = check_config_and_trust(cli, paths, launch_dir.as_deref());
+    let sources = resolve_credential_sources(paths);
+    let (config, trust_check, settings) =
+        check_config_and_trust(cli, paths, launch_dir.as_deref(), sources.as_ref().ok());
     let (sandbox, sandbox_state) = check_sandbox(launch_dir.as_deref()).await;
     let codemode = check_codemode(sandbox_state, settings.as_ref()).await;
-    let credentials = check_credentials(paths, settings.as_ref());
+    let credentials = check_credentials(paths, settings.as_ref(), sources);
     let terminal = check_terminal();
     let mcp = check_mcp(settings.as_ref()).await;
 
@@ -368,7 +417,7 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
                         )),
                         json!({"disabled": false, "available": false, "reason": "probe_timeout"}),
                     ),
-                    SandboxState::Unavailable,
+                    SandboxState::PlanningBroken,
                 );
             }
         };
@@ -407,6 +456,14 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
     } else {
         let _ = write!(detail, "; probe exited with {}: {cleaned}", output.status);
     }
+    let state = if matches!(
+        reason,
+        "project_unreadable" | "scratch_unwritable" | "writes_allowed"
+    ) {
+        SandboxState::PlanningBroken
+    } else {
+        SandboxState::Unavailable
+    };
 
     (
         Check::fail(
@@ -415,7 +472,7 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
             Some(detail),
             json!({"disabled": false, "available": false, "reason": reason}),
         ),
-        SandboxState::Unavailable,
+        state,
     )
 }
 
@@ -452,7 +509,7 @@ fn sandbox_probe_failure(raw: &str) -> (&'static str, &'static str, String) {
         );
     }
 
-    if raw.contains("scratch") {
+    if raw.contains("cannot write scratch space") || raw.contains("no writable scratch directory") {
         return (
             "scratch_unwritable",
             "bubblewrap probe could not write scratch space",
@@ -575,7 +632,7 @@ async fn check_codemode(sandbox: SandboxState, settings: Option<&Settings>) -> C
         SandboxState::Unavailable => {
             return Check::skip(
                 "codemode",
-                "codemode was not checked because the sandbox check failed",
+                "codemode was not checked because the sandbox could not start",
                 Some(
                     "fix the sandbox check before using codemode; direct tools still work"
                         .to_owned(),
@@ -583,7 +640,7 @@ async fn check_codemode(sandbox: SandboxState, settings: Option<&Settings>) -> C
                 json!({"available": false, "reason": "sandbox_unavailable"}),
             );
         }
-        SandboxState::Ready => {}
+        SandboxState::PlanningBroken | SandboxState::Ready => {}
     }
 
     match codemode_preflight(CODEMODE_PROBE_TIMEOUT).await {
@@ -702,35 +759,39 @@ fn codemode_failure(error: CodemodePreflightError) -> Check {
     }
 }
 
-fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
+fn resolve_credential_sources(paths: &StatePaths) -> Result<CredentialSources, String> {
     let auth_path = auth::path(paths);
     let env = EnvSource::Process;
     let openrouter_env = env.get("OPENROUTER_API_KEY");
     let opencode_env = env.get("OPENCODE_GO_API_KEY");
     let litellm_env = env.get("LITELLM_API_KEY");
-    let resolved = (|| -> Result<(AuthSource, AuthSource, AuthSource, AuthSource), String> {
-        let openrouter = auth::resolve(paths, auth::OPENROUTER, openrouter_env.as_deref())
-            .map_err(|error| error.to_string())?;
-        let opencode_go = auth::resolve(paths, auth::OPENCODE_GO, opencode_env.as_deref())
-            .map_err(|error| error.to_string())?;
-        let litellm = auth::resolve(paths, auth::LITELLM, litellm_env.as_deref())
-            .map_err(|error| error.to_string())?;
-        let chatgpt_source =
-            if auth::chatgpt_connected(&auth_path).map_err(|error| error.to_string())? {
-                AuthSource::Stored
-            } else {
-                AuthSource::Missing
-            };
+    let openrouter = auth::resolve(paths, auth::OPENROUTER, openrouter_env.as_deref())
+        .map_err(|error| error.to_string())?;
+    let opencode_go = auth::resolve(paths, auth::OPENCODE_GO, opencode_env.as_deref())
+        .map_err(|error| error.to_string())?;
+    let litellm = auth::resolve(paths, auth::LITELLM, litellm_env.as_deref())
+        .map_err(|error| error.to_string())?;
+    let chatgpt = if auth::chatgpt_connected(&auth_path).map_err(|error| error.to_string())? {
+        AuthSource::Stored
+    } else {
+        AuthSource::Missing
+    };
 
-        Ok((
-            openrouter.source,
-            opencode_go.source,
-            litellm.source,
-            chatgpt_source,
-        ))
-    })();
+    Ok(CredentialSources {
+        openrouter: openrouter.source,
+        opencode_go: opencode_go.source,
+        litellm: litellm.source,
+        chatgpt,
+    })
+}
 
-    let (openrouter, opencode_go, litellm, chatgpt) = match resolved {
+fn check_credentials(
+    paths: &StatePaths,
+    settings: Option<&Settings>,
+    resolved: Result<CredentialSources, String>,
+) -> Check {
+    let auth_path = auth::path(paths);
+    let sources = match resolved {
         Ok(sources) => sources,
         Err(error) => {
             return Check::fail(
@@ -744,6 +805,12 @@ fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
             );
         }
     };
+    let CredentialSources {
+        openrouter,
+        opencode_go,
+        litellm,
+        chatgpt,
+    } = sources;
     let all_summary = format!(
         "litellm: {}; openrouter: {}; opencode-go: {}; chatgpt: {}",
         source_label(litellm),
@@ -753,10 +820,16 @@ fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
     );
     let configured_summary =
         configured_credentials_summary(litellm, openrouter, opencode_go, chatgpt);
-    let selected = settings
+    let configured = settings
         .and_then(|settings| settings.model.as_deref())
         .and_then(|model| ModelPin::parse(model).ok());
-    let selected_route = selected.as_ref().map(|pin| pin.route);
+    let (selected_route, selected_from) = match configured {
+        Some(pin) => (Some(pin.route), Some("configured")),
+        None => match remembered_fallback(paths, settings, Some(&sources)) {
+            Some(pin) => (Some(pin.route), Some("remembered_tui")),
+            None => (None, None),
+        },
+    };
     let data = json!({
         "auth_file": auth_path.display().to_string(),
         "sources": {
@@ -766,6 +839,7 @@ fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
             "chatgpt": source_label(chatgpt),
         },
         "selected_route": selected_route.map(Route::id),
+        "selected_from": selected_from,
     });
     let present = [openrouter, opencode_go, litellm, chatgpt]
         .into_iter()
@@ -780,7 +854,7 @@ fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
 
         if let Some(route) = selected_route {
             detail = format!(
-                "the configured model uses route `{}`: {}; {detail}",
+                "the selected model uses route `{}`: {}; {detail}",
                 route.id(),
                 credential_guidance(route)
             );
@@ -795,14 +869,12 @@ fn check_credentials(paths: &StatePaths, settings: Option<&Settings>) -> Check {
     }
 
     if let Some(route) = selected_route {
-        let source = credential_source(route, openrouter, opencode_go, litellm, chatgpt);
-
-        if source == AuthSource::Missing {
+        if sources.for_route(route) == AuthSource::Missing {
             return Check::fail(
                 "credentials",
                 format!("{} credentials are missing", route.label()),
                 Some(format!(
-                    "the configured model uses route `{}`: {}; other routes do not satisfy this \
+                    "the selected model uses route `{}`: {}; other routes do not satisfy this \
                      pin",
                     route.id(),
                     credential_guidance(route)
@@ -865,21 +937,6 @@ fn configured_credentials_summary(
     .collect::<Vec<_>>();
 
     configured.join("; ")
-}
-
-fn credential_source(
-    route: Route,
-    openrouter: AuthSource,
-    opencode_go: AuthSource,
-    litellm: AuthSource,
-    chatgpt: AuthSource,
-) -> AuthSource {
-    match route {
-        Route::OpenRouter => openrouter,
-        Route::OpencodeGo => opencode_go,
-        Route::ChatGpt => chatgpt,
-        Route::Litellm => litellm,
-    }
 }
 
 fn credential_guidance(route: Route) -> &'static str {
@@ -984,6 +1041,7 @@ fn check_config_and_trust(
     cli: &Cli,
     paths: &StatePaths,
     launch_dir: Option<&Path>,
+    sources: Option<&CredentialSources>,
 ) -> (Check, Check, Option<Settings>) {
     let Some(launch_dir) = launch_dir else {
         return (
@@ -1150,7 +1208,7 @@ fn check_config_and_trust(
             None,
         ),
         Ok(settings) => {
-            let check = config_check_from_settings(&root, launch_dir, &settings);
+            let check = config_check_from_settings(&root, launch_dir, &settings, paths, sources);
 
             (check, Some(settings))
         }
@@ -1261,7 +1319,13 @@ fn trust_check(
     }
 }
 
-fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Settings) -> Check {
+fn config_check_from_settings(
+    root: &RootInfo,
+    launch_dir: &Path,
+    settings: &Settings,
+    paths: &StatePaths,
+    sources: Option<&CredentialSources>,
+) -> Check {
     let layers: Vec<String> = settings
         .config_sources
         .iter()
@@ -1283,6 +1347,13 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
     let route = pin.as_ref().map(|pin| pin.route.id());
     let route_label = pin.as_ref().map(|pin| pin.route.label());
     let model_id = pin.as_ref().map(|pin| single_line(&pin.model, 120));
+    let remembered = remembered_fallback(paths, Some(settings), sources);
+    let remembered_pin = remembered
+        .as_ref()
+        .map(|pin| single_line(&pin.to_string(), 120));
+    let remembered_model_id = remembered.as_ref().map(|pin| single_line(&pin.model, 120));
+    let remembered_route = remembered.as_ref().map(|pin| pin.route.id());
+    let remembered_route_label = remembered.as_ref().map(|pin| pin.route.label());
     let layer_summary = match layers.len() {
         0 => "no configuration files loaded".to_owned(),
         1 => "1 configuration layer loaded".to_owned(),
@@ -1291,7 +1362,12 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
     let model_summary = match (&model, route) {
         (Some(model), Some(route)) => format!("model: {model} (route: {route})"),
         (Some(model), None) => format!("model: {model}"),
-        (None, _) => "no model configured".to_owned(),
+        (None, _) => match (&remembered_pin, remembered_route) {
+            (Some(pin), Some(route)) => {
+                format!("no model configured; TUI fallback model: {pin} (route: {route})")
+            }
+            _ => "no model configured".to_owned(),
+        },
     };
     let summary = format!("{layer_summary}; {model_summary}");
     let mut detail_parts = Vec::new();
@@ -1305,11 +1381,18 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
     }
 
     if model.is_none() {
-        detail_parts.push(
-            "no model configured: pass --model, set DX_MODEL, or set provider.model (headless \
-             runs require one; the TUI starts without a model and remembers the last selection)"
+        let detail = match (&remembered_pin, remembered_route) {
+            (Some(pin), Some(route)) => format!(
+                "no model configured: pass --model, set DX_MODEL, or set provider.model (headless \
+                 runs require one); the TUI starts with remembered model {pin} (route: {route})"
+            ),
+            _ => "no model configured: pass --model, set DX_MODEL, or set provider.model \
+                  (headless runs require one; the TUI starts without a model and remembers the \
+                  last selection)"
                 .to_owned(),
-        );
+        };
+
+        detail_parts.push(detail);
     }
 
     let status = if warnings.is_empty() && model.is_some() {
@@ -1327,6 +1410,10 @@ fn config_check_from_settings(root: &RootInfo, launch_dir: &Path, settings: &Set
         "model_id": model_id,
         "route": route,
         "route_label": route_label,
+        "remembered_model": remembered_pin,
+        "remembered_model_id": remembered_model_id,
+        "remembered_route": remembered_route,
+        "remembered_route_label": remembered_route_label,
         "warnings": warnings,
     });
 
@@ -1675,7 +1762,7 @@ fn unexpected_response_replacement(remainder: &str) -> String {
 mod tests {
     use super::{
         Check, DoctorReport, Status, first_untrusted_mcp_marker, namespace_setup_denied,
-        render_plain, sanitize_mcp_error, single_line, terminal_check,
+        render_plain, sandbox_probe_failure, sanitize_mcp_error, single_line, terminal_check,
     };
     use dx_tui::images::ImageEnv;
     use serde_json::json;
@@ -1918,5 +2005,26 @@ mod tests {
 
         assert_eq!(interactive.status, Status::Pass);
         assert!(interactive.detail.is_none());
+    }
+
+    #[test]
+    fn sandbox_probe_failure_matches_exact_scratch_markers() {
+        for raw in [
+            "bwrap: Can't find source path /home/u/scratch/proj",
+            "probe path contains scratch but failed for another reason",
+        ] {
+            assert_eq!(
+                sandbox_probe_failure(raw).0,
+                "probe_failed",
+                "path-like `scratch` must not classify as scratch failure: {raw}"
+            );
+        }
+
+        for raw in [
+            "cannot write scratch space in /tmp",
+            "no writable scratch directory is available",
+        ] {
+            assert_eq!(sandbox_probe_failure(raw).0, "scratch_unwritable", "{raw}");
+        }
     }
 }

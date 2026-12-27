@@ -1653,7 +1653,9 @@ fn sandbox_probe_fails_when_host_project_is_writable() {
     let fixture = DoctorFixture::new();
     let bin = fixture.home.path().join("fake-bin");
     let dx = isolated_dx(&fixture);
+    let sentinel = fixture.project.path().join("existing.txt");
 
+    write_file(&sentinel, "keep me\n");
     fake_bwrap_executing_command(&bin);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
     let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
@@ -1673,9 +1675,14 @@ fn sandbox_probe_fails_when_host_project_is_writable() {
         "{sandbox}"
     );
     assert_eq!(
+        std::fs::read_to_string(&sentinel).unwrap(),
+        "keep me\n",
+        "the host-write probe must not modify existing project files"
+    );
+    assert_eq!(
         std::fs::read_dir(fixture.project.path()).unwrap().count(),
-        0,
-        "the probe must clean up after a writable host project"
+        1,
+        "the probe must remove only the directory it created"
     );
 }
 
@@ -1847,4 +1854,210 @@ fn config_reports_model_route_and_model_id() {
             .contains("route: openrouter"),
         "{config}"
     );
+}
+
+fn remember_last_model(fixture: &DoctorFixture, pin: &str) {
+    let document = json!({"version": 1, "model": pin});
+
+    write_file(
+        &fixture.state_dir().join("last_model.json"),
+        &serde_json::to_string(&document).expect("serialize remembered model"),
+    );
+}
+
+#[test]
+fn planning_probe_failure_still_diagnoses_missing_worker_independently() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    fake_bwrap_executing_command(&bin);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("fail"), "{sandbox}");
+    assert_eq!(sandbox["data"]["reason"], json!("writes_allowed"));
+    assert_eq!(codemode["status"], json!("warn"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("missing_worker"));
+    assert!(
+        codemode["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("dx-codemode-worker"),
+        "{codemode}"
+    );
+}
+
+#[test]
+fn disabled_codemode_tool_is_skipped() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    fixture.write_user_config("[tools]\ndisabled = [\"codemode\"]\n");
+    fake_bwrap(&bin, "exit 0");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("skip"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("disabled"));
+    assert!(
+        codemode["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("tools.disabled"),
+        "{codemode}"
+    );
+}
+
+#[test]
+fn invalid_worker_fails_with_repair_guidance() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    write_file(&dx.with_file_name("dx-codemode-worker"), "not executable\n");
+    fake_bwrap(&bin, "exit 0");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("fail"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("invalid_worker"));
+    assert_eq!(codemode["data"]["error"], json!("is not executable"));
+    let detail = codemode["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("dx-codemode-worker"), "{detail}");
+    assert!(detail.contains("tools.disabled"), "{detail}");
+}
+
+#[test]
+fn remembered_tui_fallback_is_reported_distinctly() {
+    let fixture = DoctorFixture::new();
+
+    remember_last_model(&fixture, "openrouter:vendor/remembered-model");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command.env_remove("DX_MODEL");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(config["status"], json!("warn"), "{config}");
+    assert_eq!(config["data"]["model"], Value::Null);
+    assert_eq!(config["data"]["route"], Value::Null);
+    assert_eq!(
+        config["data"]["remembered_model"],
+        json!("openrouter:vendor/remembered-model")
+    );
+    assert_eq!(
+        config["data"]["remembered_model_id"],
+        json!("vendor/remembered-model")
+    );
+    assert_eq!(config["data"]["remembered_route"], json!("openrouter"));
+    assert_eq!(
+        config["data"]["remembered_route_label"],
+        json!("OpenRouter")
+    );
+    let summary = config["summary"].as_str().unwrap_or_default();
+
+    assert!(summary.contains("no model configured"), "{summary}");
+    assert!(
+        summary.contains("TUI fallback model: openrouter:vendor/remembered-model"),
+        "{summary}"
+    );
+    assert!(summary.contains("route: openrouter"), "{summary}");
+    let detail = config["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("headless runs require one"), "{detail}");
+    assert!(
+        detail.contains("remembered model openrouter:vendor/remembered-model"),
+        "{detail}"
+    );
+    assert_eq!(credentials["status"], json!("pass"), "{credentials}");
+    assert_eq!(credentials["data"]["selected_route"], json!("openrouter"));
+    assert_eq!(
+        credentials["data"]["selected_from"],
+        json!("remembered_tui")
+    );
+}
+
+#[test]
+fn unauthenticated_remembered_model_is_not_reported_as_fallback() {
+    let fixture = DoctorFixture::new();
+
+    remember_last_model(&fixture, "openrouter:vendor/remembered-model");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command
+            .env_remove("DX_MODEL")
+            .env_remove("OPENROUTER_API_KEY");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(config["status"], json!("warn"), "{config}");
+    assert_eq!(config["data"]["model"], Value::Null);
+    assert_eq!(config["data"]["route"], Value::Null);
+    assert_eq!(config["data"]["remembered_model"], Value::Null);
+    assert_eq!(config["data"]["remembered_route"], Value::Null);
+    let summary = config["summary"].as_str().unwrap_or_default();
+
+    assert!(summary.contains("no model configured"), "{summary}");
+    assert!(!summary.contains("remembered"), "{summary}");
+    assert!(!summary.contains("TUI fallback"), "{summary}");
+    assert_eq!(credentials["status"], json!("fail"), "{credentials}");
+    assert_eq!(credentials["data"]["selected_route"], Value::Null);
+    assert_eq!(credentials["data"]["selected_from"], Value::Null);
+}
+
+#[test]
+fn configured_model_wins_over_remembered_fallback() {
+    let fixture = DoctorFixture::new();
+
+    fixture.write_user_config("[provider]\nmodel = \"openrouter:vendor/configured-model\"\n");
+    remember_last_model(&fixture, "openrouter:vendor/remembered-model");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command.env_remove("DX_MODEL");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        config["data"]["model"],
+        json!("openrouter:vendor/configured-model")
+    );
+    assert_eq!(config["data"]["route"], json!("openrouter"));
+    assert_eq!(config["data"]["remembered_model"], Value::Null);
+    assert_eq!(config["data"]["remembered_route"], Value::Null);
+    assert!(
+        !config["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("remembered")
+    );
+    assert_eq!(credentials["data"]["selected_from"], json!("configured"));
 }
