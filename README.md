@@ -47,12 +47,12 @@ Environment keys always win over saved ones. Saved credentials live owner-only i
 
 ```bash
 # Full-screen TUI. An unconfigured first launch opens guided onboarding:
-# choose ChatGPT, OpenRouter, OpenCode Go, or LiteLLM (or Skip for now),
+# choose ChatGPT, OpenRouter, OpenCode Go, or LiteLLM (or skip),
 # discover models, pick a default, then type your prompt.
 dx
 ```
 
-Onboarding is stored in `$XDG_STATE_HOME/dx/onboarding.json`; configured installs, resumed sessions, and scripts skip it. `Esc` or `Skip for now` dismisses it; reopen it later with `/onboarding` in the TUI. If you skip, choose a model and sign in with `/model` and `/login`, or configure a model first.
+Onboarding is stored in `$XDG_STATE_HOME/dx/onboarding.json`; configured installs, resumed sessions, and scripts skip it. `Esc` or the skip row dismisses it; reopen it later with `/onboarding` in the TUI. If you skip, choose a model and sign in with `/model` and `/login`, or configure a model first.
 
 Headless runs have no onboarding and no built-in default model. Provide an explicit or configured model and its route credential:
 
@@ -79,7 +79,7 @@ disabled = ["recall"]
 
 `dx config show` prints every effective setting with its source (`CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored`, `default`), redacts credentials, and explains the trust decision and ignored settings. `dx config validate`, `path`, `init`, `edit`, `set`, and `unset` work offline. See [Configuration](docs/configuration.md) and [Commands](docs/commands.md).
 
-**Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved.** (`--trust-project`.) Project configuration is restricted by default: a trusted project may choose the model, proxy, LiteLLM gateway URL, notification command, skill paths, MCP servers, compaction, warming, coding mode, and higher limits; untrusted project and system config may only select plan mode, deny tools, tighten limits, and add denied environment variables. Trust is recorded per canonical project root and exact config bytes in owner-only `trust.json`; editing the config invalidates it. Inspect with `dx config show`/`dx doctor`, list with `dx trust list`, and revoke with `dx trust revoke [path]` (takes effect next run).
+**Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved.** (`--trust-project`.) Project configuration is restricted by default: a trusted project may apply authority-bearing settings such as `provider.model`, `network.proxy`, `provider.litellm_base_url`, `ui.notify_command`, `skills.paths`, `mcp.servers`, compaction/warming, coding mode, and higher limits. Untrusted project config may only select plan mode, deny tools, tighten limits, and add denied environment variables; system config has the same restrictions except it may set `provider.litellm_base_url` as a lower-priority default. See [Configuration trust rules](docs/configuration.md#trust-and-restricted-layers) for the complete list. Trust is recorded per canonical project root and exact config bytes in owner-only `trust.json`; editing the config invalidates it. Inspect with `dx config show`/`dx doctor`, list with `dx trust list`, and revoke with `dx trust revoke [path]` (takes effect next run).
 
 **Coding mode runs commands without a sandbox or approval.** Model-requested commands can write outside the project, read any readable file (including credentials and session data), and use the network. Plan mode blocks local edits and sandboxes shell/codemode commands, but reads are not limited to the project and the provider still receives what dx sends it. See [Sandboxing](docs/sandboxing.md) and [Authentication](docs/authentication.md) for sandbox limits and credential removal.
 
@@ -88,7 +88,7 @@ disabled = ["recall"]
 - [Installation](docs/installation.md) — prerequisites, platform limits, build from source, verifying a release
 - [Authentication](docs/authentication.md) — routes, `dx login`/`logout`, credentials, and revocation
 - [Configuration](docs/configuration.md) — complete TOML schema, precedence, trust restrictions, env vars
-- [Commands](docs/commands.md) — CLI and slash commands, scoped global options, completions, verbose version, headless output/exit codes
+- [Commands](docs/commands.md) — CLI and slash commands, scoped help/completions, verbose version, headless output/exit codes
 - [Keybindings](docs/keybindings.md) — composer, interruption, rewind, pickers, drawers, and onboarding keys
 - [Sessions](docs/sessions.md) — resume/continue, `dx sessions show/export/delete/prune`, sensitive exports, rewind
 - [Sandboxing](docs/sandboxing.md) — autonomous coding, plan mode, Bubblewrap limits, codemode isolation

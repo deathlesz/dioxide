@@ -46,7 +46,7 @@ Check the active decision without prompting: `dx config show` prints a `trust:` 
 ## Paths and environment
 
 - `$XDG_CONFIG_HOME` / `$XDG_CONFIG_DIRS`: config and skills roots. XDG values must be absolute; otherwise dx falls back to an absolute `$HOME` suffix or skips the layer.
-- `$XDG_STATE_HOME/dx` (fallback `$HOME/.local/state/dx`): `sessions/`, `usage/`, `worktrees/`, `logs/dx.log`, `auth.json`, `trust.json`, `last_model.json`.
+- `$XDG_STATE_HOME/dx` (fallback `$HOME/.local/state/dx`): `sessions/`, `usage/`, `worktrees/`, `logs/dx.log`, `auth.json`, `trust.json`, `last_model.json`, `onboarding.json`.
 - `$XDG_CACHE_HOME/dx/catalog` (fallback `$HOME/.cache/dx`): model catalog cache.
 - `DX_MODEL`, `DX_MODE`, `DX_LOG`: environment overrides for model, mode, and log level.
 - `LITELLM_BASE_URL`: outranks the URL saved by `dx login litellm`, then `provider.litellm_base_url`.

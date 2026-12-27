@@ -27,7 +27,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 
 | Crate | Responsibility |
 | --- | --- |
-| `dx` | Clap CLI, startup/config/trust/auth wiring, `login`/`logout`/`doctor`/`models`/`sessions`/`usage`/`skills`/`trust`, process entry, frontend selection. |
+| `dx` | Clap CLI, startup/config/trust/auth wiring, `login`/`logout`/`doctor`/`models`/`sessions`/`config`/`usage`/`skills`/`trust`/`completions`, process entry, frontend selection. |
 | `dx-core` | Provider-agnostic contracts: conversation, agent loop, policy gate, typed events, journal contract, context/compaction, prompt rendering, tool trait/registry, tasks/board/subagent/swarm/worktree interfaces, codemode protocol types. |
 | `dx-session` | Shared application runtime: session actor, command/event boundary, journal persistence, config/trust/skills, route/auth/catalog, tool composition, MCP lifecycle, child runtime, swarms, worktrees, compaction/warming. |
 | `dx-tui` | Terminal frontend: input loop, state/transcript projection, rendering, bridge to the session actor, questions, notifications, images/clipboard. |
@@ -93,7 +93,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 ## Invariants and starting points
 
 - Coding mode is autonomous; plan mode blocks mutation and sandboxes shell/codemode commands, failing closed if Bubblewrap cannot start. Project trust governs configuration authority, not sandboxing; `dx config show` and `dx doctor` report the active decision without prompting.
-- Secrets stay out of logs, journals, exported files, and generated diagnostics; shells strip provider and configured MCP credential variables. Session exports warn that full transcripts are sensitive; session reads/deletes reject path traversal, symlinked storage, and non-regular journals.
+- Secrets stay out of logs, journals, and generated diagnostics; shells strip provider and configured MCP credential variables. Session exports intentionally contain transcript content (including prompts, tool output, and possibly secrets) and warn on stderr that they are sensitive; session reads/deletes reject path traversal, symlinked storage, and non-regular journals.
 - Event publication is bounded and ordered; slow consumers apply backpressure rather than silently dropping events. Headless startup/preflight failures keep stdout empty with one stderr line and exit 2; mid-turn failures report once on stdout and exit 1.
 - Journal dispatch intent precedes execution; outcomes are recorded after; interrupted/indeterminate work is never replayed automatically. Rewind appends a durable transition instead of deleting history.
 - Start with `dx-session/src/runtime/handle.rs`, `runtime/actor.rs`, then `dx-core/src/agent.rs` and `compose.rs`. Read [design.md](design.md) for the behavioral contract.

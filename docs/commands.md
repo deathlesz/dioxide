@@ -2,27 +2,23 @@
 
 [Usage](../README.md) · [Authentication](authentication.md) · [Keybindings](keybindings.md) · [Sessions](sessions.md) · [Troubleshooting](troubleshooting.md)
 
-`dx` with no subcommand starts the full-screen TUI. `dx --help` lists the CLI; `dx <command> --help` shows only the global options that command uses.
+`dx` with no subcommand starts the full-screen TUI. `dx --help` lists the CLI; `dx <command> --help` shows only the global options that apply to that command.
 
 ## Global options
 
-Global options may appear before or after a subcommand, but each one is advertised and accepted only where it has an effect. `dx <command> --help` is authoritative; this table summarizes the scope:
+Global options may appear before or after a subcommand. Subcommand help and generated completion scripts show only the global options that apply to that command; the table summarizes that scoped surface:
 
-| Option | Effect | Available on |
+| Option | Effect | Shown on |
 | --- | --- | --- |
-| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `models`, `skills`, `login chatgpt`, `login litellm`, `logout`, `config show`, `config validate`, `doctor` |
+| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `models`, `skills`, `login`, `logout`, `config show`, `config validate`, `doctor` |
 | `--log <LEVEL>`/`DX_LOG` | Diagnostics level (`error`, `warn`, `info`, `debug`, `trace`) | Every command and the TUI (TUI writes to `$XDG_STATE_HOME/dx/logs/dx.log`) |
 | `--resume <ID>` | Resume an existing session by id | TUI, `run` |
 | `--continue` | Resume the most recent saved session for this project; conflicts with `--resume` | TUI, `run` |
 | `--mode coding\|plan` | Request a mode; only explicit input switches mode | TUI, `run`, `config show`, `config validate` |
 | `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `config show`, `config validate`, `doctor` |
-| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `models`, `skills`, `login chatgpt`, `login litellm`, `config show`, `config validate`, `doctor` |
+| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 
-`login openrouter`/`login opencode-go` take only `--log`; `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` take only `--log` (plus their own subcommand options). Passing an unsupported global option fails with usage error 2 and names the flag, command, and `--help` hint, for example:
-
-```text
-dx: --mode is not supported by `dx sessions`; see `dx sessions --help`
-```
+`login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--config` and `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
 
 ## CLI commands
 
@@ -54,7 +50,7 @@ dx: --mode is not supported by `dx sessions`; see `dx sessions --help`
 | `dx completions <bash\|zsh\|fish>` | Print a shell completion script (`completion` is an alias). Reads no state or configuration. |
 | `dx --version` / `dx --version --verbose` | Print version; `--verbose` also reports build revision, architecture, worker availability, and sandbox availability without starting a session or reading configuration. |
 
-`--verbose` requires `--version`; `dx --verbose` alone is a usage error (exit 2).
+`--verbose` requires `--version`; `dx --verbose` alone is a usage error (exit 2). The verbose `revision` field comes from the short Git commit in the build checkout or the builder-supplied `DX_BUILD_REVISION` (Nix passes its source revision), falling back to `unknown` when neither is available. `worker` is inspected without launching it, and `sandbox` reflects `DX_SANDBOX`/Bubblewrap discovery.
 
 ## TUI slash commands
 
@@ -108,7 +104,7 @@ Options: `--format text|json` (default `text`), `--max-steps N`, `--attach PATH`
 ### Output, errors, and exit codes
 
 - **stdout** carries only the `dx run` result: streaming text, or versioned JSONL events (`v: 1`, one object per line). **stderr** carries diagnostics and startup errors.
-- **Startup/preflight failures** (missing model, missing selected-route credentials, unknown skill, `/swarm` in headless, invalid usage): stdout is empty, stderr has one concise `dx: ...` line, exit code 2, and no session is created. For example: `dx: OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.`
+- **Startup/preflight failures** (missing model, missing selected-route credentials, unknown skill, `/swarm` in headless, invalid usage): stdout is empty, stderr has one concise `dx: ...` line, exit code 2, and no new session is created (an existing resumed journal is left unchanged). For example: `dx: OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.`
 - **Mid-turn failures** (provider/authentication/network error after dispatch): text mode writes one `error: ...` line to stdout, JSON mode writes one `error` event in the versioned stream, stderr stays empty, and exit code is 1. The prompt and failed model attempt remain in session history with no invented assistant message.
 - **Unanswered question:** `dx run` has no interactive question handler; an input-required finish exits 3. Ordinary children work, but active-swarm resume and `/swarm` require the TUI.
 - **Signals:** `SIGHUP` exits 129, `SIGINT` 130, `SIGTERM` 143 after graceful cleanup and journal sync.
@@ -121,11 +117,11 @@ Options: `--format text|json` (default `text`), `--max-steps N`, `--attach PATH`
 | 3 | Run needed interactive input (`input_required`) |
 | 129 / 130 / 143 | Terminated by `SIGHUP` / `SIGINT` / `SIGTERM` |
 
-Noninteractive commands default tracing to `error`, so normal stderr stays quiet; use `--log warn`/`--log debug` or `DX_LOG` for diagnostics. ANSI formatting is enabled on a terminal stderr only (and disabled by `NO_COLOR`); redirected stderr is plain text. The TUI writes full-screen logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard.
+Noninteractive tracing diagnostics default to `error`, so normal stderr stays quiet; use `--log warn`/`--log debug` or `DX_LOG` for tracing diagnostics. Startup configuration, trust, instruction, and skill warnings are still printed directly as `dx: warning: ...`; the TUI also warns when the planning sandbox is unavailable. ANSI formatting is enabled on a terminal stderr only (and disabled by `NO_COLOR`); redirected stderr is plain text. The TUI writes full-screen logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard.
 
 ## Shell completions
 
-Generate completions for your shell from the same scoped command surface as `--help`:
+Generate completions for your shell from the same scoped help surface as `--help`:
 
 ```bash
 dx completions bash

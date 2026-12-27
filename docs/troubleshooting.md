@@ -33,7 +33,7 @@ dx: LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY
 dx: ChatGPT credentials are missing. Run dx login chatgpt.
 ```
 
-`dx run` checks the selected route before opening a session (exit 2, empty stdout, no session). A missing credential never falls back to another route. Run `dx login <route>` or set the route's environment variable; an environment key always wins over a saved key. `dx doctor` reports missing route credentials with the same guidance, or lists which configured routes are present. If `auth.json` is malformed, the error names the file rather than partially using it; fix or delete it and log in again. To remove saved credentials, see [Authentication](authentication.md#remove-credentials-and-revoke-access).
+`dx run` checks the selected route before starting a turn (exit 2, empty stdout, no provider request; a new run creates no session, and a resumed journal is left unchanged). A missing credential never falls back to another route. Run `dx login <route>` or set the route's environment variable; an environment key always wins over a saved key. `dx doctor` reports missing route credentials with the same guidance, or lists which configured routes are present and warns with `missing optional provider credentials: ...` when some are absent and no model is selected. If `auth.json` is malformed, the error names the file rather than partially using it; fix or delete it and log in again. To remove saved credentials, see [Authentication](authentication.md#remove-credentials-and-revoke-access).
 
 ### Configuration errors and ignored settings
 
@@ -86,7 +86,7 @@ The check verifies project reads, scratch writes, and host-write rejection rathe
 
 `dx doctor` classifies non-TTY stdout as a headless environment (`PASS`, no warnings). On an interactive terminal it warns when stdin is not a terminal, `TERM` is unset, or `TERM=dumb` (`terminal` check detail lists `stdin is not a terminal`, `TERM is unset`, or `TERM is dumb`). Set a supported `TERM` (for example `xterm-256color`) for the TUI.
 
-Image previews choose a protocol from the environment instead of querying the terminal. Unknown terminals fall back to `halfblocks`. Override with `DX_IMAGE_PROTOCOL=kitty|sixel|iterm2|halfblocks`; under tmux, graphics are only enabled when the decision matches tmux passthrough support.
+Image previews probe terminal graphics support once after entering raw mode and fall back to environment detection and `halfblocks` when unavailable or unsupported. `DX_IMAGE_PROTOCOL=kitty|sixel|iterm2|halfblocks` skips the probe and sets the protocol explicitly; under tmux, graphics are only enabled when the decision matches tmux passthrough support.
 
 ### MCP failures
 
@@ -94,7 +94,7 @@ Image previews choose a protocol from the environment instead of querying the te
 
 ### Session errors
 
-- `dx: no saved sessions to continue` — `--continue` found no session for the current project root (exit 1).
+- `dx: no saved sessions to continue for <project-root>` — `--continue` found no session for the current project root (exit 1).
 - `--continue`/`--resume` together: clap rejects the conflict with a usage error.
 - `session \`<id>\` does not exist`, `invalid session id`, `unsafe session storage path`, `session journal is corrupt at line N: ...`, `session journal is empty or its header is missing` — resume/show/export refuse damaged or unsafe storage instead of guessing. Inspect with `dx sessions show <id>` or remove the bad session directory manually if it is not needed; symlinked session directories and journals are never followed.
 - `session \`<id>\` is active in another dx process; close it before deleting` — `delete`/TUI delete refuses active sessions; `prune` warns `skipping active session <id>` and continues. Close the session or wait for it to finish.
@@ -105,9 +105,9 @@ See [Sessions](sessions.md#rewind) for rewind behavior and [Keybindings](keybind
 
 ### Headless output and diagnostics
 
-Expected user errors are concise: startup/preflight failures print one `dx: ...` line to stderr, leave stdout empty, exit 2, and create no session. Mid-turn failures print once on stdout (one `error:` line in text mode or one versioned `error` event in `--format json`), keep stderr empty, exit 1, and leave the prompt and failed model attempt in session history without inventing an assistant message.
+Expected user errors are concise: startup/preflight failures print one `dx: ...` line to stderr, leave stdout empty, exit 2, and create no new session (a resumed journal is left unchanged). Mid-turn failures print once on stdout (one `error:` line in text mode or one versioned `error` event in `--format json`), keep stderr empty, exit 1, and leave the prompt and failed model attempt in session history without inventing an assistant message.
 
-Noninteractive commands default diagnostics to `error`, so warnings are hidden unless you pass `--log warn`/`--log debug` or set `DX_LOG`. ANSI colors are enabled only when stderr is a terminal and `NO_COLOR` is unset/empty; redirected stderr is plain text. The full-screen TUI writes logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard. No provider response bodies, tokens, tool arguments, or prompts are logged by default; include `dx --version --verbose` and sanitized output when asking for help.
+Tracing diagnostics default to `error` for noninteractive commands, so warning/info tracing is hidden unless you pass `--log warn`/`--log debug` or set `DX_LOG`. Startup configuration, trust, instruction, and skill warnings are still printed directly to stderr as `dx: warning: ...`; the TUI also warns when the planning sandbox is unavailable. ANSI colors are enabled only when stderr is a terminal and `NO_COLOR` is unset/empty; redirected stderr is plain text. The full-screen TUI writes logs to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard. No provider response bodies, tokens, tool arguments, or prompts are logged by default; include `dx --version --verbose` and sanitized output when asking for help.
 
 ### Unanswered questions and swarms in headless runs
 

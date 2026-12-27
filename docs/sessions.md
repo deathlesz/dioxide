@@ -14,8 +14,8 @@ dx --continue             # resume the newest saved session for this project
 dx --continue run "..."   # continue from the CLI headless frontend
 ```
 
-- `--continue` resolves the newest saved session for the current project root and fails with `dx: no saved sessions to continue` (exit 1) when there is none. It conflicts with `--resume`.
-- Headless resume/continue uses the session's saved model when no configured model overrides it; `dx run` never reads the TUI's `last_model.json`. It still checks credentials for the selected route and fails before starting the turn with exit code 2.
+- `--continue` resolves the newest saved session for the current project root and fails with `dx: no saved sessions to continue for <project-root>` (exit 1) when there is none. It conflicts with `--resume`.
+- Headless resume/continue uses the session's saved model when no configured model overrides it; `dx run` never reads the TUI's `last_model.json`. It still checks credentials for the selected route and fails before starting the turn with exit code 2, leaving the journal unchanged.
 - In the TUI, `/resume [session-id]` opens or resumes a saved session; a bare `/resume` opens the session picker. The picker's title shows its delete controls: press `Delete` (or `Ctrl+D`) once to arm, then `Delete`/`Ctrl+D` again to delete the highlighted session, or `Esc` to cancel. Deleting an active session is refused with a warning.
 - On normal TUI exit or signal termination, a resumable session prints `To resume this session: dx --resume <id>`. Headless stdout/stderr stays script-clean and never prints that hint.
 - `/new` starts a fresh session; `/fork` copies the active conversation into an independent session; `/handoff` summarizes the session and continues in a new one.

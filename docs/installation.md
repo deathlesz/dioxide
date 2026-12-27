@@ -10,7 +10,7 @@
 - **Container defaults:** Docker's default seccomp/namespace profile often prevents Bubblewrap from creating namespaces. `dx doctor` reports this as `namespaces_denied`; run with a configuration that permits user namespaces or expect plan mode to fail closed.
 - **Model selection:** there is no built-in default model and no cross-route automatic fallback. TUI launches can select a model from the catalog, but headless `dx run` requires `--model`, `DX_MODEL`, or `provider.model` (or a resumed session's saved model) and credentials for that route. See [Authentication](authentication.md) and [Commands](commands.md).
 - **Packaging companion:** `install.sh`, Nix, and Docker ship both `dx` and `dx-codemode-worker`. `cargo install` and a plain `cargo build -p dx` produce only `dx`; codemode then reports a missing worker until you build and install the worker beside it, or disable it with `tools.disabled = ["codemode"]`.
-- **Terminal:** the full-screen TUI requires stdin and stdout terminals. `dx run` works with redirected stdout/stderr and defaults diagnostics to error level. Terminal image protocol detection falls back to `halfblocks`; set `DX_IMAGE_PROTOCOL` to `kitty`, `sixel`, `iterm2`, or `halfblocks` to override.
+- **Terminal:** the full-screen TUI requires stdin and stdout terminals. `dx run` works with redirected stdout/stderr and defaults tracing diagnostics to error level (startup configuration/trust/instruction/skill warnings still print directly). Image previews probe terminal graphics support and fall back to `halfblocks`; set `DX_IMAGE_PROTOCOL` to `kitty`, `sixel`, `iterm2`, or `halfblocks` to skip the probe and force a protocol.
 
 ## Install
 
@@ -81,4 +81,4 @@ dx --version --verbose
 dx doctor
 ```
 
-`--version --verbose` prints the embedded revision, architecture, worker availability (path and reason if unusable), and sandbox availability without starting a session or touching configuration, sessions, or credentials. `dx doctor` prints the full diagnostic report; see [Troubleshooting](troubleshooting.md).
+`--version --verbose` prints the embedded revision (short Git commit or builder-supplied `DX_BUILD_REVISION`, such as the Nix source revision; `unknown` when unavailable), architecture, worker availability (path and reason if unusable), and sandbox availability without starting a session or touching configuration, sessions, or credentials. `dx doctor` prints the full diagnostic report; see [Troubleshooting](troubleshooting.md).
