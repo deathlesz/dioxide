@@ -825,6 +825,8 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         );
     }
 
+    // The TUI may switch sessions after startup; the watch follows the active id.
+    let context_watch = handle.watch_context();
     let info = handle.startup_info().clone();
     let header = Header {
         model: info.model.clone(),
@@ -890,8 +892,14 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
             exit::FAILURE
         }
     };
+    let active_session_id = context_watch
+        .borrow()
+        .value
+        .session_id
+        .clone()
+        .unwrap_or_else(|| info.session_id.clone());
     if should_hint
-        && let Ok(id) = SessionId::parse(&info.session_id)
+        && let Ok(id) = SessionId::parse(&active_session_id)
         && is_resumable(paths, &id)
     {
         println!("To resume this session: dx --resume {id}");

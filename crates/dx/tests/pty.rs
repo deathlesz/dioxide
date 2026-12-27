@@ -6483,6 +6483,104 @@ async fn slash_new_starts_an_empty_session_and_shows_the_banner_again() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tui_exit_hint_tracks_the_active_session_after_new_and_resume() {
+    let server = FakeServer::start(vec![
+        Reply::body(text_stream("FIRST_ANSWER")),
+        Reply::body(text_stream("SECOND_ANSWER")),
+    ])
+    .await;
+    let fixture = TuiFixture::new(&server);
+    let mut session = Session::start(&fixture);
+
+    assert!(session.wait_for_ready(Duration::from_secs(20)));
+    session.send(b"first prompt\r");
+    assert!(
+        session.wait_for("FIRST_ANSWER", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    wait_for_journal(&fixture, "FIRST_ANSWER").await;
+    let first_id = single_session_id(&fixture);
+
+    session.send(b"/new\r");
+    assert!(
+        session.wait_for_gone("FIRST_ANSWER", Duration::from_secs(20)),
+        "the previous transcript survived /new: {:?}",
+        session.screen
+    );
+    session.send(b"second prompt\r");
+    assert!(
+        session.wait_for("SECOND_ANSWER", Duration::from_secs(20)),
+        "{:?}",
+        session.screen
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ids = loop {
+        let ids: Vec<String> = session_dirs(&fixture)
+            .into_iter()
+            .map(|dir| {
+                dir.file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("session id")
+                    .to_owned()
+            })
+            .collect();
+
+        if ids.len() == 2 || Instant::now() >= deadline {
+            break ids;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(ids.len(), 2, "expected two sessions: {ids:?}");
+    let second_id = ids
+        .iter()
+        .find(|id| **id != first_id)
+        .expect("second session id")
+        .clone();
+
+    session.send(format!("/resume {first_id}\r").as_bytes());
+    assert!(
+        session.wait_for_visible("FIRST_ANSWER", Duration::from_secs(20)),
+        "the resumed transcript was not rendered: {:?}",
+        session.screen
+    );
+    assert!(
+        session.wait_for_gone("SECOND_ANSWER", Duration::from_secs(20)),
+        "the second transcript survived /resume: {:?}",
+        session.screen
+    );
+    let (success, _screen, raw) = session.quit_with_raw();
+    assert!(success, "dx did not exit cleanly: {raw:?}");
+    assert!(
+        raw.contains(&format!("dx --resume {first_id}")),
+        "exit did not hint the resumed session {first_id}: {raw}"
+    );
+    assert!(
+        !raw.contains(&format!("dx --resume {second_id}")),
+        "exit hinted the previous session {second_id}: {raw}"
+    );
+
+    let mut fresh = Session::start(&fixture);
+    assert!(fresh.wait_for_ready(Duration::from_secs(20)));
+    fresh.send(format!("/resume {first_id}\r").as_bytes());
+    assert!(
+        fresh.wait_for_visible("FIRST_ANSWER", Duration::from_secs(20)),
+        "the fresh session did not resume {first_id}: {:?}",
+        fresh.screen
+    );
+    let (success, _screen, raw) = fresh.quit_with_raw();
+    assert!(success, "fresh dx did not exit cleanly: {raw:?}");
+    assert!(
+        raw.contains(&format!("dx --resume {first_id}")),
+        "fresh exit did not hint the resumed session {first_id}: {raw}"
+    );
+    assert!(
+        !raw.contains(&format!("dx --resume {second_id}")),
+        "fresh exit hinted the wrong session {second_id}: {raw}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_background_process_leaves_the_notice() {
     let gate_dir = TempDir::new().expect("gate dir");
     let gate = gate_dir.path().join("release");
