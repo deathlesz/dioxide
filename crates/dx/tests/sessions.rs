@@ -513,6 +513,13 @@ fn sessions_delete_and_prune_require_confirmation_and_remove_only_selected_sessi
     assert!(stdout(&missing.get_output().stderr).contains("does not exist"));
 
     fixture.write_session("stale", 1_000, &[("user", "stale prompt")]);
+    fixture.write_session("empty", 1_000, &[]);
+    fixture.write_session("attachments", 1_000, &[]);
+    let attachment = fixture
+        .session_dir("attachments")
+        .join("attachments/image.png");
+    std::fs::create_dir_all(attachment.parent().unwrap()).unwrap();
+    std::fs::write(&attachment, b"saved image").unwrap();
 
     let pruned = fixture
         .command()
@@ -522,6 +529,8 @@ fn sessions_delete_and_prune_require_confirmation_and_remove_only_selected_sessi
     let out = stdout(&pruned.get_output().stdout);
     assert!(out.contains("pruned 1"), "{out}");
     assert!(!fixture.session_exists("stale"));
+    assert!(fixture.session_exists("empty"));
+    assert!(attachment.exists());
     assert!(fixture.session_exists("fresh"));
 }
 
