@@ -1,0 +1,640 @@
+//! Behavioral tests for discoverability: completions, verbose version, and
+//! scoped global options in subcommand help.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+struct Fixture {
+    project: TempDir,
+    home: TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            project: TempDir::new().expect("project dir"),
+            home: TempDir::new().expect("home dir"),
+        }
+    }
+
+    fn raw_command(&self) -> Command {
+        let mut command = Command::new(assert_cmd::cargo::cargo_bin("dx"));
+
+        command
+            .current_dir(self.project.path())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path().join("config"))
+            .env("XDG_STATE_HOME", self.home.path().join("state"))
+            .env("XDG_CACHE_HOME", self.home.path().join("cache"))
+            .env("XDG_CONFIG_DIRS", self.home.path().join("xdg"))
+            .env("DX_LOG", "off")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("DX_MODEL")
+            .env_remove("DX_MODE")
+            .env_remove("DX_SANDBOX")
+            .env_remove("DX_LIVE_TESTS")
+            .env_remove("OPENROUTER_API_KEY")
+            .env_remove("OPENCODE_GO_API_KEY")
+            .env_remove("LITELLM_API_KEY")
+            .env_remove("LITELLM_BASE_URL")
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("VISUAL")
+            .env_remove("EDITOR")
+            .env_remove("RUST_LOG");
+
+        for variable in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+        ] {
+            command.env_remove(variable);
+        }
+
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.raw_command().args(args).output().expect("run dx")
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn normalize_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn help_has(help: &str, flag: &str) -> bool {
+    help.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|word| word == flag)
+}
+
+fn check_shell_syntax(shell: &str, script: &str) {
+    if Command::new(shell).arg("--version").output().is_err() {
+        return;
+    }
+
+    let file = tempfile::NamedTempFile::new().expect("completion script");
+    std::fs::write(file.path(), script).expect("write completion script");
+
+    let output = Command::new(shell)
+        .args(["-n", file.path().to_str().expect("utf-8 path")])
+        .output()
+        .expect("syntax check completion script");
+
+    assert!(
+        output.status.success(),
+        "{shell} rejected generated completions:\n{}\n--- script ---\n{script}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn completions_generate_bash_zsh_and_fish_scripts() {
+    let fixture = Fixture::new();
+
+    for (shell, markers) in [
+        ("bash", &["_dx()", "complete"][..]),
+        ("zsh", &["#compdef dx", "_dx"][..]),
+        ("fish", &["complete -c dx"][..]),
+    ] {
+        let output = fixture.run(&["completions", shell]);
+
+        assert!(
+            output.status.success(),
+            "completions {shell} failed: {}",
+            stderr(&output)
+        );
+
+        let script = stdout(&output);
+        assert!(
+            !script.trim().is_empty(),
+            "completions {shell} produced no output"
+        );
+        for marker in markers {
+            assert!(
+                script.contains(marker),
+                "completions {shell} missing {marker:?}:\n{script}"
+            );
+        }
+        check_shell_syntax(shell, &script);
+
+        assert!(
+            !fixture.home.path().join("state/dx").exists(),
+            "completions must not create state"
+        );
+    }
+
+    let singular = fixture.run(&["completion", "bash"]);
+    assert!(singular.status.success(), "{}", stderr(&singular));
+    assert_eq!(
+        stdout(&singular),
+        stdout(&fixture.run(&["completions", "bash"]))
+    );
+}
+
+fn copied_dx(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let binary = dir.join("dx");
+    std::fs::copy(assert_cmd::cargo::cargo_bin("dx"), &binary).expect("copy dx");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+        .expect("make dx executable");
+
+    binary
+}
+
+fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::write(path, contents).expect("write executable");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .expect("make executable");
+}
+
+fn version_line(text: &str, key: &str) -> String {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key).map(|value| value.trim().to_owned()))
+        .unwrap_or_else(|| panic!("missing {key:?} line in:\n{text}"))
+}
+
+fn git_head_revision() -> Option<String> {
+    let output = Command::new("git")
+        .args([
+            "-C",
+            env!("CARGO_MANIFEST_DIR"),
+            "rev-parse",
+            "--short=12",
+            "HEAD",
+        ])
+        .output()
+        .ok()?;
+
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|revision| !revision.is_empty())
+}
+
+#[test]
+fn verbose_version_reports_revision_architecture_worker_and_sandbox() {
+    let fixture = Fixture::new();
+    let install = TempDir::new().expect("install dir");
+    let dx = copied_dx(install.path());
+
+    let short = Command::new(&dx)
+        .arg("--version")
+        .env("HOME", fixture.home.path())
+        .env_remove("DX_SANDBOX")
+        .output()
+        .expect("run dx --version");
+    assert!(short.status.success(), "{}", stderr(&short));
+    assert_eq!(
+        stdout(&short).trim(),
+        format!("dx {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let verbose = Command::new(&dx)
+        .args(["--version", "--verbose"])
+        .env("HOME", fixture.home.path())
+        .env("DX_SANDBOX", "disabled")
+        .output()
+        .expect("run dx --version --verbose");
+    assert!(verbose.status.success(), "{}", stderr(&verbose));
+    let text = stdout(&verbose);
+
+    assert!(
+        text.lines().next() == Some(format!("dx {}", env!("CARGO_PKG_VERSION")).as_str()),
+        "verbose version must start with the version line:\n{text}"
+    );
+
+    let revision = version_line(&text, "revision:");
+    assert!(!revision.is_empty(), "{text}");
+    if let Some(expected) = git_head_revision() {
+        assert!(
+            revision.starts_with(&expected),
+            "expected revision {expected:?}, got {revision:?}\n{text}"
+        );
+    }
+
+    assert_eq!(
+        version_line(&text, "architecture:"),
+        format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+    );
+
+    let worker = version_line(&text, "worker:");
+    assert!(
+        worker.starts_with("missing"),
+        "expected missing worker beside copied dx, got {worker:?}\n{text}"
+    );
+
+    let sandbox = version_line(&text, "sandbox:");
+    assert!(
+        sandbox.starts_with("disabled") && sandbox.contains("DX_SANDBOX=disabled"),
+        "expected disabled sandbox, got {sandbox:?}\n{text}"
+    );
+
+    // A companion worker beside dx is reported as available.
+    write_executable(
+        &install.path().join("dx-codemode-worker"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    let with_worker = Command::new(&dx)
+        .args(["--version", "--verbose"])
+        .env("HOME", fixture.home.path())
+        .env("DX_SANDBOX", "disabled")
+        .output()
+        .expect("run dx --version --verbose with worker");
+    assert!(with_worker.status.success(), "{}", stderr(&with_worker));
+    let text = stdout(&with_worker);
+    let worker = version_line(&text, "worker:");
+    assert!(
+        worker.starts_with("available"),
+        "expected available worker, got {worker:?}\n{text}"
+    );
+    assert!(
+        worker.contains("dx-codemode-worker"),
+        "worker line should name the companion path: {worker:?}"
+    );
+
+    // A bwrap on PATH reports an available sandbox on supported targets.
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        let bin = TempDir::new().expect("fake bin dir");
+        write_executable(&bin.path().join("bwrap"), "#!/bin/sh\nexit 0\n");
+
+        let with_sandbox = Command::new(&dx)
+            .args(["--version", "--verbose"])
+            .env("HOME", fixture.home.path())
+            .env("PATH", bin.path())
+            .env_remove("DX_SANDBOX")
+            .output()
+            .expect("run dx --version --verbose with bwrap");
+        assert!(with_sandbox.status.success(), "{}", stderr(&with_sandbox));
+        let text = stdout(&with_sandbox);
+        assert_eq!(version_line(&text, "sandbox:"), "available", "{text}");
+    }
+}
+
+#[test]
+fn verbose_flag_requires_version() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["--verbose"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("--version"), "{}", stderr(&output));
+}
+
+#[test]
+fn trust_project_help_states_the_required_wording() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["--help"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let help = normalize_whitespace(&stdout(&output));
+    for sentence in [
+        "Trust this project's configuration for this invocation only.",
+        "Use only with projects you trust.",
+        "The decision is not saved.",
+    ] {
+        assert!(help.contains(sentence), "missing {sentence:?} in:\n{help}");
+    }
+    assert!(!help.contains("safe in a script"), "{help}");
+}
+
+#[test]
+fn subcommand_help_only_advertises_applicable_global_options() {
+    let fixture = Fixture::new();
+
+    let all_globals = [
+        "--config",
+        "--log",
+        "--resume",
+        "--continue",
+        "--mode",
+        "--model",
+        "--trust-project",
+    ];
+    let cases: &[(&[&str], &[&str], &[&str])] = &[
+        (
+            &["--help"],
+            &[
+                "--version",
+                "--verbose",
+                "--config",
+                "--log",
+                "--resume",
+                "--continue",
+                "--mode",
+                "--model",
+                "--trust-project",
+            ],
+            &[],
+        ),
+        (
+            &["run", "--help"],
+            &[
+                "--config",
+                "--log",
+                "--resume",
+                "--continue",
+                "--mode",
+                "--model",
+                "--trust-project",
+                "--format",
+                "--max-steps",
+            ],
+            &[],
+        ),
+        (
+            &["models", "--help"],
+            &["--config", "--log", "--trust-project", "--json"],
+            &["--mode", "--model", "--resume", "--continue"],
+        ),
+        (
+            &["sessions", "--help"],
+            &["--log", "--json", "show", "export", "delete", "prune"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["sessions", "show", "--help"],
+            &["--log", "--json"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["config", "--help"],
+            &[
+                "--log", "show", "path", "validate", "edit", "init", "set", "unset",
+            ],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["config", "show", "--help"],
+            &["--config", "--log", "--mode", "--model", "--trust-project"],
+            &["--resume", "--continue"],
+        ),
+        (
+            &["config", "validate", "--help"],
+            &["--config", "--log", "--mode", "--model", "--trust-project"],
+            &["--resume", "--continue"],
+        ),
+        (
+            &["config", "path", "--help"],
+            &["--log"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["skills", "--help"],
+            &["--config", "--log", "--trust-project"],
+            &["--mode", "--model", "--resume", "--continue"],
+        ),
+        (
+            &["skills", "list", "--help"],
+            &["--config", "--log", "--trust-project", "--json"],
+            &["--mode", "--model", "--resume", "--continue"],
+        ),
+        (
+            &["usage", "--help"],
+            &["--log", "--format", "--session", "--rebuild"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["trust", "--help"],
+            &["--log", "list", "revoke"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["doctor", "--help"],
+            &[
+                "--config",
+                "--log",
+                "--model",
+                "--trust-project",
+                "--format",
+                "--json",
+            ],
+            &["--mode", "--resume", "--continue"],
+        ),
+        (
+            &["logout", "--help"],
+            &["--config", "--log"],
+            &[
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+        (
+            &["completions", "--help"],
+            &["--log", "bash", "zsh", "fish"],
+            &[
+                "--config",
+                "--mode",
+                "--model",
+                "--resume",
+                "--continue",
+                "--trust-project",
+            ],
+        ),
+    ];
+
+    for (args, expected, rejected) in cases {
+        let output = fixture.run(args);
+        assert!(
+            output.status.success(),
+            "dx {} --help failed: {}",
+            args.join(" "),
+            stderr(&output)
+        );
+        let help = stdout(&output);
+
+        for flag in *expected {
+            assert!(
+                help_has(&help, flag),
+                "dx {} --help missing {flag}:\n{help}",
+                args.join(" ")
+            );
+        }
+        for flag in *rejected {
+            assert!(
+                !help_has(&help, flag),
+                "dx {} --help must not advertise {flag}:\n{help}",
+                args.join(" ")
+            );
+        }
+    }
+
+    // Root help advertises every global option.
+    let root_help = stdout(&fixture.run(&["--help"]));
+    for flag in all_globals {
+        assert!(help_has(&root_help, flag), "root help missing {flag}");
+    }
+}
+
+#[test]
+fn unsupported_global_options_are_rejected_instead_of_ignored() {
+    let fixture = Fixture::new();
+
+    let cases: &[(&[&str], &str)] = &[
+        (&["sessions", "--mode", "plan"], "--mode"),
+        (&["sessions", "--resume", "session-1"], "--resume"),
+        (&["sessions", "--continue"], "--continue"),
+        (
+            &["sessions", "--model", "openrouter:vendor/model"],
+            "--model",
+        ),
+        (&["sessions", "--config", "config.toml"], "--config"),
+        (&["sessions", "--trust-project"], "--trust-project"),
+        (
+            &["sessions", "show", "session-1", "--trust-project"],
+            "--trust-project",
+        ),
+        (&["config", "path", "--config", "config.toml"], "--config"),
+        (&["config", "path", "--mode", "plan"], "--mode"),
+        (
+            &["config", "path", "--model", "openrouter:vendor/model"],
+            "--model",
+        ),
+        (&["config", "path", "--trust-project"], "--trust-project"),
+        (&["usage", "--resume", "session-1"], "--resume"),
+        (&["usage", "--mode", "plan"], "--mode"),
+        (&["trust", "list", "--mode", "plan"], "--mode"),
+        (&["trust", "list", "--config", "config.toml"], "--config"),
+        (&["skills", "list", "--mode", "plan"], "--mode"),
+        (&["models", "--model", "openrouter:vendor/model"], "--model"),
+        (&["models", "--resume", "session-1"], "--resume"),
+        (&["doctor", "--mode", "plan"], "--mode"),
+        (
+            &["login", "openrouter", "--trust-project"],
+            "--trust-project",
+        ),
+        (&["logout", "openrouter", "--mode", "plan"], "--mode"),
+        (
+            &["logout", "openrouter", "--trust-project"],
+            "--trust-project",
+        ),
+        (
+            &["completions", "bash", "--model", "openrouter:vendor/model"],
+            "--model",
+        ),
+    ];
+
+    for (args, flag) in cases {
+        let output = fixture.run(args);
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "dx {} must be a usage error:\nstdout: {}\nstderr: {}",
+            args.join(" "),
+            stdout(&output),
+            stderr(&output)
+        );
+        let error = stderr(&output);
+        assert!(
+            error.contains(flag) && error.contains("not supported"),
+            "dx {} should explain that {flag} is not supported, got:\n{error}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn useful_global_options_remain_accepted() {
+    let fixture = Fixture::new();
+
+    let sessions = fixture.run(&["--log", "off", "sessions", "--json"]);
+    assert!(sessions.status.success(), "{}", stderr(&sessions));
+    assert_eq!(stdout(&sessions), "[]\n");
+
+    let config = fixture.run(&[
+        "--trust-project",
+        "config",
+        "show",
+        "--config",
+        "missing.toml",
+        "--model",
+        "openrouter:vendor/model",
+        "--mode",
+        "plan",
+        "--log",
+        "off",
+    ]);
+    assert!(config.status.success(), "{}", stderr(&config));
+    let config_out = stdout(&config);
+    assert!(
+        config_out.contains("provider.model = openrouter:vendor/model  [CLI]"),
+        "{config_out}"
+    );
+    assert!(
+        config_out.contains("agent.mode = plan  [CLI]"),
+        "{config_out}"
+    );
+
+    let skills = fixture.run(&[
+        "skills",
+        "list",
+        "--trust-project",
+        "--config",
+        "missing.toml",
+    ]);
+    assert!(skills.status.success(), "{}", stderr(&skills));
+}

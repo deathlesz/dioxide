@@ -2,17 +2,26 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use clap_complete::aot::{Shell, generate};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "dx",
-    version,
+    disable_version_flag = true,
     about = "Breathe out code.",
     long_about = "dx is a coding agent for the terminal. Run `dx` for the full-screen interface, \
                   or `dx run` for headless execution that streams text or versioned JSONL events."
 )]
 pub struct Cli {
+    /// Print version information.
+    #[arg(short = 'V', long, action = clap::ArgAction::SetTrue)]
+    pub version: bool,
+
+    /// Include revision, architecture, worker, and sandbox details.
+    #[arg(short = 'v', long, requires = "version")]
+    pub verbose: bool,
+
     /// Configuration file that overrides project, user, and system settings.
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -40,12 +49,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "MODEL")]
     pub model: Option<String>,
 
-    /// Trust this project's configuration for this run only.
+    /// Trust this project's configuration for this invocation only. Use only
+    /// with projects you trust. The decision is not saved.
     ///
     /// Project configuration may define MCP servers, set the LiteLLM gateway
-    /// URL, or change the network proxy. It is restricted unless the project
-    /// has been trusted, which is normally decided interactively. This flag
-    /// grants that trust without recording it, so it is safe in a script.
+    /// URL, or change the network proxy.
     #[arg(long, global = true)]
     pub trust_project: bool,
 
@@ -94,6 +102,10 @@ pub enum Command {
 
     /// Diagnose the sandbox, credentials, terminal, configuration, and MCP servers.
     Doctor(DoctorArgs),
+
+    /// Generate shell completions for Bash, Zsh, or Fish.
+    #[command(alias = "completion")]
+    Completions(CompletionsArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -250,6 +262,20 @@ pub struct DoctorArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell to generate completions for.
+    #[arg(value_enum)]
+    pub shell: CompletionShell,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
 impl DoctorArgs {
     pub fn output_format(&self) -> OutputFormat {
         if self.json {
@@ -257,6 +283,176 @@ impl DoctorArgs {
         } else {
             self.format
         }
+    }
+}
+
+const ALL_GLOBALS: &[&str] = &[
+    "config",
+    "log",
+    "resume",
+    "continue_session",
+    "mode",
+    "model",
+    "trust_project",
+];
+const LOG_GLOBAL: &[&str] = &["log"];
+const CONFIG_LOG: &[&str] = &["config", "log"];
+const CONFIG_LOG_TRUST: &[&str] = &["config", "log", "trust_project"];
+const CONFIG_LOG_MODE_MODEL_TRUST: &[&str] = &["config", "log", "mode", "model", "trust_project"];
+const CONFIG_LOG_MODEL_TRUST: &[&str] = &["config", "log", "model", "trust_project"];
+
+/// Parse arguments with global options hidden where they have no effect.
+pub fn parse() -> Cli {
+    let command = scoped_command();
+    let matches = command.get_matches();
+
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
+
+/// Render one shell completion script from the same scoped command surface.
+pub fn render_completions(shell: CompletionShell) -> String {
+    let mut command = scoped_command();
+    let mut out = Vec::new();
+    let shell = match shell {
+        CompletionShell::Bash => Shell::Bash,
+        CompletionShell::Zsh => Shell::Zsh,
+        CompletionShell::Fish => Shell::Fish,
+    };
+
+    generate(shell, &mut command, "dx", &mut out);
+
+    String::from_utf8(out).expect("generated completion scripts are UTF-8")
+}
+
+/// Reject global options a command would otherwise accept and ignore.
+pub fn validate_global_options(cli: &Cli) -> Result<(), String> {
+    let path = command_path(cli);
+    let allowed = allowed_global_ids(&path);
+
+    for (id, used) in [
+        ("config", cli.config.is_some()),
+        ("resume", cli.resume.is_some()),
+        ("continue_session", cli.continue_session),
+        ("mode", cli.mode.is_some()),
+        ("model", cli.model.is_some()),
+        ("trust_project", cli.trust_project),
+    ] {
+        if !used || allowed.contains(&id) {
+            continue;
+        }
+
+        let label = command_label(&path);
+        let flag = match id {
+            "config" => "--config",
+            "resume" => "--resume",
+            "continue_session" => "--continue",
+            "mode" => "--mode",
+            "model" => "--model",
+            "trust_project" => "--trust-project",
+            _ => unreachable!("unknown global option id"),
+        };
+
+        return Err(format!(
+            "{flag} is not supported by `{label}`; see `{label} --help`"
+        ));
+    }
+
+    Ok(())
+}
+
+fn scoped_command() -> clap::Command {
+    let mut command = Cli::command();
+    command.build();
+
+    scope_globals(command, &mut Vec::new())
+}
+
+fn scope_globals(command: clap::Command, path: &mut Vec<String>) -> clap::Command {
+    let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+    let allowed = allowed_global_ids(&parts);
+    let command = command.mut_args(|arg| {
+        let id = arg.get_id().as_str();
+
+        if ALL_GLOBALS.contains(&id) && !allowed.contains(&id) {
+            arg.hide(true)
+        } else {
+            arg
+        }
+    });
+
+    command.mut_subcommands(|sub| {
+        path.push(sub.get_name().to_owned());
+        let scoped = scope_globals(sub, path);
+        path.pop();
+
+        scoped
+    })
+}
+
+fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
+    match path {
+        [] | ["run"] => ALL_GLOBALS,
+        ["models"] | ["skills", ..] => CONFIG_LOG_TRUST,
+        ["login"] | ["login", "chatgpt"] | ["login", "litellm"] => CONFIG_LOG_TRUST,
+        ["logout", ..] => CONFIG_LOG,
+        ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
+        ["doctor", ..] => CONFIG_LOG_MODEL_TRUST,
+        _ => LOG_GLOBAL,
+    }
+}
+
+fn command_path(cli: &Cli) -> Vec<&'static str> {
+    match &cli.command {
+        None => Vec::new(),
+        Some(Command::Run(_)) => vec!["run"],
+        Some(Command::Models(_)) => vec!["models"],
+        Some(Command::Login { provider, .. }) => vec!["login", provider_name(*provider)],
+        Some(Command::Logout { provider }) => vec!["logout", provider_name(*provider)],
+        Some(Command::Sessions(args)) => match &args.command {
+            None => vec!["sessions"],
+            Some(SessionsCommand::Show(_)) => vec!["sessions", "show"],
+            Some(SessionsCommand::Export(_)) => vec!["sessions", "export"],
+            Some(SessionsCommand::Delete(_)) => vec!["sessions", "delete"],
+            Some(SessionsCommand::Prune(_)) => vec!["sessions", "prune"],
+        },
+        Some(Command::Usage(_)) => vec!["usage"],
+        Some(Command::Skills(args)) => match &args.command {
+            SkillsCommand::List(_) => vec!["skills", "list"],
+            SkillsCommand::Install(_) => vec!["skills", "install"],
+            SkillsCommand::Update(_) => vec!["skills", "update"],
+        },
+        Some(Command::Trust(args)) => match &args.command {
+            TrustCommand::List => vec!["trust", "list"],
+            TrustCommand::Revoke(_) => vec!["trust", "revoke"],
+        },
+        Some(Command::Config(args)) => match &args.command {
+            ConfigCommand::Show => vec!["config", "show"],
+            ConfigCommand::Path => vec!["config", "path"],
+            ConfigCommand::Validate => vec!["config", "validate"],
+            ConfigCommand::Edit => vec!["config", "edit"],
+            ConfigCommand::Init => vec!["config", "init"],
+            ConfigCommand::Set(_) => vec!["config", "set"],
+            ConfigCommand::Unset(_) => vec!["config", "unset"],
+        },
+        Some(Command::Doctor(_)) => vec!["doctor"],
+        Some(Command::Completions(_)) => vec!["completions"],
+    }
+}
+
+fn command_label(path: &[&str]) -> String {
+    if path.is_empty() {
+        "dx".to_owned()
+    } else {
+        format!("dx {}", path.join(" "))
+    }
+}
+
+fn provider_name(provider: LoginProvider) -> &'static str {
+    match provider {
+        LoginProvider::Chatgpt => "chatgpt",
+        LoginProvider::Openrouter => "openrouter",
+        LoginProvider::OpencodeGo => "opencode-go",
+        LoginProvider::Litellm => "litellm",
     }
 }
 

@@ -4,17 +4,15 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use clap::Parser;
-
 use dx_tui::{DriverEnd, Header, TuiConfig, UsageTotals};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::cli::{
-    Cli, Command, ModelsArgs, OutputFormat, RunArgs, SessionExportArg, SessionsArgs,
-    SessionsCommand, SessionsDeleteArgs, SessionsExportArgs, SessionsPruneArgs, SessionsShowArgs,
-    SkillsArgs, SkillsCommand, SkillsInstallArgs, SkillsUpdateArgs, TrustArgs, TrustCommand,
-    UsageArgs,
+    Cli, Command, CompletionsArgs, ModelsArgs, OutputFormat, RunArgs, SessionExportArg,
+    SessionsArgs, SessionsCommand, SessionsDeleteArgs, SessionsExportArgs, SessionsPruneArgs,
+    SessionsShowArgs, SkillsArgs, SkillsCommand, SkillsInstallArgs, SkillsUpdateArgs, TrustArgs,
+    TrustCommand, UsageArgs,
 };
 use crate::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings, resolve,
@@ -38,7 +36,11 @@ use dx_session::{
     root, runtime, session_rows, skills, state, trust,
 };
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = cli::parse();
+
+    if let Some(code) = run_early(&cli) {
+        return std::process::ExitCode::from(code as u8);
+    }
 
     let paths = match StatePaths::discover(&EnvSource::Process) {
         Ok(paths) => paths,
@@ -147,6 +149,109 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         Some(Command::Trust(args)) => run_trust(args, paths),
         Some(Command::Config(args)) => config::run(&cli, args, paths),
         Some(Command::Doctor(args)) => doctor::run(&cli, args, paths).await,
+        Some(Command::Completions(args)) => run_completions(args),
+    }
+}
+
+/// Handle commands that need no state, runtime, or configuration discovery.
+fn run_early(cli: &Cli) -> Option<i32> {
+    if cli.version {
+        return Some(print_version(cli.verbose));
+    }
+
+    if let Err(error) = crate::cli::validate_global_options(cli) {
+        eprintln!("dx: {error}");
+
+        return Some(exit::USAGE);
+    }
+
+    if let Some(Command::Completions(args)) = &cli.command {
+        return Some(run_completions(args));
+    }
+
+    None
+}
+
+fn print_version(verbose: bool) -> i32 {
+    match write_stdout(&version_text(verbose)) {
+        Ok(()) => exit::SUCCESS,
+        Err(error) => {
+            eprintln!("dx: cannot write output: {error}");
+
+            exit::FAILURE
+        }
+    }
+}
+
+fn version_text(verbose: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = format!("dx {}\n", env!("CARGO_PKG_VERSION"));
+
+    if !verbose {
+        return text;
+    }
+
+    let _ = writeln!(text, "revision: {}", env!("DX_BUILD_REVISION"));
+    let _ = writeln!(
+        text,
+        "architecture: {}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    );
+    let _ = writeln!(text, "worker: {}", worker_status_label());
+    let _ = writeln!(text, "sandbox: {}", sandbox_status_label());
+
+    text
+}
+
+/// Match the companion worker checks used by codemode preflight without
+/// launching it or touching configuration and session state.
+fn worker_status_label() -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = match std::env::current_exe() {
+        Ok(executable) => executable.with_file_name("dx-codemode-worker"),
+        Err(_) => return "unavailable (cannot determine the installation path)".to_owned(),
+    };
+    let path = terminal_safe_line(&worker.display().to_string());
+    let reason = match std::fs::symlink_metadata(&worker) {
+        Ok(metadata) if !metadata.file_type().is_file() => Some("is not a regular file"),
+        Ok(metadata) if metadata.len() == 0 => Some("is empty"),
+        Ok(metadata) if metadata.permissions().mode() & 0o111 == 0 => Some("is not executable"),
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return format!("missing ({path})");
+        }
+        Err(_) => Some("cannot be inspected"),
+    };
+
+    match reason {
+        None => format!("available ({path})"),
+        Some(reason) => format!("unusable ({path}: {reason})"),
+    }
+}
+
+fn sandbox_status_label() -> &'static str {
+    if std::env::var("DX_SANDBOX").is_ok_and(|value| value.eq_ignore_ascii_case("disabled")) {
+        "disabled (DX_SANDBOX=disabled)"
+    } else if dx_session::sandbox_available() {
+        "available"
+    } else {
+        "unavailable"
+    }
+}
+
+fn run_completions(args: &CompletionsArgs) -> i32 {
+    let script = crate::cli::render_completions(args.shell);
+
+    match write_stdout(&script) {
+        Ok(()) => exit::SUCCESS,
+        Err(error) => {
+            eprintln!("dx: cannot write output: {error}");
+
+            exit::FAILURE
+        }
     }
 }
 
