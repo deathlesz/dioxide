@@ -324,42 +324,6 @@ pub fn render_completions(shell: CompletionShell) -> String {
     String::from_utf8(out).expect("generated completion scripts are UTF-8")
 }
 
-/// Reject global options a command would otherwise accept and ignore.
-pub fn validate_global_options(cli: &Cli) -> Result<(), String> {
-    let path = command_path(cli);
-    let allowed = allowed_global_ids(&path);
-
-    for (id, used) in [
-        ("config", cli.config.is_some()),
-        ("resume", cli.resume.is_some()),
-        ("continue_session", cli.continue_session),
-        ("mode", cli.mode.is_some()),
-        ("model", cli.model.is_some()),
-        ("trust_project", cli.trust_project),
-    ] {
-        if !used || allowed.contains(&id) {
-            continue;
-        }
-
-        let label = command_label(&path);
-        let flag = match id {
-            "config" => "--config",
-            "resume" => "--resume",
-            "continue_session" => "--continue",
-            "mode" => "--mode",
-            "model" => "--model",
-            "trust_project" => "--trust-project",
-            _ => unreachable!("unknown global option id"),
-        };
-
-        return Err(format!(
-            "{flag} is not supported by `{label}`; see `{label} --help`"
-        ));
-    }
-
-    Ok(())
-}
-
 fn scoped_command() -> clap::Command {
     let mut command = Cli::command();
     command.build();
@@ -438,67 +402,11 @@ fn attach_completion_globals(
 fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
     match path {
         [] | ["run"] => ALL_GLOBALS,
-        ["models"] | ["skills", ..] => CONFIG_LOG_TRUST,
-        ["login"] | ["login", "chatgpt"] | ["login", "litellm"] => CONFIG_LOG_TRUST,
+        ["models"] | ["login"] | ["skills", ..] => CONFIG_LOG_TRUST,
         ["logout", ..] => CONFIG_LOG,
         ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
         ["doctor", ..] => CONFIG_LOG_MODEL_TRUST,
         _ => LOG_GLOBAL,
-    }
-}
-
-fn command_path(cli: &Cli) -> Vec<&'static str> {
-    match &cli.command {
-        None => Vec::new(),
-        Some(Command::Run(_)) => vec!["run"],
-        Some(Command::Models(_)) => vec!["models"],
-        Some(Command::Login { provider, .. }) => vec!["login", provider_name(*provider)],
-        Some(Command::Logout { provider }) => vec!["logout", provider_name(*provider)],
-        Some(Command::Sessions(args)) => match &args.command {
-            None => vec!["sessions"],
-            Some(SessionsCommand::Show(_)) => vec!["sessions", "show"],
-            Some(SessionsCommand::Export(_)) => vec!["sessions", "export"],
-            Some(SessionsCommand::Delete(_)) => vec!["sessions", "delete"],
-            Some(SessionsCommand::Prune(_)) => vec!["sessions", "prune"],
-        },
-        Some(Command::Usage(_)) => vec!["usage"],
-        Some(Command::Skills(args)) => match &args.command {
-            SkillsCommand::List(_) => vec!["skills", "list"],
-            SkillsCommand::Install(_) => vec!["skills", "install"],
-            SkillsCommand::Update(_) => vec!["skills", "update"],
-        },
-        Some(Command::Trust(args)) => match &args.command {
-            TrustCommand::List => vec!["trust", "list"],
-            TrustCommand::Revoke(_) => vec!["trust", "revoke"],
-        },
-        Some(Command::Config(args)) => match &args.command {
-            ConfigCommand::Show => vec!["config", "show"],
-            ConfigCommand::Path => vec!["config", "path"],
-            ConfigCommand::Validate => vec!["config", "validate"],
-            ConfigCommand::Edit => vec!["config", "edit"],
-            ConfigCommand::Init => vec!["config", "init"],
-            ConfigCommand::Set(_) => vec!["config", "set"],
-            ConfigCommand::Unset(_) => vec!["config", "unset"],
-        },
-        Some(Command::Doctor(_)) => vec!["doctor"],
-        Some(Command::Completions(_)) => vec!["completions"],
-    }
-}
-
-fn command_label(path: &[&str]) -> String {
-    if path.is_empty() {
-        "dx".to_owned()
-    } else {
-        format!("dx {}", path.join(" "))
-    }
-}
-
-fn provider_name(provider: LoginProvider) -> &'static str {
-    match provider {
-        LoginProvider::Chatgpt => "chatgpt",
-        LoginProvider::Openrouter => "openrouter",
-        LoginProvider::OpencodeGo => "opencode-go",
-        LoginProvider::Litellm => "litellm",
     }
 }
 

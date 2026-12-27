@@ -40,7 +40,10 @@ mod system_prompt;
 pub mod trust;
 mod usage;
 mod worktrees;
-pub use codemode::{CodemodePreflightError, preflight as codemode_preflight};
+pub use codemode::{
+    CodemodePreflightError, preflight as codemode_preflight,
+    worker_status as codemode_worker_status,
+};
 pub use compose::sandbox_available;
 pub use last_model::remembered_model;
 pub use listing::{SessionRow, session_rows};

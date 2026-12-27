@@ -6,6 +6,7 @@
   pkgs,
   craneLib,
   staticCraneLib,
+  revision ? "unknown",
 }:
 let
   inherit (pkgs) lib;
@@ -93,6 +94,7 @@ let
   commonArgs = {
     inherit src cargoVendorDir version;
 
+    DX_BUILD_REVISION = revision;
     pname = "dx";
     strictDeps = true;
   };

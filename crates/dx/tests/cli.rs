@@ -64,6 +64,25 @@ impl Fixture {
     fn run(&self, args: &[&str]) -> Output {
         self.raw_command().args(args).output().expect("run dx")
     }
+
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        let mut command = self.raw_command();
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn dx");
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).expect("write stdin");
+        }
+
+        child.wait_with_output().expect("wait dx")
+    }
 }
 
 fn stdout(output: &Output) -> String {
@@ -335,15 +354,6 @@ fn trust_project_help_states_the_required_wording() {
 fn subcommand_help_only_advertises_applicable_global_options() {
     let fixture = Fixture::new();
 
-    let all_globals = [
-        "--config",
-        "--log",
-        "--resume",
-        "--continue",
-        "--mode",
-        "--model",
-        "--trust-project",
-    ];
     let cases: &[(&[&str], &[&str], &[&str])] = &[
         (
             &["--help"],
@@ -487,6 +497,11 @@ fn subcommand_help_only_advertises_applicable_global_options() {
             &["--mode", "--resume", "--continue"],
         ),
         (
+            &["login", "--help"],
+            &["--config", "--log", "--trust-project"],
+            &["--mode", "--model", "--resume", "--continue"],
+        ),
+        (
             &["logout", "--help"],
             &["--config", "--log"],
             &[
@@ -536,80 +551,91 @@ fn subcommand_help_only_advertises_applicable_global_options() {
             );
         }
     }
-
-    // Root help advertises every global option.
-    let root_help = stdout(&fixture.run(&["--help"]));
-    for flag in all_globals {
-        assert!(help_has(&root_help, flag), "root help missing {flag}");
-    }
 }
 
 #[test]
-fn unsupported_global_options_are_rejected_instead_of_ignored() {
+fn existing_global_option_acceptance_is_preserved() {
     let fixture = Fixture::new();
 
-    let cases: &[(&[&str], &str)] = &[
-        (&["sessions", "--mode", "plan"], "--mode"),
-        (&["sessions", "--resume", "session-1"], "--resume"),
-        (&["sessions", "--continue"], "--continue"),
-        (
-            &["sessions", "--model", "openrouter:vendor/model"],
-            "--model",
-        ),
-        (&["sessions", "--config", "config.toml"], "--config"),
-        (&["sessions", "--trust-project"], "--trust-project"),
-        (
-            &["sessions", "show", "session-1", "--trust-project"],
-            "--trust-project",
-        ),
-        (&["config", "path", "--config", "config.toml"], "--config"),
-        (&["config", "path", "--mode", "plan"], "--mode"),
-        (
-            &["config", "path", "--model", "openrouter:vendor/model"],
-            "--model",
-        ),
-        (&["config", "path", "--trust-project"], "--trust-project"),
-        (&["usage", "--resume", "session-1"], "--resume"),
-        (&["usage", "--mode", "plan"], "--mode"),
-        (&["trust", "list", "--mode", "plan"], "--mode"),
-        (&["trust", "list", "--config", "config.toml"], "--config"),
-        (&["skills", "list", "--mode", "plan"], "--mode"),
-        (&["models", "--model", "openrouter:vendor/model"], "--model"),
-        (&["models", "--resume", "session-1"], "--resume"),
-        (&["doctor", "--mode", "plan"], "--mode"),
-        (
-            &["login", "openrouter", "--trust-project"],
-            "--trust-project",
-        ),
-        (&["logout", "openrouter", "--mode", "plan"], "--mode"),
-        (
-            &["logout", "openrouter", "--trust-project"],
-            "--trust-project",
-        ),
-        (
-            &["completions", "bash", "--model", "openrouter:vendor/model"],
-            "--model",
-        ),
-    ];
+    // Headless/agents fixtures prepend `--trust-project` to every invocation,
+    // including commands whose help hides that flag.
+    let sessions = fixture.run(&[
+        "sessions",
+        "--mode",
+        "plan",
+        "--model",
+        "openrouter:vendor/model",
+        "--config",
+        "missing.toml",
+        "--trust-project",
+        "--resume",
+        "session-1",
+        "--json",
+    ]);
+    assert!(sessions.status.success(), "{}", stderr(&sessions));
+    assert_eq!(stdout(&sessions), "[]\n");
 
-    for (args, flag) in cases {
-        let output = fixture.run(args);
+    let usage = fixture.run(&[
+        "--trust-project",
+        "usage",
+        "--resume",
+        "session-1",
+        "--json",
+    ]);
+    assert!(usage.status.success(), "{}", stderr(&usage));
 
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "dx {} must be a usage error:\nstdout: {}\nstderr: {}",
-            args.join(" "),
-            stdout(&output),
-            stderr(&output)
-        );
-        let error = stderr(&output);
-        assert!(
-            error.contains(flag) && error.contains("not supported"),
-            "dx {} should explain that {flag} is not supported, got:\n{error}",
-            args.join(" ")
-        );
-    }
+    let trust = fixture.run(&[
+        "--trust-project",
+        "trust",
+        "list",
+        "--mode",
+        "plan",
+        "--config",
+        "missing.toml",
+    ]);
+    assert!(trust.status.success(), "{}", stderr(&trust));
+    assert!(
+        stdout(&trust).contains("no trusted projects"),
+        "{}",
+        stdout(&trust)
+    );
+
+    let config_path = fixture.run(&[
+        "config",
+        "path",
+        "--mode",
+        "plan",
+        "--model",
+        "openrouter:vendor/model",
+        "--config",
+        "missing.toml",
+        "--trust-project",
+    ]);
+    assert!(config_path.status.success(), "{}", stderr(&config_path));
+
+    let skills = fixture.run(&["skills", "list", "--mode", "plan", "--trust-project"]);
+    assert!(skills.status.success(), "{}", stderr(&skills));
+
+    let openrouter = fixture.run_with_stdin(
+        &["--trust-project", "login", "openrouter"],
+        "sk-or-piped-key\n",
+    );
+    assert!(openrouter.status.success(), "{}", stderr(&openrouter));
+
+    let opencode = fixture.run_with_stdin(
+        &["--config", "missing.toml", "login", "opencode-go"],
+        "opencode-go-piped-key\n",
+    );
+    assert!(opencode.status.success(), "{}", stderr(&opencode));
+
+    let logout_api = fixture.run(&["--trust-project", "logout", "opencode-go"]);
+    assert!(logout_api.status.success(), "{}", stderr(&logout_api));
+    let logout_chatgpt = fixture.run(&["--config", "missing.toml", "logout", "chatgpt"]);
+    assert!(
+        logout_chatgpt.status.success(),
+        "{}",
+        stderr(&logout_chatgpt)
+    );
 }
 
 #[test]

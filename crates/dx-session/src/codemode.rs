@@ -317,14 +317,22 @@ fn inspect_worker(path: &Path) -> Result<(), CodemodePreflightError> {
     Ok(())
 }
 
-/// Check worker discovery and protocol compatibility, then run one trivial
-/// script in the empty-root sandbox. Read-only for dx state.
-pub async fn preflight(timeout: Duration) -> Result<(), CodemodePreflightError> {
+/// Locate and inspect the companion worker beside this executable without
+/// launching it. Read-only for dx state.
+pub fn worker_status() -> Result<PathBuf, CodemodePreflightError> {
     let worker = worker_path().map_err(|detail| CodemodePreflightError::Launch {
         detail: detail.to_owned(),
     })?;
 
     inspect_worker(&worker)?;
+
+    Ok(worker)
+}
+
+/// Check worker discovery and protocol compatibility, then run one trivial
+/// script in the empty-root sandbox. Read-only for dx state.
+pub async fn preflight(timeout: Duration) -> Result<(), CodemodePreflightError> {
+    let worker = worker_status()?;
 
     let sandbox = Bubblewrap::discover().map_err(|error| CodemodePreflightError::Launch {
         detail: error.to_string(),
@@ -513,6 +521,27 @@ mod tests {
                 "attempt {attempt} must fail after releasing its slot"
             );
         }
+    }
+
+    #[test]
+    fn worker_status_inspects_the_missing_sibling_without_launching_it() {
+        let sibling = std::env::current_exe()
+            .unwrap()
+            .with_file_name("dx-codemode-worker");
+        assert!(
+            !sibling.exists(),
+            "the test binary must not have a sibling worker: {sibling:?}"
+        );
+
+        let error = worker_status().expect_err("missing sibling worker");
+
+        assert!(
+            matches!(
+                error,
+                CodemodePreflightError::WorkerMissing { ref path } if *path == sibling
+            ),
+            "unexpected worker status: {error:?}"
+        );
     }
 
     #[tokio::test]

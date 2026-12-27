@@ -36,6 +36,7 @@
           pkgs:
           import ./nix/package.nix {
             inherit pkgs;
+            revision = self.rev or self.shortRev or "unknown";
             craneLib = inputs.crane.mkLib pkgs;
             staticCraneLib = inputs.crane.mkLib pkgs.pkgsStatic;
           };

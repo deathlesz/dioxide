@@ -159,12 +159,6 @@ fn run_early(cli: &Cli) -> Option<i32> {
         return Some(print_version(cli.verbose));
     }
 
-    if let Err(error) = crate::cli::validate_global_options(cli) {
-        eprintln!("dx: {error}");
-
-        return Some(exit::USAGE);
-    }
-
     if let Some(Command::Completions(args)) = &cli.command {
         return Some(run_completions(args));
     }
@@ -208,28 +202,25 @@ fn version_text(verbose: bool) -> String {
 /// Match the companion worker checks used by codemode preflight without
 /// launching it or touching configuration and session state.
 fn worker_status_label() -> String {
-    use std::os::unix::fs::PermissionsExt;
+    use dx_session::CodemodePreflightError;
 
-    let worker = match std::env::current_exe() {
-        Ok(executable) => executable.with_file_name("dx-codemode-worker"),
-        Err(_) => return "unavailable (cannot determine the installation path)".to_owned(),
-    };
-    let path = terminal_safe_line(&worker.display().to_string());
-    let reason = match std::fs::symlink_metadata(&worker) {
-        Ok(metadata) if !metadata.file_type().is_file() => Some("is not a regular file"),
-        Ok(metadata) if metadata.len() == 0 => Some("is empty"),
-        Ok(metadata) if metadata.permissions().mode() & 0o111 == 0 => Some("is not executable"),
-        Ok(_) => None,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return format!("missing ({path})");
+    match dx_session::codemode_worker_status() {
+        Ok(path) => format!("available ({})", worker_label_path(&path)),
+        Err(CodemodePreflightError::WorkerMissing { path }) => {
+            format!("missing ({})", worker_label_path(&path))
         }
-        Err(_) => Some("cannot be inspected"),
-    };
-
-    match reason {
-        None => format!("available ({path})"),
-        Some(reason) => format!("unusable ({path}: {reason})"),
+        Err(CodemodePreflightError::WorkerInvalid { path, reason }) => {
+            format!("unusable ({}: {reason})", worker_label_path(&path))
+        }
+        Err(CodemodePreflightError::Launch { detail }) => {
+            format!("unavailable ({detail})")
+        }
+        Err(_) => "unavailable".to_owned(),
     }
+}
+
+fn worker_label_path(path: &std::path::Path) -> String {
+    terminal_safe_line(&path.display().to_string())
 }
 
 fn sandbox_status_label() -> &'static str {
