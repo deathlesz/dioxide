@@ -39,7 +39,9 @@ System config and untrusted project config may not:
 
 They may still tighten limits, deny tools, and add `shell.deny_env` entries. `provider.litellm_base_url` is accepted from system and trusted project config; `ui.notify_command`, `mcp.servers`, `skills.paths`, and rival authority settings are stripped with warnings. `tools.disabled = []` or `shell.deny_env = []` does not re-enable anything denied by a lower layer.
 
-A project config asks for trust only when it uses an authority-bearing value (model, proxy, LiteLLM URL, skills paths, notify command, coding mode, MCP servers, warming/compaction, authority-granting limit raises, or enabling delegation). Interactive TUI prompts once; headless runs warn and ignore restricted values. Trust is recorded per project root in `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` applies for one run only and is never saved.
+A project config asks for trust only when it uses an authority-bearing value (model, proxy, LiteLLM URL, skills paths, notify command, coding mode, MCP servers, warming/compaction, authority-granting limit raises, or enabling delegation). Interactive TUI prompts once; headless runs warn and ignore restricted values rather than prompting. Trust is recorded per canonical project root in owner-only `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` trusts the project's configuration for this invocation only — use only with projects you trust; the decision is not saved.
+
+Check the active decision without prompting: `dx config show` prints a `trust:` line and labels each source, `dx config validate` prints the trust line and warnings, and `dx doctor` reports the trust check (state, config hash, required keys, one-run grant, effective state). `dx trust list` lists recorded projects; `dx trust revoke [path]` removes that project's decision for the next run. A malformed `trust.json` is reported rather than silently replaced; delete it to start over.
 
 ## Paths and environment
 
@@ -57,7 +59,7 @@ Project instructions come from `AGENTS.md` then `CLAUDE.md` walking from launch 
 
 These commands work offline. `dx config show` and `dx config validate` use the recorded project trust decision or `--trust-project`; they never prompt.
 
-- `dx config show` prints every effective setting with its value and source: `CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored` (a saved `auth.json` credential or URL), or `default`. Credentials are shown as `<redacted>` with their source. Ignored restricted settings and the trust decision are explained.
+- `dx config show` prints every effective setting with its value and source: `CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored` (a saved `auth.json` credential or URL), or `default`. Credentials are shown as `<redacted>` with their source. Ignored restricted settings and the trust decision are explained, including a `trust:` line.
 - `dx config path` prints the user configuration file path.
 - `dx config validate` checks the effective configuration. Invalid syntax or values exit 1 with the file named; warnings and restricted settings are reported and the command still exits 0.
 - `dx config init` creates the user configuration with an owner-only template and refuses to overwrite an existing file.

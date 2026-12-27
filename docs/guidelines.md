@@ -80,4 +80,5 @@ Use the repository [verification skill](../.agents/skills/verification/SKILL.md)
 
 - Keep docs concise, normative, and specific. Match `docs/design.md`'s direct style; avoid marketing prose and filler.
 - Update the relevant doc when user-visible behavior, configuration, Nix options, or development workflow changes.
-- `docs/design.md` is the behavior contract; `docs/architecture.md` maps the code; `docs/configuration.md` is the TOML reference; `docs/nix.md` covers packaging and modules; this file covers how to work on dx.
+- Keep examples copy-pasteable and runnable without live credentials or user state; link to focused guides instead of growing the README. Verify relative links/anchors and static example checks whenever docs change.
+- `docs/design.md` is the behavior contract; `docs/architecture.md` maps the code; `docs/configuration.md` is the TOML reference; `docs/nix.md` covers packaging and modules; `docs/troubleshooting.md` records actual diagnostics; this file covers how to work on dx.

@@ -58,7 +58,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 - One session owns its append-only JSONL journal under `$XDG_STATE_HOME/dx/sessions/<id>/`. The journal records messages, reasoning, model attempts, dispatch intent/results, usage, compaction, queue, members, tasks, and swarm state. Writes are ordered and have an explicit `sync()` barrier; there is no memory-only fallback.
 - A journal has one writer lock. A torn final record can be repaired; corruption earlier in the journal prevents loading. Journals are not rotated automatically.
 - The usage ledger under `$XDG_STATE_HOME/dx/usage/` is a rebuildable projection of session journals. Attachments and metrics live beside each session.
-- Trust is bound to the project root and the SHA-256 of the project config bytes; changing the project config invalidates trust.
+- Trust is bound to the project root and the SHA-256 of the project config bytes; changing the project config invalidates trust. `dx-session::onboarding` stores the owner-only first-run answer, and `dx-session::manage` provides validated read-only show/export and lock-checked delete/prune over session storage.
 
 ## Frontends
 
@@ -92,8 +92,8 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 
 ## Invariants and starting points
 
-- Coding mode is autonomous; plan mode blocks mutation and sandboxes shell/codemode commands, failing closed if Bubblewrap cannot start.
-- Secrets stay out of logs, journals, and generated files; shells strip provider and configured MCP credential variables.
-- Event publication is bounded and ordered; slow consumers apply backpressure rather than silently dropping events.
-- Journal dispatch intent precedes execution; outcomes are recorded after; interrupted/indeterminate work is never replayed automatically.
+- Coding mode is autonomous; plan mode blocks mutation and sandboxes shell/codemode commands, failing closed if Bubblewrap cannot start. Project trust governs configuration authority, not sandboxing; `dx config show` and `dx doctor` report the active decision without prompting.
+- Secrets stay out of logs, journals, exported files, and generated diagnostics; shells strip provider and configured MCP credential variables. Session exports warn that full transcripts are sensitive; session reads/deletes reject path traversal, symlinked storage, and non-regular journals.
+- Event publication is bounded and ordered; slow consumers apply backpressure rather than silently dropping events. Headless startup/preflight failures keep stdout empty with one stderr line and exit 2; mid-turn failures report once on stdout and exit 1.
+- Journal dispatch intent precedes execution; outcomes are recorded after; interrupted/indeterminate work is never replayed automatically. Rewind appends a durable transition instead of deleting history.
 - Start with `dx-session/src/runtime/handle.rs`, `runtime/actor.rs`, then `dx-core/src/agent.rs` and `compose.rs`. Read [design.md](design.md) for the behavioral contract.
