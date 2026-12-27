@@ -288,6 +288,12 @@ fn render_json(detail: &SessionDetail) -> Result<String, SessionError> {
 /// Delete one saved session unless another process holds its writer lock.
 pub fn delete_session(paths: &StatePaths, id: &SessionId) -> Result<(), SessionError> {
     let dir = session::checked_session_dir(paths, id)?;
+
+    match session::checked_journal_path(paths, id) {
+        Ok(_) | Err(SessionError::NotFound(_)) => {}
+        Err(error) => return Err(error),
+    }
+
     let lock = private_state::try_lock_exclusive(&dir.join("lock")).map_err(|error| {
         if error.kind() == ErrorKind::WouldBlock {
             SessionError::Active(id.to_string())
@@ -423,6 +429,38 @@ mod tests {
         assert_eq!(report.removed, vec![stale.clone()]);
         assert!(paths.session_dir(active.as_str()).exists());
         assert!(!paths.session_dir(stale.as_str()).exists());
+    }
+
+    #[test]
+    fn delete_refuses_a_symlinked_or_directory_journal_and_keeps_it() {
+        let (_dir, paths) = fixture();
+        let linked = SessionId::parse("linked-journal").expect("session id");
+        let dir = paths.session_dir(linked.as_str());
+        let victim = paths.root.join("victim.jsonl");
+
+        std::fs::create_dir_all(&dir).expect("session dir");
+        std::fs::create_dir_all(&paths.root).expect("state dir");
+        std::fs::write(&victim, "header\n").expect("victim journal");
+        std::os::unix::fs::symlink(&victim, dir.join("journal.jsonl")).expect("symlink journal");
+
+        let error = delete_session(&paths, &linked).expect_err("symlink delete must fail");
+
+        assert!(matches!(error, SessionError::Unsafe(_)), "{error}");
+        assert!(dir.exists(), "the checked session directory was removed");
+        assert!(victim.exists(), "the journal target was removed");
+
+        let directory = SessionId::parse("dir-journal").expect("session id");
+        let dir = paths.session_dir(directory.as_str());
+
+        std::fs::create_dir_all(dir.join("journal.jsonl")).expect("directory journal");
+
+        let error = delete_session(&paths, &directory).expect_err("directory delete must fail");
+
+        assert!(matches!(error, SessionError::Unsafe(_)), "{error}");
+        assert!(
+            dir.join("journal.jsonl").is_dir(),
+            "the non-regular journal was removed"
+        );
     }
 
     #[test]

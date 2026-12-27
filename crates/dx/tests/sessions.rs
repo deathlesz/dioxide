@@ -723,13 +723,18 @@ fn sessions_list_show_delete_and_prune_ignore_unsafe_session_storage() {
         }
     }
 
-    let delete_linked = fixture
-        .command()
-        .args(["sessions", "delete", "linked-dir", "--yes"])
-        .assert()
-        .failure();
-    let stderr = stdout(&delete_linked.get_output().stderr);
-    assert!(stderr.contains("unsafe session storage path"), "{stderr}");
+    for id in ["linked-dir", "linked-journal", "dir-journal"] {
+        let delete = fixture
+            .command()
+            .args(["sessions", "delete", id, "--yes"])
+            .assert()
+            .failure();
+        let stderr = stdout(&delete.get_output().stderr);
+        assert!(
+            stderr.contains("unsafe session storage path"),
+            "{id}: {stderr}"
+        );
+    }
     assert!(linked_dir.join("journal.jsonl").exists());
     assert!(journal_link.join("journal.jsonl").exists());
     assert!(
