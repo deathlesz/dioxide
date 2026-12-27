@@ -1776,7 +1776,7 @@ fn mismatched_worker_fails_compatibility_check() {
         r#"for arg in "$@"; do
   if [ "$arg" = "--disable-userns" ]; then
     printf '\000\000\000\034%s' '{"type":"ready","version":1}'
-    exec sleep 5
+    while IFS= read -r _; do :; done
   fi
 done
 exit 0"#,
@@ -1910,7 +1910,7 @@ fn generic_sandbox_probe_failure_still_checks_codemode() {
   if [ "$arg" = "--disable-userns" ]; then
     printf '\000\000\000\034%s' '{"type":"ready","version":2}'
     printf '\000\000\000\052%s' '{"type":"finished","result":{"Ok":"Mg=="}}'
-    exec sleep 5
+    while IFS= read -r _; do :; done
   fi
 done
 printf 'unexpected planning probe failure\n' >&2
