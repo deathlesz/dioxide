@@ -2835,13 +2835,13 @@ fn split_scalar_key(key: &str) -> Result<(&str, &str), ConfigError> {
         )));
     }
 
-    let (section, field) = key.split_once('.').ok_or_else(|| {
+    let (section, field) = key.rsplit_once('.').ok_or_else(|| {
         ConfigError::Invalid(format!(
             "`{key}` is not a supported scalar configuration key"
         ))
     })?;
 
-    if section.is_empty() || field.is_empty() || field.contains('.') {
+    if section.is_empty() || field.is_empty() {
         return Err(ConfigError::Invalid(format!(
             "`{key}` is not a supported scalar configuration key"
         )));
@@ -6688,6 +6688,38 @@ mod tests {
         assert_eq!(
             parsed.agent.system_prompt_extra.as_deref(),
             Some("line one\nline two")
+        );
+    }
+
+    #[test]
+    fn user_config_edits_support_dotted_section_keys() {
+        let fixture = Fixture::new();
+        let path = fixture.paths().user;
+        fixture.write(
+            &path,
+            "[agent.compaction]\nthreshold_percent = 70 # keep me\n",
+        );
+
+        assert!(super::set_user_config(&path, "agent.compaction.threshold_percent", "80").unwrap());
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            edited,
+            "[agent.compaction]\nthreshold_percent = 80 # keep me\n"
+        );
+
+        assert!(
+            super::set_user_config(&path, "agent.compaction.threshold_percent", "101").is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "a rejected value must not modify the file"
+        );
+
+        assert!(super::unset_user_config(&path, "agent.compaction.threshold_percent").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[agent.compaction]\n"
         );
     }
 

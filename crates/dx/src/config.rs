@@ -160,18 +160,24 @@ fn show(cli: &Cli, paths: &StatePaths) -> i32 {
         Ok(inspected) => inspected,
         Err(code) => return code,
     };
-    let configured_url = settings.litellm_base_url.clone();
-    let auth_sources = match crate::apply_auth(&mut settings, paths) {
-        Ok(sources) => sources,
+    let applied = match crate::apply_auth_detailed(&mut settings, paths) {
+        Ok(applied) => applied,
         Err(code) => return code,
     };
+    let auth_sources = applied.sources;
     let mut rows = report.settings;
 
-    if settings.litellm_base_url != configured_url {
+    if let Some(source) = applied.litellm_url_source {
+        let source = match source {
+            AuthSource::Environment => ConfigSource::Environment,
+            AuthSource::Stored => ConfigSource::Stored,
+            AuthSource::Missing => ConfigSource::Default,
+        };
+
         for row in &mut rows {
             if row.key == "provider.litellm_base_url" {
                 row.value = settings.litellm_base_url.clone();
-                row.source = ConfigSource::Stored;
+                row.source = source;
             }
         }
     }

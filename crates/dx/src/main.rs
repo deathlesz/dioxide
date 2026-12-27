@@ -548,12 +548,23 @@ fn stored_trust(startup: &Startup, paths: &StatePaths) -> ProjectTrust {
     }
 }
 
+struct AppliedAuth {
+    sources: AuthSources,
+    /// The credential-store or environment layer that selected the effective
+    /// LiteLLM URL, even when its value equals the configured/default URL.
+    litellm_url_source: Option<auth::AuthSource>,
+}
+
 /// Apply stored credentials to the resolved settings.
 ///
 /// Each provider's environment variable always wins; `auth.json` only fills in
 /// when that variable is absent. A malformed file is a startup error, not a
 /// silent fallback, because the user asked for those keys to be used.
 fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources, i32> {
+    apply_auth_detailed(settings, paths).map(|applied| applied.sources)
+}
+
+fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<AppliedAuth, i32> {
     let resolve = |provider, env| {
         auth::resolve(paths, provider, env).map_err(|error| {
             eprintln!("dx: {error}");
@@ -589,6 +600,13 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
         eprintln!("dx: {error}");
         exit::FAILURE
     })?;
+    let litellm_url_source = if litellm.url_from_env {
+        Some(auth::AuthSource::Environment)
+    } else if litellm.stored_url.is_some() {
+        Some(auth::AuthSource::Stored)
+    } else {
+        None
+    };
     let auth_path = auth::path(paths);
     let connected = auth::chatgpt_connected(&auth_path).map_err(|error| {
         eprintln!("dx: {error}");
@@ -601,15 +619,18 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
     settings.litellm_api_key = litellm.key;
     settings.litellm_base_url = litellm.url;
 
-    Ok(AuthSources {
-        openrouter: openrouter.source,
-        opencode_go: opencode.source,
-        chatgpt: if connected {
-            auth::AuthSource::Stored
-        } else {
-            auth::AuthSource::Missing
+    Ok(AppliedAuth {
+        sources: AuthSources {
+            openrouter: openrouter.source,
+            opencode_go: opencode.source,
+            chatgpt: if connected {
+                auth::AuthSource::Stored
+            } else {
+                auth::AuthSource::Missing
+            },
+            litellm: litellm.key_source,
         },
-        litellm: litellm.key_source,
+        litellm_url_source,
     })
 }
 

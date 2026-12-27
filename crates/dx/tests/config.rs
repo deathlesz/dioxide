@@ -501,3 +501,70 @@ fn config_edit_runs_the_editor_and_reports_failures() {
         stderr(&missing)
     );
 }
+
+#[test]
+fn config_set_edits_a_dotted_section_scalar_key() {
+    let fixture = ConfigFixture::new();
+    fixture.write_file(
+        &fixture.user_config(),
+        "[agent.compaction]\nthreshold_percent = 70 # keep me\n",
+    );
+
+    let set = fixture.run(&["config", "set", "agent.compaction.threshold_percent", "80"]);
+    assert_success(&set);
+
+    let edited = std::fs::read_to_string(fixture.user_config()).expect("read config");
+    assert_eq!(
+        edited,
+        "[agent.compaction]\nthreshold_percent = 80 # keep me\n"
+    );
+
+    let invalid = fixture.run(&["config", "set", "agent.compaction.threshold_percent", "101"]);
+    assert!(!invalid.status.success());
+    assert_eq!(
+        std::fs::read_to_string(fixture.user_config()).expect("read config"),
+        edited
+    );
+
+    let unset = fixture.run(&["config", "unset", "agent.compaction.threshold_percent"]);
+    assert_success(&unset);
+    assert_eq!(
+        std::fs::read_to_string(fixture.user_config()).expect("read config"),
+        "[agent.compaction]\n"
+    );
+}
+
+#[test]
+fn config_show_reports_stored_litellm_url_source_even_when_it_matches_the_default() {
+    let fixture = ConfigFixture::new();
+    let secret = "sk-lit-STORED-URL-CANARY-0123456789";
+    fixture.write_file(
+        &fixture.home.path().join("state/dx/auth.json"),
+        &format!(
+            "{{\"version\":1,\"litellm\":{{\"api_key\":\"{secret}\",\"base_url\":\"http://localhost:4000/v1\"}}}}"
+        ),
+    );
+
+    let stored = fixture.run(&["config", "show"]);
+    assert_success(&stored);
+    let text = stdout(&stored);
+    assert_eq!(
+        line(&text, "provider.litellm_base_url = "),
+        "provider.litellm_base_url = http://localhost:4000/v1  [stored]"
+    );
+    assert!(!text.contains(secret), "{text}");
+
+    let env = fixture
+        .command()
+        .args(["config", "show"])
+        .env("LITELLM_BASE_URL", "http://localhost:4000/v1")
+        .output()
+        .expect("run dx config show with env URL");
+    assert_success(&env);
+    let text = stdout(&env);
+    assert_eq!(
+        line(&text, "provider.litellm_base_url = "),
+        "provider.litellm_base_url = http://localhost:4000/v1  [environment]"
+    );
+    assert!(!text.contains(secret), "{text}");
+}
