@@ -30,16 +30,17 @@ Within a layer:
 
 ## Trust and restricted layers
 
-System config and untrusted project config may not:
+System config and untrusted project config may not grant authority. Restricted layers may not:
 
-- choose `provider.model`, `network.proxy`, `ui.notify_command`, `skills.paths`, `mcp.servers`, `agent.compaction`, or `warming` with values;
-- switch to `agent.mode = "coding"` (they may set `"plan"`);
-- raise `agent.max_output_tokens`, `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, `agents.enabled`, `agents.wake_on_finish`, or `swarm.budget_usd` above lower/default values;
+- set `provider.model`, `provider.litellm_base_url` (untrusted project only; system may set it as a lower-priority default), `network.proxy`, `ui.notify_command`, `skills.paths`, or `mcp.servers`;
+- set `agent.compaction` or `warming` settings other than `warming.enabled = false` alone;
+- switch to `agent.mode = "coding"` (they may set `"plan"`), or raise `agent.max_output_tokens` (any explicit project value counts as a raise), `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, or `swarm.budget_usd` above lower/default values;
+- re-enable `agents.enabled` or `agents.wake_on_finish` when a lower layer disabled them;
 - set `tools.lazy_mcp` (ignored from system and all project config).
 
-They may still tighten limits, deny tools, and add `shell.deny_env` entries. `provider.litellm_base_url` is accepted from system and trusted project config; `ui.notify_command`, `mcp.servers`, `skills.paths`, and rival authority settings are stripped with warnings. `tools.disabled = []` or `shell.deny_env = []` does not re-enable anything denied by a lower layer.
+They may still set ordinary settings: `agent.system_prompt_extra`, `agents.roles` (instructions, role tools within parent limits, and isolation), `agent.models`, `agents.worktree_root`, `agents.shared_target_dir`, `agents.max_depth` (ignored), `agent.max_steps`, `agent.context_limit`, `agent.context_limit_fallback`, `provider.catalog_timeout_ms`, `shell.default_timeout_ms`, `mcp.startup_timeout_ms`, `ui.max_image_encoded_bytes`, `ui.mouse`, `ui.show_reasoning`, `ui.notifications`, `shell.notify_on_exit`, `agent.mode = "plan"`, `tools.disabled`, additive `shell.deny_env` entries, turning agents/warming/wake-ups off, and lowering bounded limits. `provider.litellm_base_url` is accepted from system and trusted project config; `ui.notify_command`, `mcp.servers`, `skills.paths`, and rival authority settings are stripped with warnings. `tools.disabled = []` or `shell.deny_env = []` does not re-enable anything denied by a lower layer.
 
-A project config asks for trust only when it uses an authority-bearing value (model, proxy, LiteLLM URL, skills paths, notify command, coding mode, MCP servers, warming/compaction, authority-granting limit raises, or enabling delegation). Interactive TUI prompts once; headless runs warn and ignore restricted values rather than prompting. Trust is recorded per canonical project root in owner-only `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` trusts the project's configuration for this invocation only — use only with projects you trust; the decision is not saved.
+A project config asks for trust when it sets `provider.model`, `provider.litellm_base_url`, `network.proxy`, `ui.notify_command`, `skills.paths`, `mcp.servers`, `agent.compaction`, `warming` settings other than `enabled = false` alone, `agent.mode = "coding"`, `agent.max_output_tokens`, or raises `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, or `swarm.budget_usd` above lower/default values. Interactive TUI prompts once; headless runs warn and ignore restricted values rather than prompting. Trust is recorded per canonical project root in owner-only `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` trusts the project's configuration for this invocation only — use only with projects you trust; the decision is not saved.
 
 Check the active decision without prompting: `dx config show` prints a `trust:` line and labels each source, `dx config validate` prints the trust line and warnings, and `dx doctor` reports the trust check (state, config hash, required keys, one-run grant, effective state). `dx trust list` lists recorded projects; `dx trust revoke [path]` removes that project's decision for the next run. A malformed `trust.json` is reported rather than silently replaced; delete it to start over.
 
@@ -63,7 +64,7 @@ These commands work offline. `dx config show` and `dx config validate` use the r
 - `dx config path` prints the user configuration file path.
 - `dx config validate` checks the effective configuration. Invalid syntax or values exit 1 with the file named; warnings and restricted settings are reported and the command still exits 0.
 - `dx config init` creates the user configuration with an owner-only template and refuses to overwrite an existing file.
-- `dx config edit` opens the user configuration (creating it if missing) in `$VISUAL`, then `$EDITOR`; an editor failure or non-zero exit fails the command.
+- `dx config edit` opens the user configuration (creating it if missing) in `$VISUAL`, then `$EDITOR`; it fails without creating the file when neither is set, and an editor failure or non-zero exit fails the command.
 - `dx config set <key> <value>` and `dx config unset <key>` edit scalar settings in the user configuration. They preserve comments, unrelated keys, and line endings, validate the value (including canonical model pins) before writing atomically, and refuse collection or map settings that should be edited by hand. `provider.model` is the onboarding-supported pin; for example:
 
 ```sh

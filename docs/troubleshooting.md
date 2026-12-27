@@ -74,7 +74,7 @@ The check verifies project reads, scratch writes, and host-write rejection rathe
 
 ### Codemode worker problems
 
-`dx doctor` checks codemode independently of the shell probe (except when the sandbox itself cannot start or is disabled, in which case it reports SKIP):
+`dx doctor` checks codemode independently of the shell probe whenever Bubblewrap discovery/launch succeeds, including after a generic or filesystem planning-probe failure (except when Bubblewrap is missing, unsupported, cannot launch, namespace setup is denied, or the sandbox is disabled, in which case it reports SKIP):
 
 - `codemode worker is missing` (`WARN`, `missing_worker`): install `dx-codemode-worker` beside the real `dx` executable from the same build (the installer, Nix, and Docker include it), or set `tools.disabled = ["codemode"]`. Direct tools remain available.
 - `codemode worker is unusable` / `incompatible` / `could not start in the sandbox` / `sandboxed codemode probe failed` / `timed out` (`FAIL`, exit 1): replace the worker with the matching one from this `dx` build, or disable codemode. An incompatible worker reports the expected and found protocol versions.

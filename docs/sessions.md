@@ -31,7 +31,7 @@ dx sessions prune [--older-than DAYS] [--yes]
 ```
 
 - `dx sessions` lists saved sessions with metadata and titles. `--json` prints an array. Unsafe storage (symlinked session directories or journals, non-regular journals) is skipped with warnings.
-- `dx sessions show <id>` renders the session as Markdown; `--json` renders the same structured document as `export --format json`. Both print the sensitive-content warning to stderr.
+- `dx sessions show <id>` renders the session as Markdown with terminal control characters escaped; `--json` renders the same structured document as `export --format json`. Both print the sensitive-content warning to stderr.
 - `dx sessions export <id>` defaults to Markdown. `--format markdown|json` explicitly selects the format and wins over `--json` regardless of argument order. JSON exports have `schema_version: 1` and include session metadata and messages with reasoning blocks.
 - Both `show` and `export` print this warning to stderr:
 
