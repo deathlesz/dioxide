@@ -552,6 +552,9 @@ pub enum SessionError {
     #[error("session is already open by another writer: {0}")]
     InUse(String),
 
+    #[error("session `{0}` is active in another dx process; close it before deleting")]
+    Active(String),
+
     #[error("session journal is corrupt at line {line}: {message}")]
     Corrupt { line: usize, message: String },
 

@@ -243,6 +243,7 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::SetMode(_)
         | TuiCommand::NewSession { .. }
         | TuiCommand::ResumeSession(_)
+        | TuiCommand::DeleteSession { .. }
         | TuiCommand::Fork
         | TuiCommand::Compact
         | TuiCommand::CompactMember { .. }
@@ -1185,6 +1186,10 @@ enum CommandOutcome {
         result: Result<UsageSnapshotReply, dx_session::runtime::SessionError>,
     },
     Sessions(Result<Vec<SessionSummary>, dx_session::runtime::SessionError>),
+    DeleteSession {
+        id: String,
+        result: Result<(), dx_session::runtime::SessionError>,
+    },
     Skills {
         epoch: u64,
         target: Option<String>,
@@ -1318,6 +1323,13 @@ fn dispatch(
                 Ok(id) => match handle.resume(id).await {
                     Ok(()) => CommandOutcome::None,
                     Err(error) => CommandOutcome::Error(session_error_message(&error)),
+                },
+                Err(error) => CommandOutcome::Warning(error.to_string()),
+            },
+            TuiCommand::DeleteSession { id } => match SessionId::parse(&id) {
+                Ok(parsed) => CommandOutcome::DeleteSession {
+                    id,
+                    result: handle.delete_session(parsed).await,
                 },
                 Err(error) => CommandOutcome::Warning(error.to_string()),
             },
@@ -1726,6 +1738,25 @@ async fn apply_outcome(outcome: CommandOutcome, context: OutcomeContext<'_>) {
                     control,
                     UiEvent::Agent(AgentEvent::Warning {
                         message: error.to_string(),
+                    }),
+                )
+                .await;
+            }
+        },
+        CommandOutcome::DeleteSession { id, result } => match result {
+            Ok(()) => {
+                send_display_event(event_tx, control, UiControl::SessionDeleted { id }.into())
+                    .await;
+            }
+            Err(error) => {
+                send_display_event(
+                    event_tx,
+                    control,
+                    UiEvent::Agent(AgentEvent::Warning {
+                        message: format!(
+                            "could not delete session {id}: {}",
+                            session_error_message(&error)
+                        ),
                     }),
                 )
                 .await;

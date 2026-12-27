@@ -22,6 +22,7 @@ pub mod instructions;
 mod landing;
 pub(crate) mod last_model;
 mod listing;
+mod manage;
 mod metrics;
 pub mod model_select;
 mod private_state;
@@ -43,6 +44,11 @@ pub use codemode::{CodemodePreflightError, preflight as codemode_preflight};
 pub use compose::sandbox_available;
 pub use last_model::remembered_model;
 pub use listing::{SessionRow, session_rows};
+pub use manage::{
+    ExportedReasoning, PruneReport, SENSITIVE_EXPORT_WARNING, SessionDetail, SessionExportFormat,
+    delete_session, export_session, is_resumable, latest_session_for_project, load_session_detail,
+    prune_sessions,
+};
 pub use metrics::load_snapshot;
 pub use model_select::ModelPin;
 pub use runtime::{

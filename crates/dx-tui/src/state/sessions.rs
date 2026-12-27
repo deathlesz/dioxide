@@ -14,6 +14,8 @@ pub(crate) struct SessionList {
     pub(crate) picker: Option<usize>,
     /// Fuzzy filter typed into the session picker.
     pub(crate) filter: Editor,
+    /// Selected session id waiting for the second delete key press.
+    pub(crate) confirm_delete: Option<String>,
 }
 
 impl AppState {
@@ -24,6 +26,16 @@ impl AppState {
             SessionSnapshot::Loaded { sessions } => {
                 self.sessions.items = sessions;
                 self.sessions.loaded = true;
+
+                if let Some(confirm) = &self.sessions.confirm_delete
+                    && !self
+                        .sessions
+                        .items
+                        .iter()
+                        .any(|session| &session.id == confirm)
+                {
+                    self.sessions.confirm_delete = None;
+                }
 
                 // A refresh can shrink the list under an open picker.
                 if self.sessions.picker.is_some() {
@@ -77,12 +89,32 @@ impl AppState {
     pub fn open_session_picker(&mut self) {
         self.sessions.filter.clear();
         self.sessions.filter.set_cursor(0);
+        self.sessions.confirm_delete = None;
         self.sessions.picker = Some(0);
     }
 
     pub fn close_session_picker(&mut self) {
         self.sessions.picker = None;
         self.sessions.filter.clear();
+        self.sessions.confirm_delete = None;
+    }
+
+    /// Drop a deleted saved session from the picker and clear any armed
+    /// confirmation for it.
+    pub(crate) fn session_deleted(&mut self, id: &str) {
+        self.sessions.items.retain(|session| session.id != id);
+
+        if self.sessions.confirm_delete.as_deref() == Some(id) {
+            self.sessions.confirm_delete = None;
+        }
+
+        if self.sessions.picker.is_some() {
+            if self.session_picker_rows().is_empty() {
+                self.close_session_picker();
+            } else {
+                self.reselect_session();
+            }
+        }
     }
 
     /// Narrow the picker, keeping the selected session when it still matches.

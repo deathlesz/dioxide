@@ -1241,6 +1241,10 @@ impl AppState {
             UiControl::ProcessSnapshot { entries } => {
                 self.processes.lines = entries;
             }
+            UiControl::SessionDeleted { id } => {
+                self.session_deleted(&id);
+                self.set_status(format!("deleted session {id}"));
+            }
             UiControl::ProcessProgress {
                 process_id,
                 chunk,
@@ -1458,6 +1462,7 @@ impl AppState {
         self.turn.started = None;
         self.turn.compacting = None;
         self.dismiss_plan_choice();
+        self.sessions.confirm_delete = None;
         self.reset_login_session();
         self.discard_prefill();
         self.discovery.skill_command_pending = None;

@@ -11,8 +11,10 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
 use crate::cli::{
-    Cli, Command, ModelsArgs, OutputFormat, RunArgs, SessionsArgs, SkillsArgs, SkillsCommand,
-    SkillsInstallArgs, SkillsUpdateArgs, TrustArgs, TrustCommand, UsageArgs,
+    Cli, Command, ModelsArgs, OutputFormat, RunArgs, SessionExportArg, SessionsArgs,
+    SessionsCommand, SessionsDeleteArgs, SessionsExportArgs, SessionsPruneArgs, SessionsShowArgs,
+    SkillsArgs, SkillsCommand, SkillsInstallArgs, SkillsUpdateArgs, TrustArgs, TrustCommand,
+    UsageArgs,
 };
 use crate::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings, resolve,
@@ -30,8 +32,10 @@ mod doctor;
 mod login;
 use dx_headless::{exit, swarm_command_guidance, text};
 use dx_session::{
-    AuthSources, SessionId, auth, chatgpt_auth, instructions, providers, root, runtime,
-    session_rows, skills, state, trust,
+    AuthSources, SENSITIVE_EXPORT_WARNING, SessionExportFormat, SessionId, auth, chatgpt_auth,
+    delete_session as delete_saved_session, export_session as export_saved_session, instructions,
+    is_resumable, latest_session_for_project, providers, prune_sessions as prune_saved_sessions,
+    root, runtime, session_rows, skills, state, trust,
 };
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
@@ -665,15 +669,12 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         Err(code) => return code,
     };
     let max_image_encoded_bytes = settings.max_image_encoded_bytes;
-    let target = match &cli.resume {
-        Some(raw) => match SessionId::parse(raw) {
-            Ok(id) => runtime::OpenTarget::Resume(id),
-            Err(error) => {
-                eprintln!("dx: {error}");
-
-                return exit::USAGE;
-            }
-        },
+    let explicit_target = match explicit_session_target(cli, &startup.root.path, paths) {
+        Ok(target) => target,
+        Err(code) => return code,
+    };
+    let target = match explicit_target {
+        Some(id) => runtime::OpenTarget::Resume(id),
         None => runtime::OpenTarget::New { lazy: true },
     };
     // A configured model (--model, DX_MODEL or provider.model) outranks a
@@ -762,6 +763,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
 
     // Let the session owner finish its shutdown before the process exits; the
     // interface returning normally sends it `Quit`.
+    let should_hint = matches!(&result, Ok(()) | Err(dx_tui::TuiError::Terminated(_)));
     let shutdown = driver_watch
         .await
         .unwrap_or_else(|error| Err(error.to_string()));
@@ -772,7 +774,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         }
     }
 
-    match result {
+    let code = match result {
         Ok(()) => exit::SUCCESS,
         Err(dx_tui::TuiError::Terminated(code)) => code,
         Err(error) => {
@@ -780,7 +782,15 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
 
             exit::FAILURE
         }
+    };
+    if should_hint
+        && let Ok(id) = SessionId::parse(&info.session_id)
+        && is_resumable(paths, &id)
+    {
+        println!("To resume this session: dx --resume {id}");
     }
+
+    code
 }
 
 async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
@@ -837,10 +847,12 @@ fn headless_inputs(
         })?;
     }
 
-    // A new headless run needs an explicit or configured model. A resume may
-    // fall back to the session's saved pin inside `prepare_journal`, but never
-    // to the TUI's remembered-model file.
-    if cli.resume.is_none()
+    let explicit_target = explicit_session_target(cli, &settings.root.path, paths)?;
+
+    // A new headless run needs an explicit or configured model. A resume or
+    // `--continue` may fall back to the session's saved pin inside
+    // `prepare_journal`, but never to the TUI's remembered-model file.
+    if explicit_target.is_none()
         && let Err(error) = settings.require_model()
     {
         eprintln!("dx: {error}");
@@ -848,12 +860,8 @@ fn headless_inputs(
         return Err(exit::USAGE);
     }
 
-    let target = match &cli.resume {
-        Some(raw) => runtime::OpenTarget::Resume(SessionId::parse(raw).map_err(|error| {
-            eprintln!("dx: {error}");
-
-            exit::USAGE
-        })?),
+    let target = match explicit_target {
+        Some(id) => runtime::OpenTarget::Resume(id),
         None => runtime::OpenTarget::New { lazy: true },
     };
 
@@ -1105,13 +1113,61 @@ fn report_provider_warning(routing: &providers::RoutingProvider) {
     }
 }
 
+fn explicit_session_target(
+    cli: &Cli,
+    project_root: &std::path::Path,
+    paths: &StatePaths,
+) -> Result<Option<SessionId>, i32> {
+    if let Some(raw) = &cli.resume {
+        return SessionId::parse(raw).map(Some).map_err(|error| {
+            eprintln!("dx: {error}");
+
+            exit::USAGE
+        });
+    }
+
+    if cli.continue_session {
+        return match latest_session_for_project(paths, project_root) {
+            Some(id) => Ok(Some(id)),
+            None => {
+                eprintln!(
+                    "dx: no saved sessions to continue for {}",
+                    terminal_safe_line(&project_root.display().to_string())
+                );
+
+                Err(exit::FAILURE)
+            }
+        };
+    }
+
+    Ok(None)
+}
+
+fn parse_session_id(raw: &str) -> Result<SessionId, i32> {
+    SessionId::parse(raw).map_err(|error| {
+        eprintln!("dx: {error}");
+
+        exit::USAGE
+    })
+}
+
 fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
+    match &args.command {
+        None => list_sessions(args.json, paths),
+        Some(SessionsCommand::Show(show)) => show_session(show, args.json, paths),
+        Some(SessionsCommand::Export(export)) => export_session(export, args.json, paths),
+        Some(SessionsCommand::Delete(delete)) => delete_session(delete, paths),
+        Some(SessionsCommand::Prune(prune)) => prune_sessions(prune, paths),
+    }
+}
+
+fn list_sessions(json: bool, paths: &StatePaths) -> i32 {
     use std::fmt::Write as _;
 
     let (rows, warnings) = match session_rows(paths) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if args.json {
+            if json {
                 return finish_stdout("[]\n");
             }
 
@@ -1128,7 +1184,7 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
         eprintln!("dx: warning: {warning}");
     }
 
-    let text = if args.json {
+    let text = if json {
         let payload = rows
             .iter()
             .map(|row| {
@@ -1178,6 +1234,158 @@ fn run_sessions(args: &SessionsArgs, paths: &StatePaths) -> i32 {
     };
 
     finish_stdout(&text)
+}
+
+fn show_session(args: &SessionsShowArgs, json: bool, paths: &StatePaths) -> i32 {
+    let id = match parse_session_id(&args.id) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let format = if json {
+        SessionExportFormat::Json
+    } else {
+        SessionExportFormat::Markdown
+    };
+
+    match export_saved_session(paths, &id, format) {
+        Ok(text) => finish_stdout(&text),
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            exit::FAILURE
+        }
+    }
+}
+
+fn export_session(args: &SessionsExportArgs, json: bool, paths: &StatePaths) -> i32 {
+    let id = match parse_session_id(&args.id) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    let format = if json {
+        SessionExportFormat::Json
+    } else {
+        match args.format {
+            SessionExportArg::Markdown => SessionExportFormat::Markdown,
+            SessionExportArg::Json => SessionExportFormat::Json,
+        }
+    };
+
+    match export_saved_session(paths, &id, format) {
+        Ok(text) => {
+            eprintln!("dx: warning: {SENSITIVE_EXPORT_WARNING}");
+            finish_stdout(&text)
+        }
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            exit::FAILURE
+        }
+    }
+}
+
+fn confirm_destructive(prompt: &str) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() {
+        return Err(
+            "refusing to continue without confirmation; pass --yes when stdin is not a terminal"
+                .to_owned(),
+        );
+    }
+
+    eprint!("{prompt}");
+    std::io::stderr()
+        .flush()
+        .map_err(|error| format!("cannot write confirmation prompt: {error}"))?;
+
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| format!("cannot read confirmation: {error}"))?;
+
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn delete_session(args: &SessionsDeleteArgs, paths: &StatePaths) -> i32 {
+    let id = match parse_session_id(&args.id) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+
+    if !args.yes {
+        match confirm_destructive(&format!("Delete session {id}? [y/N] ")) {
+            Ok(true) => {}
+            Ok(false) => {
+                println!("cancelled");
+
+                return exit::SUCCESS;
+            }
+            Err(message) => {
+                eprintln!("dx: {message}");
+
+                return exit::FAILURE;
+            }
+        }
+    }
+
+    match delete_saved_session(paths, &id) {
+        Ok(()) => {
+            println!("deleted session {id}");
+
+            exit::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dx: {error}");
+
+            exit::FAILURE
+        }
+    }
+}
+
+fn prune_sessions(args: &SessionsPruneArgs, paths: &StatePaths) -> i32 {
+    if !args.yes {
+        match confirm_destructive(&format!(
+            "Delete saved sessions older than {} days? [y/N] ",
+            args.older_than
+        )) {
+            Ok(true) => {}
+            Ok(false) => {
+                println!("cancelled");
+
+                return exit::SUCCESS;
+            }
+            Err(message) => {
+                eprintln!("dx: {message}");
+
+                return exit::FAILURE;
+            }
+        }
+    }
+
+    let cutoff = dx_tui::now_seconds().saturating_sub(args.older_than.saturating_mul(86_400));
+
+    match prune_saved_sessions(paths, cutoff) {
+        Ok(report) => {
+            for warning in &report.warnings {
+                eprintln!("dx: warning: {warning}");
+            }
+            for id in &report.active {
+                eprintln!("dx: warning: skipping active session {id}");
+            }
+            let count = report.removed.len();
+            let suffix = if count == 1 { "" } else { "s" };
+            println!("pruned {count} session{suffix}");
+
+            exit::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("dx: cannot prune sessions: {error}");
+
+            exit::FAILURE
+        }
+    }
 }
 
 /// Ask about the project's configuration when it needs a decision, then resolve

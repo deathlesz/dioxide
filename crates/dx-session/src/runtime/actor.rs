@@ -248,6 +248,10 @@ pub(super) enum ActorCommand {
     ListSessions {
         reply: oneshot::Sender<Result<Vec<super::requests::SessionSummary>, SessionError>>,
     },
+    DeleteSession {
+        id: SessionId,
+        reply: oneshot::Sender<Result<(), SessionError>>,
+    },
     Skills {
         target: Option<String>,
         generation: u64,
@@ -5448,6 +5452,17 @@ impl ActorState {
             ActorCommand::ListSessions { reply: response } => {
                 self.list_sessions_reply(response);
             }
+            ActorCommand::DeleteSession {
+                id,
+                reply: response,
+            } => {
+                start_delete_session_reply(
+                    self.paths.clone(),
+                    self.session_id.clone(),
+                    id,
+                    response,
+                );
+            }
             ActorCommand::Skills {
                 target,
                 generation,
@@ -8644,6 +8659,17 @@ impl ActiveTurns<'_> {
             } => {
                 reply(response, Ok(()));
             }
+            ActorCommand::DeleteSession {
+                id,
+                reply: response,
+            } => {
+                start_delete_session_reply(
+                    self.paths.clone(),
+                    self.session_id.to_owned(),
+                    id,
+                    response,
+                );
+            }
             ActorCommand::ListSessions { reply: response } => {
                 let paths = self.paths.clone();
                 let root = self.project_root.clone();
@@ -9035,6 +9061,28 @@ impl ActiveTurns<'_> {
             }
         }
     }
+}
+
+fn start_delete_session_reply(
+    paths: StatePaths,
+    current: String,
+    id: SessionId,
+    reply: oneshot::Sender<Result<(), SessionError>>,
+) {
+    tokio::spawn(async move {
+        let result = if id.as_str() == current {
+            Err(SessionError::Active(id.to_string()))
+        } else {
+            tokio::task::spawn_blocking(move || crate::manage::delete_session(&paths, &id))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(SessionError::Storage(format!(
+                        "delete session task failed: {error}"
+                    )))
+                })
+        };
+        let _ = reply.send(result);
+    });
 }
 
 fn current_recorded_session(session: &Session) -> Option<String> {

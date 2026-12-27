@@ -1497,13 +1497,18 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
     let rows = state.session_picker_rows();
     let filter = state.session_picker_filter();
     let popup = picker_popup(area, rows.len());
+    let title = if state.sessions.confirm_delete.is_some() {
+        "delete session? Delete confirms · Esc cancels"
+    } else {
+        "resume session · Delete removes"
+    };
 
     render_picker_panel(
         frame,
         theme,
         popup,
         Picker {
-            title: "resume session",
+            title,
             search: Some(filter),
             total: rows.len(),
             selected,

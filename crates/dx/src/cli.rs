@@ -27,6 +27,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "ID")]
     pub resume: Option<String>,
 
+    /// Continue the most recent saved session for this project.
+    #[arg(long = "continue", global = true, conflicts_with = "resume")]
+    pub continue_session: bool,
+
     /// Operation mode. Only explicit user input can change it.
     #[arg(long, global = true, value_enum, value_name = "MODE")]
     pub mode: Option<ModeArg>,
@@ -137,8 +141,71 @@ pub struct ModelsArgs {
 #[derive(Debug, Args)]
 pub struct SessionsArgs {
     /// Emit a JSON array instead of a table.
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Option<SessionsCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionsCommand {
+    /// Show one saved session and its transcript.
+    Show(SessionsShowArgs),
+
+    /// Export one saved session as Markdown or JSON.
+    Export(SessionsExportArgs),
+
+    /// Delete one saved session.
+    Delete(SessionsDeleteArgs),
+
+    /// Delete saved sessions that have not changed since a cutoff.
+    Prune(SessionsPruneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsShowArgs {
+    /// Session identifier.
+    pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsExportArgs {
+    /// Session identifier.
+    pub id: String,
+
+    /// Export format written to stdout.
+    #[arg(long, value_enum, default_value_t = SessionExportArg::Markdown)]
+    pub format: SessionExportArg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SessionExportArg {
+    /// Human-readable Markdown transcript.
+    Markdown,
+    /// Structured JSON with metadata, messages, and reasoning.
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsDeleteArgs {
+    /// Session identifier.
+    pub id: String,
+
+    /// Skip the confirmation prompt. Required when stdin is not a terminal.
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsPruneArgs {
+    /// Delete sessions whose newest message is older than this many days.
+    #[arg(long, value_name = "DAYS", default_value_t = 30)]
+    pub older_than: u64,
+
+    /// Skip the confirmation prompt. Required when stdin is not a terminal.
+    #[arg(long)]
+    pub yes: bool,
 }
 
 #[derive(Debug, Args)]
@@ -674,6 +741,91 @@ mod phase_two_tests {
                     if args.output_format() == crate::cli::OutputFormat::Json
             ),
             "--json is an alias for the same snapshot schema"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_cli_tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, SessionExportArg, SessionsCommand};
+
+    #[test]
+    fn continue_is_a_global_flag_and_conflicts_with_resume() {
+        let cli = Cli::try_parse_from(["dx", "--continue"]).expect("parses");
+        assert!(cli.continue_session);
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from(["dx", "run", "hello", "--continue"]).expect("parses global");
+        assert!(cli.continue_session);
+
+        let error =
+            Cli::try_parse_from(["dx", "--continue", "--resume", "id"]).expect_err("conflict");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn sessions_subcommands_parse_show_export_delete_and_prune() {
+        let cli = Cli::try_parse_from(["dx", "sessions", "--json"]).expect("list json");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(args.json);
+        assert!(args.command.is_none());
+
+        let cli =
+            Cli::try_parse_from(["dx", "sessions", "show", "session-1", "--json"]).expect("show");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(args.json);
+        assert!(
+            matches!(args.command, Some(SessionsCommand::Show(ref show)) if show.id == "session-1")
+        );
+
+        let cli = Cli::try_parse_from(["dx", "sessions", "export", "session-1", "--json"])
+            .expect("export json");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(args.json);
+        assert!(matches!(args.command, Some(SessionsCommand::Export(_))));
+
+        let cli = Cli::try_parse_from([
+            "dx",
+            "sessions",
+            "export",
+            "session-1",
+            "--format",
+            "markdown",
+        ])
+        .expect("export md");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(matches!(
+            args.command,
+            Some(SessionsCommand::Export(ref export))
+                if export.format == SessionExportArg::Markdown
+        ));
+
+        let cli = Cli::try_parse_from(["dx", "sessions", "delete", "session-1", "--yes"])
+            .expect("delete");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(
+            matches!(args.command, Some(SessionsCommand::Delete(ref delete)) if delete.id == "session-1" && delete.yes)
+        );
+
+        let cli = Cli::try_parse_from(["dx", "sessions", "prune", "--older-than", "7", "--yes"])
+            .expect("prune");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(
+            matches!(args.command, Some(SessionsCommand::Prune(ref prune)) if prune.older_than == 7 && prune.yes)
         );
     }
 }

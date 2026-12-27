@@ -586,6 +586,12 @@ impl SessionHandle {
             .await
     }
 
+    /// Delete one saved session other than the live one.
+    pub async fn delete_session(&self, id: crate::session::SessionId) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::DeleteSession { id, reply })
+            .await
+    }
+
     pub async fn skills(
         &self,
         target: Option<String>,

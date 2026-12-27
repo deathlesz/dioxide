@@ -540,12 +540,42 @@ pub(super) fn handle_session_picker_key(
     key: KeyEvent,
     commands: &crate::bridge::TuiCommandSender,
 ) {
+    let delete_key = matches!(key.code, KeyCode::Delete)
+        || (key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL));
+
+    if delete_key {
+        let Some(session) = state.selected_session() else {
+            return;
+        };
+
+        if state.sessions.confirm_delete.as_deref() == Some(session.id.as_str()) {
+            state.sessions.confirm_delete = None;
+            let id = session.id;
+            let _ = commands.send(TuiCommand::DeleteSession { id: id.clone() });
+            state.set_status(format!("deleting session {id}…"));
+        } else {
+            state.sessions.confirm_delete = Some(session.id.clone());
+            state.set_status(format!(
+                "press Delete again to remove {}; esc cancels",
+                session.id
+            ));
+        }
+
+        return;
+    }
+
     match picker_input(key, Some(&mut state.sessions.filter)) {
         PickerInput::Close => {
+            if state.sessions.confirm_delete.take().is_some() {
+                state.set_status("delete cancelled".to_owned());
+
+                return;
+            }
             state.close_session_picker();
             state.set_status("session picker closed".to_owned());
         }
         PickerInput::Move(down) => {
+            state.sessions.confirm_delete = None;
             state.sessions.picker = Some(crate::state::picker_position(
                 state.sessions.picker.unwrap_or_default(),
                 state.session_picker_rows().len(),
@@ -553,6 +583,7 @@ pub(super) fn handle_session_picker_key(
             ))
         }
         PickerInput::Confirm => {
+            state.sessions.confirm_delete = None;
             let Some(session) = state.selected_session() else {
                 return;
             };
@@ -561,7 +592,10 @@ pub(super) fn handle_session_picker_key(
             state.close_session_picker();
             state.set_status("switching session…".to_owned());
         }
-        PickerInput::Edited => state.sessions.picker = Some(0),
+        PickerInput::Edited => {
+            state.sessions.confirm_delete = None;
+            state.sessions.picker = Some(0);
+        }
         PickerInput::Ignore => {}
     }
 }
@@ -1342,6 +1376,78 @@ mod tests {
         ));
         assert!(state.sessions.picker.is_none());
         assert_eq!(state.status, "switching session…");
+    }
+
+    #[test]
+    fn session_picker_delete_requires_a_second_press_and_escape_cancels() {
+        let mut state = state();
+        let (commands, mut received) = crate::bridge::command_channel();
+
+        load_sessions(
+            &mut state,
+            vec![
+                session("session-old", "write the docs", 10),
+                session("session-1", "current session", 50),
+            ],
+        );
+        state.open_session_picker();
+
+        // An ordinary letter stays a filter character, not a delete request.
+        press(&mut state, &commands, KeyCode::Char('d'));
+        assert!(state.sessions.confirm_delete.is_none());
+        assert!(received.try_recv().is_err());
+
+        // Arm deletion, then cancel it with Esc without closing the picker.
+        press(&mut state, &commands, KeyCode::Delete);
+        assert_eq!(
+            state.sessions.confirm_delete.as_deref(),
+            Some("session-old")
+        );
+        assert!(received.try_recv().is_err());
+
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(state.sessions.confirm_delete.is_none());
+        assert_eq!(state.sessions.picker, Some(0));
+        assert!(received.try_recv().is_err());
+
+        // Two Delete presses dispatch exactly one delete command.
+        press(&mut state, &commands, KeyCode::Delete);
+        press(&mut state, &commands, KeyCode::Delete);
+        assert!(matches!(
+            received.try_recv(),
+            Ok(TuiCommand::DeleteSession { id }) if id == "session-old"
+        ));
+        assert!(received.try_recv().is_err());
+    }
+
+    #[test]
+    fn deleting_a_saved_session_removes_it_from_the_picker() {
+        let mut state = state();
+        let (commands, _received) = crate::bridge::command_channel();
+
+        load_sessions(
+            &mut state,
+            vec![
+                session("session-old", "write the docs", 10),
+                session("session-1", "current session", 50),
+            ],
+        );
+        state.open_session_picker();
+
+        state.apply_event(crate::bridge::UiControl::SessionDeleted {
+            id: "session-old".to_owned(),
+        });
+
+        assert_eq!(state.sessions.picker, None);
+        assert!(
+            state
+                .sessions
+                .items
+                .iter()
+                .all(|session| session.id != "session-old")
+        );
+        assert!(state.status.contains("deleted session session-old"));
+        let _ = commands;
     }
 
     #[test]

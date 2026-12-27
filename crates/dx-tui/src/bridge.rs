@@ -102,6 +102,10 @@ pub enum TuiCommand {
         seed: Option<String>,
     },
     ResumeSession(String),
+    /// Delete one other saved session from the session picker.
+    DeleteSession {
+        id: String,
+    },
     /// Load the cross-session prompt ring for composer recall, on demand.
     LoadHistory,
     /// Copy the active conversation into a new independent session and switch
@@ -612,6 +616,10 @@ pub enum UiControl {
     /// A managed process's most recent display rows, preformatted.
     ProcessSnapshot {
         entries: Vec<String>,
+    },
+    /// A saved session requested for deletion is gone; drop it from the list.
+    SessionDeleted {
+        id: String,
     },
     /// Display-only output from a managed process. It is never journaled or
     /// added to the model's context; the final tool result, an explicit
