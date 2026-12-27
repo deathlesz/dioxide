@@ -774,8 +774,8 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
         None => runtime::OpenTarget::New { lazy: true },
     };
     // Guided onboarding only appears for an unconfigured interactive launch.
-    // Resuming a session, even one opened through `--continue`, never
-    // interrupts it; configured installs and scripts skip it.
+    // Resuming a session never interrupts it; configured installs and scripts
+    // skip it.
     let start_onboarding = std::io::stdin().is_terminal()
         && dx_session::onboarding::should_offer(
             paths,
