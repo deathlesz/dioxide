@@ -837,6 +837,7 @@ pub(crate) fn replay_child_journal_for_view(
 /// The full result of rebuilding one member view, including the display-only
 /// terminal failure record the child journal carries outside its messages.
 pub(crate) struct ChildJournalViewReplay {
+    pub usage: Vec<UsageRecord>,
     pub conversation: Conversation,
     pub audit: Vec<dx_core::codemode::AuditCall>,
     pub reasoning: Vec<HistoryReasoning>,
@@ -867,6 +868,7 @@ pub(crate) fn replay_child_journal_for_view_with_failure(
         }
     }
     Ok(ChildJournalViewReplay {
+        usage: scan.usage,
         conversation: replayed.conversation,
         audit: scan.audit.calls,
         reasoning: replayed.reasoning,
@@ -877,6 +879,7 @@ pub(crate) fn replay_child_journal_for_view_with_failure(
 
 #[derive(Default)]
 struct ChildScan {
+    usage: Vec<UsageRecord>,
     messages: Vec<RecordedMessage>,
     original_ids: HashSet<CallId>,
     audit: NestedReplay,
@@ -926,6 +929,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     let mut pending_reasoning = Vec::new();
     let mut reasoning_blocks = BTreeMap::new();
     let mut failure = None;
+    let mut usage = Vec::new();
     let mut records = 0;
     let mut last_turn = 0;
 
@@ -1001,6 +1005,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
             }
             ChildLine::Compaction(projection) => projections.push(projection),
             ChildLine::MemberFailure(record) => failure = Some(record),
+            ChildLine::Usage(record) => usage.push(record),
             // Every other record is history for the child's own inspection: it
             // contributes nothing to the conversation.
             ChildLine::Other => {}
@@ -1008,6 +1013,7 @@ fn child_messages(bytes: &[u8]) -> Result<ChildScan, String> {
     }
 
     Ok(ChildScan {
+        usage,
         messages,
         original_ids,
         audit,
@@ -1198,6 +1204,7 @@ impl NestedReplay {
 
 /// One record of a child journal, as far as resuming its conversation and audit needs it.
 enum ChildLine {
+    Usage(UsageRecord),
     Message(Message),
     Reasoning(String, u64),
     Dispatch(ToolCall, Option<CallId>),
@@ -1254,6 +1261,10 @@ fn child_line(raw: &[u8]) -> Result<(ChildLine, Option<u64>), String> {
     }
 
     let decoded = match envelope.kind.as_str() {
+        // Malformed accounting records must not hide the conversation.
+        "usage" => Ok(serde_json::from_value(envelope.record)
+            .map(ChildLine::Usage)
+            .unwrap_or(ChildLine::Other)),
         "message" => serde_json::from_value::<MessageRecord>(envelope.record)
             .map(|record| ChildLine::Message(record.message)),
         "reasoning" => serde_json::from_value::<ReasoningRecord>(envelope.record)

@@ -221,7 +221,7 @@ impl ChildJournal {
             conversation: replay.conversation,
             nested_audit: replay.audit,
             reasoning_history: replay.reasoning,
-            usage: scanned_usage(&bytes),
+            usage: replay.usage,
             failure: replay.failure,
             records: replay.records,
         })
@@ -771,6 +771,7 @@ fn add_optional(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 ///
 /// Only the envelope's kind and the usage record matter, so a transcript record
 /// of any shape decodes to no record here and is skipped.
+#[cfg(test)]
 #[derive(serde::Deserialize)]
 struct ScannedLine {
     kind: String,
@@ -781,6 +782,7 @@ struct ScannedLine {
 ///
 /// A line that is not complete JSON decodes to nothing, which is what makes a
 /// torn tail harmless.
+#[cfg(test)]
 fn decoded_usage(line: &[u8]) -> Option<UsageRecord> {
     let scanned = serde_json::from_slice::<ScannedLine>(line).ok()?;
 
@@ -789,18 +791,6 @@ fn decoded_usage(line: &[u8]) -> Option<UsageRecord> {
     }
 
     scanned.record
-}
-
-/// Every usage record in one journal the caller already read into memory.
-///
-/// A record the file did not terminate is still a record when it decodes whole,
-/// which is the rule [`load_usage`] applies to the file it streams. A torn write
-/// fails to decode and is skipped.
-fn scanned_usage(bytes: &[u8]) -> Vec<UsageRecord> {
-    bytes
-        .split(|byte| *byte == b'\n')
-        .filter_map(decoded_usage)
-        .collect()
 }
 
 /// Read every usage record from this session's child journals.
@@ -1178,6 +1168,10 @@ mod tests {
             .record_message(&Message::user_text("one more thing"))
             .await
             .expect("message");
+        append_raw(
+            journal.path(),
+            "{\"v\":1,\"kind\":\"usage\",\"record\":{}}\n",
+        );
         append_raw(
             journal.path(),
             "{\"v\":1,\"at\":0,\"kind\":\"usage\",\"record\":{\"request_id\":\"torn\"",
