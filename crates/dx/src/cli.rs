@@ -311,7 +311,7 @@ pub fn parse() -> Cli {
 
 /// Render one shell completion script from the same scoped command surface.
 pub fn render_completions(shell: CompletionShell) -> String {
-    let mut command = scoped_command();
+    let mut command = completion_command();
     let mut out = Vec::new();
     let shell = match shell {
         CompletionShell::Bash => Shell::Bash,
@@ -383,6 +383,52 @@ fn scope_globals(command: clap::Command, path: &mut Vec<String>) -> clap::Comman
     command.mut_subcommands(|sub| {
         path.push(sub.get_name().to_owned());
         let scoped = scope_globals(sub, path);
+        path.pop();
+
+        scoped
+    })
+}
+
+/// Completion generators read every argument and ignore `hide`, so rebuild
+/// the command with only each subcommand's applicable global options.
+fn completion_command() -> clap::Command {
+    let base = Cli::command();
+    let globals: Vec<clap::Arg> = base
+        .get_arguments()
+        .filter(|arg| ALL_GLOBALS.contains(&arg.get_id().as_str()))
+        .cloned()
+        .collect();
+    let root = base.mut_args(|arg| {
+        if ALL_GLOBALS.contains(&arg.get_id().as_str()) {
+            arg.global(false)
+        } else {
+            arg
+        }
+    });
+
+    attach_completion_globals(root, &mut Vec::new(), &globals)
+}
+
+fn attach_completion_globals(
+    command: clap::Command,
+    path: &mut Vec<String>,
+    globals: &[clap::Arg],
+) -> clap::Command {
+    let parts: Vec<&str> = path.iter().map(String::as_str).collect();
+    let allowed = allowed_global_ids(&parts);
+    let mut command = command;
+
+    if !path.is_empty() {
+        for arg in globals {
+            if allowed.contains(&arg.get_id().as_str()) {
+                command = command.arg(arg.clone().global(false));
+            }
+        }
+    }
+
+    command.mut_subcommands(|sub| {
+        path.push(sub.get_name().to_owned());
+        let scoped = attach_completion_globals(sub, path, globals);
         path.pop();
 
         scoped

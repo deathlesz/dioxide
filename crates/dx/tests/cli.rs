@@ -139,6 +139,21 @@ fn completions_generate_bash_zsh_and_fish_scripts() {
         );
     }
 
+    let bash = stdout(&fixture.run(&["completions", "bash"]));
+    let sessions_line = bash
+        .lines()
+        .skip_while(|line| line.trim() != "dx__subcmd__sessions)")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing sessions completion block in:\n{bash}"));
+    assert!(sessions_line.contains("--log"), "{sessions_line}");
+    assert!(sessions_line.contains("--json"), "{sessions_line}");
+    assert!(
+        !sessions_line.contains("--trust-project"),
+        "{sessions_line}"
+    );
+    assert!(!sessions_line.contains("--mode"), "{sessions_line}");
+    assert!(!sessions_line.contains("--resume"), "{sessions_line}");
+
     let singular = fixture.run(&["completion", "bash"]);
     assert!(singular.status.success(), "{}", stderr(&singular));
     assert_eq!(
