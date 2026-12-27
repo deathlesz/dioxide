@@ -46,9 +46,9 @@
 
 ## Git and commits
 
-- Never commit, stash, reset, merge, or revert without permission; temporary test repos and isolated worker worktrees are fine.
-- If making commits: the title must be a Conventional Commit (`type(scope): lowercase imperative subject`, optional `!` for breaking changes; common types `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`), and the description/body must be empty unless the user asks for one.
+- If making commits: the title must be a Conventional Commit (`type(scope): lowercase imperative subject`; common types `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `build`, `ci`, `chore`), and the description/body must be empty unless the user asks for one.
 - Subjects describe observable behavior, not file names. Sign every commit if possible (`git commit -S`). Do not rewrite or squash shared history without permission.
+- If commit sign times out - notify user and continue without signing. When task is finished - mention unsigned commits.
 - Keep each commit coherent and reviewable. Do not mix unrelated cleanup into a feature or fix.
 
 ## Worktrees and parallel agents
