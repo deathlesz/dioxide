@@ -59,7 +59,7 @@ Project instructions come from `AGENTS.md` then `CLAUDE.md` walking from launch 
 
 These commands work offline. `dx config show` and `dx config validate` use the recorded project trust decision or `--trust-project`; they never prompt.
 
-- `dx config show` prints every effective setting with its value and source: `CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored` (a saved `auth.json` credential or URL), or `default`. Credentials are shown as `<redacted>` with their source. Ignored restricted settings and the trust decision are explained, including a `trust:` line.
+- `dx config show` prints every effective setting with its value and source: `CLI`, `environment`, `explicit file`, `trusted project`, `project (untrusted)`, `user`, `system`, `stored` (a saved `auth.json` credential or URL), or `default`. Credentials are shown as `<redacted>` with their source. Configuration warnings (restricted values, unknown sections, and ignored keys) appear under `Ignored settings:`, and the trust decision is explained with a `trust:` line.
 - `dx config path` prints the user configuration file path.
 - `dx config validate` checks the effective configuration. Invalid syntax or values exit 1 with the file named; warnings and restricted settings are reported and the command still exits 0.
 - `dx config init` creates the user configuration with an owner-only template and refuses to overwrite an existing file.

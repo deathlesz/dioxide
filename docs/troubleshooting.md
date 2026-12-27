@@ -42,7 +42,7 @@ dx: invalid configuration in /path/to/config.toml: ...
 dx: invalid configuration: ...
 ```
 
-Wrong types, invalid values, and malformed TOML fail startup or `dx config validate` (exit 1) and name the file. Unknown top-level sections warn; unknown keys inside a known section are ignored. `dx config show` lists effective values and their sources and adds an `Ignored settings:` section for restricted values. `dx config validate` repeats warnings on stderr while printing `configuration is valid` and the trust line. `dx config edit`/`init`/`set`/`unset` are offline and preserve comments; `set`/`unset` only accept scalar keys.
+Wrong types, invalid values, and malformed TOML fail startup or `dx config validate` (exit 1) and name the file. Unknown top-level sections warn; unknown keys inside a known section are ignored. `dx config show` lists effective values and their sources and adds an `Ignored settings:` section for configuration warnings (restricted values, unknown sections, and ignored keys). `dx config validate` repeats warnings on stderr while printing `configuration is valid` and the trust line. `dx config edit`/`init`/`set`/`unset` are offline and preserve comments; `set`/`unset` only accept scalar keys.
 
 Project trust warnings look like:
 

@@ -20,6 +20,8 @@ Global options may appear before or after a subcommand. Subcommand help and gene
 
 `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--config` and `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
 
+Scoping affects help and completion output only: global flags remain accepted at runtime for compatibility and are ignored by commands they do not affect.
+
 ## CLI commands
 
 | Command | Purpose |
@@ -72,7 +74,7 @@ Type `/` in the composer for completions, or `?` for the command palette/search 
 | `/btw <question>` | Ask a side question without adding it to the conversation |
 | `/handoff` | Summarize the session and continue it in a new one |
 | `/login [provider]`, `/logout <provider>` | Sign in or out of a route |
-| `/onboarding` | Reopen guided first-run setup (provider sign-in and default model), ending on the composer |
+| `/onboarding` | Reopen guided first-run setup (continue with a saved sign-in or choose a provider, then select a default model), ending on the composer |
 | `/process`, `/agents`, `/tasks`, `/mcp`, `/usage`, `/swarm` | Open activity drawers and panels |
 | `/skill:<name> [value]` | Load an installed skill; optional value replaces `$ARGUMENTS` |
 | `/quit` | Leave dx |

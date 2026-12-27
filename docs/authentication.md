@@ -18,7 +18,7 @@ dx login litellm --url https://gateway.example.com   # save URL without the URL 
 
 `--url` is accepted only by `dx login litellm`. Interactive terminal entry hides the key; Escape or Ctrl-C cancels. Piped stdin reads one line as the secret, so scripts can use `printf '%s\n' "$KEY" | dx login openrouter` without putting the key in argv. Do not put keys in shell history or config files.
 
-The TUI offers the same sign-in flows during first-run onboarding (ChatGPT, OpenRouter, OpenCode Go, LiteLLM, or skip) and from `/login [provider]`. After credentials arrive, onboarding discovers models and opens the model picker; selecting a model saves it as the TUI's remembered default (`$XDG_STATE_HOME/dx/last_model.json`) and proceeds to the composer.
+The TUI offers the same sign-in flows during first-run onboarding (ChatGPT, OpenRouter, OpenCode Go, LiteLLM, or skip) and from `/login [provider]`. Reopening onboarding while already signed in adds a `Continue with current sign-in` row so model discovery does not require signing in again, while keeping provider sign-in choices reachable. After credentials arrive, onboarding discovers models and opens the model picker; selecting a model saves it as the TUI's remembered default (`$XDG_STATE_HOME/dx/last_model.json`) and proceeds to the composer.
 
 **ChatGPT:** `dx login chatgpt` (or `/login chatgpt`) starts a browser sign-in for an eligible subscription. Over SSH or without a browser, dx shows a URL to open locally; paste the final callback URL back into dx. `Ctrl+O` opens the current authorization URL. `dx logout chatgpt` clears the stored login; sign out of the OpenAI account as well if the device is shared.
 
@@ -42,7 +42,7 @@ dx doctor
 dx doctor --format json
 ```
 
-`dx doctor` checks the selected route (configured model pin, or an authenticated remembered TUI fallback on an interactive install) without contacting providers. If that route is authenticated, the check passes and summarizes only the configured providers. If it is missing, the check fails with route-specific guidance. With no selected model it fails when no credentials are configured, passes when all four routes are present, and otherwise warns with `missing optional provider credentials: ...` for the remaining routes. A route with missing credentials is a failed `credentials` check with route-specific guidance:
+`dx doctor` checks the selected route (configured model pin, or an authenticated remembered TUI fallback from `last_model.json` when no model is configured) without contacting providers. If that route is authenticated, the check passes and summarizes only the configured providers. If it is missing, the check fails with route-specific guidance. With no selected model it fails when no credentials are configured, passes when all four routes are present, and otherwise warns with `missing optional provider credentials: ...` for the remaining routes. A route with missing credentials is a failed `credentials` check with route-specific guidance:
 
 ```text
 dx: OpenRouter credentials are missing. Run dx login openrouter or set OPENROUTER_API_KEY.

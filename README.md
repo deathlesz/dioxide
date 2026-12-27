@@ -52,7 +52,7 @@ Environment keys always win over saved ones. Saved credentials live owner-only i
 dx
 ```
 
-Onboarding is stored in `$XDG_STATE_HOME/dx/onboarding.json`; configured installs, resumed sessions, and scripts skip it. `Esc` or the skip row dismisses it; reopen it later with `/onboarding` in the TUI. If you skip, choose a model and sign in with `/model` and `/login`, or configure a model first.
+Onboarding is stored in `$XDG_STATE_HOME/dx/onboarding.json`; configured installs, resumed sessions, and scripts skip it. `Esc` or the skip row dismisses it; reopen it later with `/onboarding` in the TUI (if already signed in, a Continue with current sign-in row goes straight to model discovery). If you skip, choose a model and sign in with `/model` and `/login`, or configure a model first.
 
 Headless runs have no onboarding and no built-in default model. Provide an explicit or configured model and its route credential:
 
