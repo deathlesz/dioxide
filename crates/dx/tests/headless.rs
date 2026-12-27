@@ -4049,6 +4049,22 @@ async fn images_are_serialized_and_survive_removing_the_original_file() {
     );
 }
 
+const UNSUPPORTED_IMAGE_MESSAGE: &str = "model is not available: model `vendor/test-model` does not accept image input; remove the attachment or choose an image-capable model";
+
+fn assert_one_error_line(stdout: &str, expected: &str) {
+    let errors: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with("error:"))
+        .collect();
+
+    assert_eq!(errors.len(), 1, "expected one stdout error line: {stdout}");
+    assert_eq!(
+        errors[0],
+        format!("error: {expected}"),
+        "unexpected error line: {stdout}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
     // The guard has to look at what the request carries, not just at what a user
@@ -4085,15 +4101,108 @@ async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
         .output()
         .expect("text-only model");
 
-    assert!(!output.status.success());
-
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.is_empty(),
+        "mid-turn failure repeated on stderr: {stderr:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_one_error_line(&stdout, UNSUPPORTED_IMAGE_MESSAGE);
 
-    assert!(stderr.contains("does not accept image"), "{stderr}");
+    let requests = server.requests();
     assert_eq!(
-        server.requests().len(),
+        requests.len(),
         1,
         "the refusal happens before a request carrying the image is sent"
+    );
+    let body = requests[0].body.to_string();
+    assert!(
+        !body.contains("image_url") && !body.contains("data:image/"),
+        "the only request was text-only: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_tool_image_is_one_jsonl_error_without_a_second_request() {
+    let models = json!({
+        "data": [{
+            "id": "vendor/test-model",
+            "context_length": 32000,
+            "architecture": { "input_modalities": ["text"] }
+        }]
+    })
+    .to_string();
+    let server = FakeServer::start_with_models(
+        vec![
+            Reply::body(tool_stream(
+                "call-1",
+                "read_file",
+                &json!({ "path": "shot.png" }),
+            )),
+            Reply::body(text_stream("should not be called")),
+        ],
+        &models,
+    )
+    .await;
+    let project = Project::new(&server);
+
+    std::fs::write(project.path("shot.png"), test_png(4, 3)).unwrap();
+
+    let output = project
+        .command()
+        .args(["run", "read shot.png", "--format", "json"])
+        .output()
+        .expect("text-only model json");
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.is_empty(),
+        "mid-turn failure repeated on stderr: {stderr:?}"
+    );
+
+    let events = json_lines(&output.stdout);
+    for (index, event) in events.iter().enumerate() {
+        assert_eq!(event["v"], json!(1));
+        assert_eq!(event["seq"], json!(index as u64 + 1));
+    }
+    let errors: Vec<_> = events
+        .iter()
+        .filter(|event| event["event"]["type"] == json!("error"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert_eq!(
+        errors[0]["event"]["message"],
+        json!(UNSUPPORTED_IMAGE_MESSAGE),
+        "{events:?}"
+    );
+    let finished = events
+        .iter()
+        .find(|event| event["event"]["type"] == json!("turn_finished"))
+        .expect("turn_finished event");
+    assert_eq!(finished["event"]["reason"], json!("error"));
+    let types = event_types(&events);
+    assert!(types.contains(&"tool_result"), "{types:?}");
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| **kind == "model_started")
+            .count(),
+        1,
+        "only the first model step started: {types:?}"
+    );
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "the refusal happens before a request carrying the image is sent"
+    );
+    let body = requests[0].body.to_string();
+    assert!(
+        !body.contains("image_url") && !body.contains("data:image/"),
+        "the only request was text-only: {body}"
     );
 }
 
@@ -4123,16 +4232,30 @@ async fn unsupported_image_models_and_oversized_attachments_fail_clearly() {
         .output()
         .expect("unsupported image");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    assert!(stderr.contains("does not accept image"), "{stderr}");
+    assert!(
+        stderr.is_empty(),
+        "mid-turn failure repeated on stderr: {stderr:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout,
+        format!("error: {UNSUPPORTED_IMAGE_MESSAGE}\n"),
+        "unexpected stdout for the refused attachment"
+    );
+    assert!(
+        server.requests().is_empty(),
+        "a refused attachment reached the provider"
+    );
 
     let server = FakeServer::start(vec![Reply::body(text_stream("no"))]).await;
     let project = Project::new(&server);
+    let image = project.path("image.png");
+    let bytes = test_png(2, 2);
 
     project.write_user_config("[ui]\nmax_image_encoded_bytes = 8\n");
-    std::fs::write(&image, test_png(2, 2)).unwrap();
+    std::fs::write(&image, &bytes).unwrap();
 
     let output = project
         .command()
@@ -4140,11 +4263,23 @@ async fn unsupported_image_models_and_oversized_attachments_fail_clearly() {
         .output()
         .expect("oversized image");
 
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("above the configured limit"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output.stdout.is_empty(),
+        "setup failure wrote stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let encoded = bytes.len().div_ceil(3) * 4;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        format!(
+            "dx: invalid input: the base64-encoded image would be {encoded} bytes, above the configured limit of 8 bytes\n"
+        )
+    );
+    assert!(
+        server.requests().is_empty(),
+        "an oversized attachment reached the provider"
     );
 }
 
