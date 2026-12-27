@@ -5,7 +5,6 @@
 //! copies bounded excerpts into the session that asked. A malformed or
 //! partially written line is skipped and counted, never fatal.
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -182,12 +181,8 @@ pub(crate) fn journals(paths: &StatePaths) -> Vec<JournalEntry> {
         .filter_map(|entry| {
             let name = entry.file_name();
             let id = SessionId::parse(name.to_str()?).ok()?;
-            let path = paths.journal_path(id.as_str());
-            let metadata = std::fs::metadata(&path).ok()?;
-
-            if !metadata.is_file() {
-                return None;
-            }
+            let path = crate::session::checked_journal_path(paths, &id).ok()?;
+            let metadata = std::fs::symlink_metadata(&path).ok()?;
 
             let modified = metadata
                 .modified()
@@ -267,7 +262,7 @@ fn scan_journal(
     request: &RecallRequest,
     project_root: &Path,
 ) -> ScanOutcome {
-    let Ok(file) = File::open(&entry.path) else {
+    let Ok(file) = crate::session::open_regular_nofollow(&entry.path) else {
         return ScanOutcome::Skipped { bytes_read: 0 };
     };
 

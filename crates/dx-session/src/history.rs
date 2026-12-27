@@ -66,7 +66,7 @@ pub fn prompt_history(
 /// The prompts in one journal, oldest first, or nothing when it belongs to
 /// another project.
 fn journal_prompts(path: &Path, project_root: &Path) -> Vec<String> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::session::open_regular_nofollow(path) else {
         return Vec::new();
     };
 

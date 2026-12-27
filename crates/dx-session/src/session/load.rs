@@ -101,15 +101,22 @@ pub(super) fn load_from_bytes(
     })
 }
 
+/// Read an already-opened journal and load it.
+pub(super) fn load_from_file(
+    file: File,
+    path: &Path,
+    current_root: Option<&Path>,
+) -> Result<LoadedSession, SessionError> {
+    load_from_bytes(&read_journal_bounded(file, path)?, current_root)
+}
+
 /// Read a journal from disk and load it.
+#[cfg(test)]
 pub(super) fn load_from_path(
     path: &Path,
     current_root: Option<&Path>,
 ) -> Result<LoadedSession, SessionError> {
-    load_from_bytes(
-        &read_journal_bounded(File::open(path)?, path)?,
-        current_root,
-    )
+    load_from_file(File::open(path)?, path, current_root)
 }
 
 /// Validate the accepted prefix before changing the journal. A valid record

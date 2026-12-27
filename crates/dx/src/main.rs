@@ -1248,7 +1248,10 @@ fn show_session(args: &SessionsShowArgs, json: bool, paths: &StatePaths) -> i32 
     };
 
     match export_saved_session(paths, &id, format) {
-        Ok(text) => finish_stdout(&text),
+        Ok(text) => {
+            eprintln!("dx: warning: {SENSITIVE_EXPORT_WARNING}");
+            finish_stdout(&text)
+        }
         Err(error) => {
             eprintln!("dx: {error}");
 
@@ -1262,13 +1265,11 @@ fn export_session(args: &SessionsExportArgs, json: bool, paths: &StatePaths) -> 
         Ok(id) => id,
         Err(code) => return code,
     };
-    let format = if json {
-        SessionExportFormat::Json
-    } else {
-        match args.format {
-            SessionExportArg::Markdown => SessionExportFormat::Markdown,
-            SessionExportArg::Json => SessionExportFormat::Json,
-        }
+    let format = match args.format {
+        Some(SessionExportArg::Markdown) => SessionExportFormat::Markdown,
+        Some(SessionExportArg::Json) => SessionExportFormat::Json,
+        None if json => SessionExportFormat::Json,
+        None => SessionExportFormat::Markdown,
     };
 
     match export_saved_session(paths, &id, format) {

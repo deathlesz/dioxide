@@ -1,9 +1,9 @@
 //! User-facing inspection, export, deletion, and pruning of saved sessions.
 //!
-//! Every operation validates the session identifier and refuses a symlinked
-//! session directory. Destructive operations take the session writer lock
-//! non-blockingly so an active conversation is never removed underneath its
-//! owner.
+//! Every operation validates the session identifier and refuses a symlinked or
+//! non-regular session directory or journal. Destructive operations take the
+//! session writer lock non-blockingly so an active conversation is never removed
+//! underneath its owner.
 
 use std::fmt::Write as _;
 use std::io::ErrorKind;
@@ -92,43 +92,11 @@ impl SessionDetail {
     }
 }
 
-/// Check that a session directory is a real directory inside the state store.
-fn checked_session_dir(paths: &StatePaths, id: &SessionId) -> Result<PathBuf, SessionError> {
-    let dir = paths.session_dir(id.as_str());
-    let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            SessionError::NotFound(id.to_string())
-        } else {
-            SessionError::Io(error)
-        }
-    })?;
-
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(SessionError::InvalidId(id.to_string()));
-    }
-
-    Ok(dir)
-}
-
 /// Decode one saved session without modifying its journal.
 pub fn load_session_detail(
     paths: &StatePaths,
     id: &SessionId,
 ) -> Result<SessionDetail, SessionError> {
-    let _ = checked_session_dir(paths, id)?;
-    let journal = paths.journal_path(id.as_str());
-    let metadata = std::fs::symlink_metadata(&journal).map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            SessionError::NotFound(id.to_string())
-        } else {
-            SessionError::Io(error)
-        }
-    })?;
-
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(SessionError::InvalidId(id.to_string()));
-    }
-
     let loaded = session::load_read_only(paths, id)?;
 
     Ok(SessionDetail::from_loaded(loaded))
@@ -319,7 +287,7 @@ fn render_json(detail: &SessionDetail) -> Result<String, SessionError> {
 
 /// Delete one saved session unless another process holds its writer lock.
 pub fn delete_session(paths: &StatePaths, id: &SessionId) -> Result<(), SessionError> {
-    let dir = checked_session_dir(paths, id)?;
+    let dir = session::checked_session_dir(paths, id)?;
     let lock = private_state::try_lock_exclusive(&dir.join("lock")).map_err(|error| {
         if error.kind() == ErrorKind::WouldBlock {
             SessionError::Active(id.to_string())
@@ -346,10 +314,11 @@ pub struct PruneReport {
     pub warnings: Vec<String>,
 }
 
-/// Delete saved sessions whose newest message is older than `cutoff` seconds.
+/// Delete saved sessions shown by the listing (those with a prompt) whose newest
+/// message is older than `cutoff` seconds.
 ///
 /// Active sessions are skipped and reported instead of interrupting another
-/// process. A damaged journal is reported and left in place.
+/// process. A damaged or unsafe journal is reported and left in place.
 pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, SessionError> {
     let (rows, warnings) = match crate::listing::session_rows(paths) {
         Ok(found) => found,
@@ -392,9 +361,7 @@ pub fn latest_session_for_project(paths: &StatePaths, project_root: &Path) -> Op
 
 /// Whether a saved session holds a prompt and can be resumed.
 pub fn is_resumable(paths: &StatePaths, id: &SessionId) -> bool {
-    checked_session_dir(paths, id).is_ok()
-        && session::load_read_only(paths, id)
-            .is_ok_and(|loaded| session::has_prompt(&loaded.conversation))
+    session::load_read_only(paths, id).is_ok_and(|loaded| session::has_prompt(&loaded.conversation))
 }
 
 #[cfg(test)]

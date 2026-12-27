@@ -140,7 +140,8 @@ pub struct ModelsArgs {
 
 #[derive(Debug, Args)]
 pub struct SessionsArgs {
-    /// Emit a JSON array instead of a table.
+    /// Emit JSON where supported: the session list, show output, or an export
+    /// when `--format` is omitted.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -159,7 +160,7 @@ pub enum SessionsCommand {
     /// Delete one saved session.
     Delete(SessionsDeleteArgs),
 
-    /// Delete saved sessions that have not changed since a cutoff.
+    /// Delete saved sessions with prompts that have not changed since a cutoff.
     Prune(SessionsPruneArgs),
 }
 
@@ -174,9 +175,9 @@ pub struct SessionsExportArgs {
     /// Session identifier.
     pub id: String,
 
-    /// Export format written to stdout.
-    #[arg(long, value_enum, default_value_t = SessionExportArg::Markdown)]
-    pub format: SessionExportArg,
+    /// Export format written to stdout (default: markdown). Overrides `--json`.
+    #[arg(long, value_enum)]
+    pub format: Option<SessionExportArg>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -199,7 +200,8 @@ pub struct SessionsDeleteArgs {
 
 #[derive(Debug, Args)]
 pub struct SessionsPruneArgs {
-    /// Delete sessions whose newest message is older than this many days.
+    /// Delete prompt-bearing sessions whose newest message is older than this
+    /// many days.
     #[arg(long, value_name = "DAYS", default_value_t = 30)]
     pub older_than: u64,
 
@@ -807,7 +809,29 @@ mod session_cli_tests {
         assert!(matches!(
             args.command,
             Some(SessionsCommand::Export(ref export))
-                if export.format == SessionExportArg::Markdown
+                if export.format == Some(SessionExportArg::Markdown)
+        ));
+
+        // Explicit `--format` parses alongside global `--json`; the handler
+        // gives the explicit format precedence.
+        let cli = Cli::try_parse_from([
+            "dx",
+            "sessions",
+            "export",
+            "session-1",
+            "--json",
+            "--format",
+            "markdown",
+        ])
+        .expect("export with both flags");
+        let Some(Command::Sessions(args)) = cli.command else {
+            panic!("expected sessions");
+        };
+        assert!(args.json);
+        assert!(matches!(
+            args.command,
+            Some(SessionsCommand::Export(ref export))
+                if export.format == Some(SessionExportArg::Markdown)
         ));
 
         let cli = Cli::try_parse_from(["dx", "sessions", "delete", "session-1", "--yes"])

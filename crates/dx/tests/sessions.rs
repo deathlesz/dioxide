@@ -1,6 +1,6 @@
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
@@ -88,8 +88,11 @@ impl Fixture {
     }
 
     fn write_session(&self, id: &str, at: u64, messages: &[(&str, &str)]) {
-        let dir = self.session_dir(id);
-        std::fs::create_dir_all(&dir).expect("session dir");
+        self.write_journal_at(&self.session_dir(id), id, at, messages);
+    }
+
+    fn write_journal_at(&self, dir: &Path, id: &str, at: u64, messages: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).expect("session dir");
 
         let root = self
             .project
@@ -145,6 +148,147 @@ fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+fn pty_builder(
+    fixture: &Fixture,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> portable_pty::CommandBuilder {
+    use portable_pty::CommandBuilder;
+
+    let mut builder = CommandBuilder::new(assert_cmd::cargo::cargo_bin("dx"));
+    for arg in args {
+        builder.arg(arg);
+    }
+    builder.cwd(fixture.project.path());
+    for (key, value) in [
+        ("HOME", fixture.home.path().display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            fixture.home.path().join("config").display().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME",
+            fixture.home.path().join("state").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            fixture.home.path().join("cache").display().to_string(),
+        ),
+        (
+            "XDG_CONFIG_DIRS",
+            fixture.home.path().join("xdg").display().to_string(),
+        ),
+        ("DX_LOG", "off".to_owned()),
+        ("TERM", "xterm-256color".to_owned()),
+        ("DX_IMAGE_PROTOCOL", "halfblocks".to_owned()),
+    ] {
+        builder.env(key, value);
+    }
+    for (key, value) in extra_env {
+        builder.env(key, *value);
+    }
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "DX_MODEL",
+        "DX_MODE",
+        "LITELLM_API_KEY",
+        "LITELLM_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "OPENCODE_GO_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        builder.env_remove(key);
+    }
+
+    builder
+}
+
+fn run_pty_interaction(
+    builder: portable_pty::CommandBuilder,
+    until: &str,
+    answer: &[u8],
+) -> (bool, String) {
+    use portable_pty::{PtySize, native_pty_system};
+    use std::io::{Read, Write};
+
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 30,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("open pty");
+    let mut child = pair
+        .slave
+        .spawn_command(builder)
+        .expect("spawn dx under pty");
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().expect("pty reader");
+    let mut writer = pair.master.take_writer().expect("pty writer");
+    let (tx, rx) = std::sync::mpsc::channel();
+
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if tx.send(buffer[..read].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut raw = String::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !raw.contains(until) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("pty never printed {until:?}: {raw}");
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(chunk) => raw.push_str(&String::from_utf8_lossy(&chunk)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    writer.write_all(answer).expect("write to pty");
+    writer.flush().expect("flush pty");
+
+    let exit_deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None if Instant::now() < exit_deadline => {
+                if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+                    raw.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("dx did not exit after answering {until:?}: {raw}");
+            }
+        }
+    };
+    while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(200)) {
+        raw.push_str(&String::from_utf8_lossy(&chunk));
+    }
+
+    (status.success(), raw)
+}
+
 #[test]
 fn sessions_show_and_export_emit_readable_markdown_and_structured_json() {
     let fixture = Fixture::new();
@@ -163,11 +307,13 @@ fn sessions_show_and_export_emit_readable_markdown_and_structured_json() {
         .assert()
         .success();
     let show_out = stdout(&show.get_output().stdout);
+    let show_err = stdout(&show.get_output().stderr);
     assert!(show_out.contains("Explain the parser"), "{show_out}");
     assert!(
         show_out.contains("The parser reads records in order."),
         "{show_out}"
     );
+    assert!(show_err.contains("sensitive"), "{show_err}");
 
     let show_json = fixture
         .command()
@@ -175,10 +321,12 @@ fn sessions_show_and_export_emit_readable_markdown_and_structured_json() {
         .assert()
         .success();
     let shown: Value = serde_json::from_slice(&show_json.get_output().stdout).expect("show json");
+    let show_json_err = stdout(&show_json.get_output().stderr);
     assert_eq!(shown["session"]["id"], "session-one");
     assert_eq!(shown["session"]["title"], "Explain the parser");
     assert_eq!(shown["messages"][0]["role"], "user");
     assert_eq!(shown["messages"][1]["role"], "assistant");
+    assert!(show_json_err.contains("sensitive"), "{show_json_err}");
 
     let markdown = fixture
         .command()
@@ -218,6 +366,32 @@ fn sessions_show_and_export_emit_readable_markdown_and_structured_json() {
             "Explain the parser"
         );
         assert!(exported_err.contains("sensitive"), "{exported_err}");
+    }
+
+    // Explicit `--format` wins over the global `--json` shorthand.
+    for args in [
+        vec![
+            "sessions",
+            "export",
+            "session-one",
+            "--json",
+            "--format",
+            "markdown",
+        ],
+        vec![
+            "sessions",
+            "export",
+            "session-one",
+            "--format",
+            "markdown",
+            "--json",
+        ],
+    ] {
+        let explicit = fixture.command().args(&args).assert().success();
+        let out = stdout(&explicit.get_output().stdout);
+        assert!(out.contains("## User"), "{out}");
+        assert!(out.contains("Explain the parser"), "{out}");
+        assert!(serde_json::from_str::<Value>(&out).is_err(), "{out}");
     }
 }
 
@@ -344,6 +518,8 @@ async fn sessions_delete_refuses_active_sessions() {
     active
         .env("LITELLM_API_KEY", "test-key")
         .env("LITELLM_BASE_URL", server.base_url())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .args([
             "--resume",
             "active",
@@ -375,19 +551,20 @@ async fn sessions_delete_refuses_active_sessions() {
 
     gate.notify_waiters();
     let exit_deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let status = loop {
         match child.try_wait().expect("poll active child") {
-            Some(_) => break,
+            Some(status) => break status,
             None if Instant::now() < exit_deadline => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break;
+                panic!("active headless run did not exit after release");
             }
         }
-    }
+    };
+    assert!(status.success(), "active headless run failed: {status}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -444,8 +621,12 @@ async fn continue_resumes_the_latest_session_and_headless_prints_no_resume_hint(
 #[test]
 fn continue_without_saved_sessions_and_with_resume_are_rejected() {
     let fixture = Fixture::new();
+    let victim = fixture.home.path().join("linked-victim");
+    fixture.write_journal_at(&victim, "linked", 1_000, &[("user", "linked prompt")]);
+    std::fs::create_dir_all(fixture.sessions()).expect("sessions dir");
+    std::os::unix::fs::symlink(&victim, fixture.session_dir("linked")).expect("symlink dir");
 
-    fixture
+    let no_sessions = fixture
         .command()
         .args([
             "--continue",
@@ -454,8 +635,11 @@ fn continue_without_saved_sessions_and_with_resume_are_rejected() {
             "run",
             "hello",
         ])
-        .assert()
-        .failure();
+        .output()
+        .expect("run dx --continue");
+    assert_eq!(no_sessions.status.code(), Some(1));
+    let stderr = stdout(&no_sessions.stderr);
+    assert!(stderr.contains("no saved sessions to continue"), "{stderr}");
 
     let conflict = fixture
         .command()
@@ -472,6 +656,141 @@ fn continue_without_saved_sessions_and_with_resume_are_rejected() {
         .failure();
     let stderr = stdout(&conflict.get_output().stderr);
     assert!(stderr.contains("cannot be used with"), "{stderr}");
+}
+
+#[test]
+fn sessions_list_show_delete_and_prune_ignore_unsafe_session_storage() {
+    let fixture = Fixture::new();
+    let linked_dir = fixture.home.path().join("linked-dir-victim");
+    fixture.write_journal_at(
+        &linked_dir,
+        "linked-dir",
+        1_000,
+        &[("user", "linked dir prompt")],
+    );
+    let journal_link = fixture.home.path().join("linked-journal-victim");
+    fixture.write_journal_at(
+        &journal_link,
+        "linked-journal",
+        1_000,
+        &[("user", "linked journal prompt")],
+    );
+
+    std::fs::create_dir_all(fixture.sessions()).expect("sessions dir");
+    std::os::unix::fs::symlink(&linked_dir, fixture.session_dir("linked-dir"))
+        .expect("symlink session dir");
+    std::fs::create_dir_all(fixture.session_dir("linked-journal")).expect("session dir");
+    std::os::unix::fs::symlink(
+        journal_link.join("journal.jsonl"),
+        fixture.session_dir("linked-journal").join("journal.jsonl"),
+    )
+    .expect("symlink journal");
+    std::fs::create_dir_all(fixture.session_dir("dir-journal").join("journal.jsonl"))
+        .expect("directory journal");
+    fixture.write_session("safe", now_seconds(), &[("user", "safe prompt")]);
+
+    let listed = fixture
+        .command()
+        .args(["sessions", "--json"])
+        .assert()
+        .success();
+    let rows: Value = serde_json::from_slice(&listed.get_output().stdout).expect("listing json");
+    let ids: Vec<&str> = rows
+        .as_array()
+        .expect("listing array")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, vec!["safe"], "{ids:?}");
+    let warning = stdout(&listed.get_output().stderr);
+    for id in ["linked-dir", "linked-journal", "dir-journal"] {
+        assert!(warning.contains(id), "{warning}");
+    }
+
+    for id in ["linked-dir", "linked-journal", "dir-journal"] {
+        for args in [
+            vec!["sessions", "show", id],
+            vec!["sessions", "show", id, "--json"],
+            vec!["sessions", "export", id],
+            vec!["sessions", "export", id, "--format", "json"],
+        ] {
+            let outcome = fixture.command().args(&args).assert().failure();
+            let stderr = stdout(&outcome.get_output().stderr);
+            assert!(
+                stderr.contains("unsafe session storage path"),
+                "{id} {args:?}: {stderr}"
+            );
+        }
+    }
+
+    let delete_linked = fixture
+        .command()
+        .args(["sessions", "delete", "linked-dir", "--yes"])
+        .assert()
+        .failure();
+    let stderr = stdout(&delete_linked.get_output().stderr);
+    assert!(stderr.contains("unsafe session storage path"), "{stderr}");
+    assert!(linked_dir.join("journal.jsonl").exists());
+    assert!(journal_link.join("journal.jsonl").exists());
+    assert!(
+        fixture
+            .session_dir("dir-journal")
+            .join("journal.jsonl")
+            .is_dir()
+    );
+
+    let pruned = fixture
+        .command()
+        .args(["sessions", "prune", "--older-than", "1", "--yes"])
+        .assert()
+        .success();
+    assert!(stdout(&pruned.get_output().stdout).contains("pruned 0"));
+    assert!(linked_dir.join("journal.jsonl").exists());
+    assert!(journal_link.join("journal.jsonl").exists());
+    assert!(fixture.session_exists("safe"));
+}
+
+#[test]
+fn sessions_delete_and_prune_prompt_on_a_terminal_and_honor_the_answer() {
+    let fixture = Fixture::new();
+    fixture.write_session("keep", 1_700_000_000, &[("user", "keep prompt")]);
+
+    let (success, raw) = run_pty_interaction(
+        pty_builder(&fixture, &["sessions", "delete", "keep"], &[]),
+        "Delete session keep? [y/N]",
+        b"n\n",
+    );
+    assert!(success, "{raw}");
+    assert!(raw.contains("cancelled"), "{raw}");
+    assert!(fixture.session_exists("keep"));
+
+    let (success, raw) = run_pty_interaction(
+        pty_builder(&fixture, &["sessions", "delete", "keep"], &[]),
+        "Delete session keep? [y/N]",
+        b"yes\n",
+    );
+    assert!(success, "{raw}");
+    assert!(raw.contains("deleted session keep"), "{raw}");
+    assert!(!fixture.session_exists("keep"));
+
+    fixture.write_session("old", 1_000, &[("user", "old prompt")]);
+    let (success, raw) = run_pty_interaction(
+        pty_builder(&fixture, &["sessions", "prune", "--older-than", "1"], &[]),
+        "Delete saved sessions older than 1 days? [y/N]",
+        b"n\n",
+    );
+    assert!(success, "{raw}");
+    assert!(raw.contains("cancelled"), "{raw}");
+    assert!(fixture.session_exists("old"));
+
+    let (success, raw) = run_pty_interaction(
+        pty_builder(&fixture, &["sessions", "prune", "--older-than", "1"], &[]),
+        "Delete saved sessions older than 1 days? [y/N]",
+        b"y\n",
+    );
+    assert!(success, "{raw}");
+    assert!(raw.contains("pruned 1 session"), "{raw}");
+    assert!(!fixture.session_exists("old"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

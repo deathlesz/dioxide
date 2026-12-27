@@ -1423,7 +1423,7 @@ mod tests {
     #[test]
     fn deleting_a_saved_session_removes_it_from_the_picker() {
         let mut state = state();
-        let (commands, _received) = crate::bridge::command_channel();
+        let (_commands, _received) = crate::bridge::command_channel();
 
         load_sessions(
             &mut state,
@@ -1447,7 +1447,6 @@ mod tests {
                 .all(|session| session.id != "session-old")
         );
         assert!(state.status.contains("deleted session session-old"));
-        let _ = commands;
     }
 
     #[test]

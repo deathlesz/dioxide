@@ -546,6 +546,9 @@ pub enum SessionError {
     #[error("invalid session id `{0}`")]
     InvalidId(String),
 
+    #[error("unsafe session storage path: {0}")]
+    Unsafe(String),
+
     #[error("session `{0}` does not exist")]
     NotFound(String),
 
@@ -1942,16 +1945,81 @@ fn now_seconds() -> u64 {
         .unwrap_or_default()
 }
 
-/// Read a session without taking the writer lock, for listing and ledger
-/// rebuilding. Unreadable or malformed journals are reported to the caller.
-pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSession, SessionError> {
-    let path = paths.journal_path(id.as_str());
+/// Validate that a saved session is a real directory inside the state store.
+pub(crate) fn checked_session_dir(
+    paths: &StatePaths,
+    id: &SessionId,
+) -> Result<PathBuf, SessionError> {
+    let dir = paths.session_dir(id.as_str());
+    let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SessionError::NotFound(id.to_string())
+        } else {
+            SessionError::Io(error)
+        }
+    })?;
 
-    if !path.exists() {
-        return Err(SessionError::NotFound(id.0.clone()));
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(SessionError::Unsafe(format!(
+            "session `{id}` is not a regular session directory"
+        )));
     }
 
-    load::load_from_path(&path, None)
+    Ok(dir)
+}
+
+/// Validate that a saved session journal is a real regular file.
+pub(crate) fn checked_journal_path(
+    paths: &StatePaths,
+    id: &SessionId,
+) -> Result<PathBuf, SessionError> {
+    let _ = checked_session_dir(paths, id)?;
+    let path = paths.journal_path(id.as_str());
+    let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SessionError::NotFound(id.to_string())
+        } else {
+            SessionError::Io(error)
+        }
+    })?;
+
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(SessionError::Unsafe(format!(
+            "session `{id}` journal is not a regular file"
+        )));
+    }
+
+    Ok(path)
+}
+
+/// Open a journal read-only without following a final symlink and confirm it
+/// is still a regular file after opening.
+pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, SessionError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(path)?;
+
+    if !file.metadata()?.is_file() {
+        return Err(SessionError::Unsafe(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+
+    Ok(file)
+}
+
+/// Read a session without taking the writer lock, for listing and ledger
+/// rebuilding. Unreadable, malformed, or unsafe journals are reported to the
+/// caller.
+pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSession, SessionError> {
+    let path = checked_journal_path(paths, id)?;
+    let file = open_regular_nofollow(&path)?;
+
+    load::load_from_file(file, &path, None)
 }
 
 /// Bytes read from the front of a journal before the scan widens its window.
@@ -2025,7 +2093,7 @@ pub fn has_prompt(conversation: &Conversation) -> bool {
 }
 
 fn summary_for(paths: &StatePaths, id: &SessionId) -> Option<SessionListing> {
-    let path = paths.journal_path(id.as_str());
+    let path = checked_journal_path(paths, id).ok()?;
     let scan = scan_prefix(&path, id)?;
     let title = title_from_text(scan.prompt.as_deref()?)?;
     let stored_root = PathBuf::from(scan.project_root);
@@ -2064,7 +2132,11 @@ struct PrefixScan {
 /// the scan widens until it has read the whole journal (or its byte cap).
 /// `None` means the journal cannot be summarized at all.
 fn scan_prefix(path: &Path, id: &SessionId) -> Option<PrefixScan> {
-    let length = std::fs::metadata(path).ok()?.len().max(1);
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let length = metadata.len().max(1);
     let mut window = SUMMARY_PREFIX_BYTES;
 
     loop {
@@ -2096,7 +2168,7 @@ fn read_prefix(
     length: u64,
     id: &SessionId,
 ) -> Option<(PrefixScan, bool)> {
-    let file = File::open(path).ok()?;
+    let file = open_regular_nofollow(path).ok()?;
     let mut scan = journal_read::RecordScan::new(file, window.min(length));
     let mut line = Vec::new();
     let mut header: Option<(u64, String)> = None;
@@ -2193,7 +2265,7 @@ fn observe_record(
 }
 
 fn file_modified_at(path: &Path) -> u64 {
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
