@@ -420,38 +420,26 @@ async fn probe_worker(
             detail: "the worker closed its input before the probe started",
         })?;
 
-    loop {
-        let frame = read_probe_frame(output, &mut budget)
-            .await
-            .map_err(|detail| CodemodePreflightError::Operation { detail })?;
+    let frame = read_probe_frame(output, &mut budget)
+        .await
+        .map_err(|detail| CodemodePreflightError::Operation { detail })?;
 
-        match frame {
-            FromWorker::Finished { result: Ok(value) } if value.0 == PREFLIGHT_RESULT => {
-                return Ok(());
-            }
-            FromWorker::Finished { result: Ok(_) } => {
-                return Err(CodemodePreflightError::Operation {
-                    detail: "the sandboxed probe returned an unexpected result",
-                });
-            }
-            FromWorker::Finished { result: Err(_) } => {
-                return Err(CodemodePreflightError::Operation {
-                    detail: "the sandboxed probe failed",
-                });
-            }
-            FromWorker::Request { .. } => {
-                return Err(CodemodePreflightError::Operation {
-                    detail: "the sandboxed probe attempted a tool call",
-                });
-            }
-            FromWorker::Ready { .. } => {
-                return Err(CodemodePreflightError::Incompatible {
-                    expected: VERSION,
-                    found: None,
-                    detail: "the worker sent a second handshake",
-                });
-            }
-        }
+    match frame {
+        FromWorker::Finished { result: Ok(value) } if value.0 == PREFLIGHT_RESULT => Ok(()),
+        FromWorker::Finished { result: Ok(_) } => Err(CodemodePreflightError::Operation {
+            detail: "the sandboxed probe returned an unexpected result",
+        }),
+        FromWorker::Finished { result: Err(_) } => Err(CodemodePreflightError::Operation {
+            detail: "the sandboxed probe failed",
+        }),
+        FromWorker::Request { .. } => Err(CodemodePreflightError::Operation {
+            detail: "the sandboxed probe attempted a tool call",
+        }),
+        FromWorker::Ready { .. } => Err(CodemodePreflightError::Incompatible {
+            expected: VERSION,
+            found: None,
+            detail: "the worker sent a second handshake",
+        }),
     }
 }
 
