@@ -106,8 +106,8 @@ enum SandboxState {
     Disabled,
     /// Bubblewrap could not create or launch the planning sandbox at all.
     Unavailable,
-    /// Planning filesystem properties failed, but empty-root codemode isolation
-    /// still depends only on bubblewrap discovery and may work independently.
+    /// Bubblewrap launched, but the planning filesystem probe failed or timed
+    /// out; empty-root codemode isolation may still work independently.
     PlanningBroken,
     Ready,
 }
@@ -403,7 +403,7 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
                         )),
                         json!({"disabled": false, "available": false, "reason": "probe_failed"}),
                     ),
-                    SandboxState::Unavailable,
+                    SandboxState::PlanningBroken,
                 );
             }
             Err(_) => {
@@ -456,13 +456,10 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
     } else {
         let _ = write!(detail, "; probe exited with {}: {cleaned}", output.status);
     }
-    let state = if matches!(
-        reason,
-        "project_unreadable" | "scratch_unwritable" | "writes_allowed"
-    ) {
-        SandboxState::PlanningBroken
-    } else {
+    let state = if reason == "namespaces_denied" {
         SandboxState::Unavailable
+    } else {
+        SandboxState::PlanningBroken
     };
 
     (

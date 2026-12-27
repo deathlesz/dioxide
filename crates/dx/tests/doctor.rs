@@ -1895,6 +1895,43 @@ fn planning_probe_failure_still_diagnoses_missing_worker_independently() {
 }
 
 #[test]
+fn generic_sandbox_probe_failure_still_checks_codemode() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    write_executable(
+        &dx.with_file_name("dx-codemode-worker"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    fake_bwrap(
+        &bin,
+        r#"for arg in "$@"; do
+  if [ "$arg" = "--disable-userns" ]; then
+    printf '\000\000\000\034%s' '{"type":"ready","version":2}'
+    printf '\000\000\000\052%s' '{"type":"finished","result":{"Ok":"Mg=="}}'
+    exec sleep 5
+  fi
+done
+printf 'unexpected planning probe failure\n' >&2
+exit 2"#,
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("fail"), "{sandbox}");
+    assert_eq!(sandbox["data"]["reason"], json!("probe_failed"));
+    assert_eq!(codemode["status"], json!("pass"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("ready"));
+}
+
+#[test]
 fn disabled_codemode_tool_is_skipped() {
     let fixture = DoctorFixture::new();
     let bin = fixture.home.path().join("fake-bin");
