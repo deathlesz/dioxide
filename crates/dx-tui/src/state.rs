@@ -211,43 +211,12 @@ fn question_entry(
 /// it becomes `Server · tool` with the server name title-cased. Everything else
 /// is a static label or the id itself, borrowed rather than allocated.
 pub fn friendly_tool_name(id: &str) -> Cow<'_, str> {
-    match id {
-        "edit_file" => Cow::Borrowed("Edit"),
-        "write_file" => Cow::Borrowed("Write"),
-        "read_file" => Cow::Borrowed("Read"),
-        "bash" => Cow::Borrowed("Bash"),
-        // The domain noun leads and the detail follows, the same convention
-        // `Read src/lib.rs` uses. These five carry no path or command, so the
-        // label is the whole header and has to say which call it is.
-        "process_output" => Cow::Borrowed("Process output"),
-        "process_status" => Cow::Borrowed("Process status"),
-        "process_list" => Cow::Borrowed("Process list"),
-        "process_wait" => Cow::Borrowed("Process wait"),
-        "process_stop" => Cow::Borrowed("Process stop"),
-        "ask_user_question" => Cow::Borrowed("Ask"),
-        "present_plan" => Cow::Borrowed("Plan"),
-        "skill" => Cow::Borrowed("Skill"),
-        "recall" => Cow::Borrowed("Recall"),
-        dx_core::tool_search::NAME => Cow::Borrowed("Search tools"),
-        dx_core::codemode::NAME => Cow::Borrowed("Run JavaScript"),
-        // The delegation, board, and task tools say what they act on in their
-        // title, so the label only has to say which call it is.
-        "spawn_agents" => Cow::Borrowed("Spawn agents"),
-        "agent_wait" => Cow::Borrowed("Wait for agents"),
-        "agent_status" => Cow::Borrowed("Agent status"),
-        "agent_steer" => Cow::Borrowed("Message agent"),
-        "agent_update" => Cow::Borrowed("Update agent"),
-        "agent_remove" => Cow::Borrowed("Remove agents"),
-        "board_post" => Cow::Borrowed("Post"),
-        "board_read" => Cow::Borrowed("Read board"),
-        "swarm_land" => Cow::Borrowed("Land"),
-        "task_create" => Cow::Borrowed("Create task"),
-        "task_update" => Cow::Borrowed("Update task"),
-        "task_list" => Cow::Borrowed("Tasks"),
-        other => match dx_core::mcp_name::split_model_name(other) {
-            Some((server, tool)) => Cow::Owned(format!("{} · {}", title_case(server), tool)),
-            None => Cow::Borrowed(other),
-        },
+    if let Some(meta) = dx_session::config::builtin_metadata(id) {
+        return Cow::Borrowed(meta.label);
+    }
+    match dx_core::mcp_name::split_model_name(id) {
+        Some((server, tool)) => Cow::Owned(format!("{} · {}", title_case(server), tool)),
+        None => Cow::Borrowed(id),
     }
 }
 

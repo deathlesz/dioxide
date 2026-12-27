@@ -21,17 +21,17 @@ Read `docs/architecture.md` and `docs/design.md` (D06, D08, D10, D13) first. Imp
 
 ## Registration and guidance
 
-1. **Static built-ins**: implement in `crates/dx-tools/src/<name>.rs`, export from `lib.rs`, add `register(...)` in `builtin_registry`, and add the name to `BUILTIN_TOOL_NAMES`.
-2. **Session/conditional tools**: register in `crates/dx-session/src/compose/tools.rs` (`ToolSet::new`, `ChildInputs::install`, or the appropriate ordered point). Registration order matters for snapshots and child inheritance.
-3. **Config validation**: add the name to `known_tool_names()` in `crates/dx-session/src/config.rs` so `[tools] disabled` accepts it. If it must never reach children, add it to `ALWAYS_EXCLUDED_CHILD_TOOLS` in `dx-core/src/subagent.rs`; otherwise verify role tool inheritance.
-4. **Prompt guidance**: add a `TOOL_GUIDANCE` row in `crates/dx-core/src/prompt.rs` for static/session tools. Tests in `dx-session/src/system_prompt.rs` enforce coverage and reject stale rows. Conditional tools use their offered guidance/description; MCP tools belong in the dynamic MCP block.
-5. **UI/commands**: tools generally need no TUI command; if a user-facing inspector is needed, update state/rendering and tests. Usage/status facts come from typed tool output/facts, not scraping rendered text.
+1. **Own the metadata** next to the implementation. Follow `ReadFileTool` in `crates/dx-tools/src/read.rs`: implement `BuiltinTool` with `const META: ToolMetadata`, return `Some(&Self::META)` from `Tool::metadata()`, and use `Self::META.name.to_owned()` in `spec()`. Keep `log_name: false` unless the fixed built-in identity is explicitly approved for logging. Never trust a provider name or arguments for this.
+2. **Register once for ordinary built-ins.** Declare/export the type in `crates/dx-tools/src/lib.rs` and add it to `builtins!` (unit type or `Type(resource)` for `Type::new(resource)`). This generates registration, names and static metadata. Do not edit generated inventories or add a string to config, prompt or TUI tables.
+3. **Session-owned constructors** stay in `crates/dx-session/src/compose/tools.rs` at the right phase for snapshots and child inheritance. Include `Type::META` in the session slice in `config::tool_metadata()` so disabled tools still validate and old journals render without constructing a tool. Check role permissions and `ALWAYS_EXCLUDED_CHILD_TOOLS` separately. Metadata never grants access.
+4. **Prompt**: set `guidance: Some((position, "short summary"))` with a unique position preserving existing order. Use `None` only for intentionally omitted summaries. Static and conditional guidance use registered tools and availability, not the full metadata inventory. Leave MCP names, schemas and rendering dynamic.
+5. **Presentation**: supply a short `label` and reuse a `ToolAction` for grouped calls; `None` keeps a separate card. Provide typed `ToolDisplayFacts` from the tool rather than parsing output in the TUI. Keep new journal fields optional, serde-defaulted and free of sensitive data. For running calls and old journals use structured arguments (see `attach_spawn_facts`); prefer producer facts when present. Only add specialized rendering where reusable components do not suffice. Unknown tools must still render generically.
 
 ## Tests
 
 - `crates/dx-tools/tests/tools.rs` (or module tests): arguments/errors, effects, limits, truncation, cancellation, plan denial.
 - `crates/dx-core/src/policy.rs` or `crates/dx-core/tests/agent.rs` for policy/availability/dispatch behavior.
-- `crates/dx-session/src/system_prompt.rs` guidance coverage; `crates/dx-session/src/runtime/tests.rs` and `crates/dx/tests/headless.rs` for registration, config disable, child inheritance, and end-to-end behavior.
+- `crates/dx-session/src/system_prompt.rs` metadata uniqueness and guidance coverage; test display for running, completed and restored calls in `crates/dx-tui/src/`; `crates/dx-session/src/runtime/tests.rs` and `crates/dx/tests/headless.rs` for registration, config disable, child inheritance, and end-to-end behavior.
 - Use loopback mocks and temp dirs; no live providers.
 
 ## Pitfalls

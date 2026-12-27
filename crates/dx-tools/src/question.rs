@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use dx_core::question::{Question, QuestionOption, QuestionOutcome, QuestionRequest};
+use dx_core::tool::{BuiltinTool, ToolMetadata};
 use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::json;
@@ -37,11 +38,25 @@ impl Default for AskUserQuestionTool {
     }
 }
 
+impl BuiltinTool for AskUserQuestionTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "ask_user_question",
+        label: "Ask",
+        action: None,
+        guidance: Some((190, "Ask the user questions")),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for AskUserQuestionTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "ask_user_question".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Ask the user one to four structured questions. Each question has two \
                           to four choices plus a free-form answer. Set multiSelect when several \
                           choices are valid, and preview for the markdown shown beside a \

@@ -5,6 +5,7 @@
 //! formats the hits, and keeps the answer inside the tool output budget. It
 //! never calls the provider, so a search costs exactly one tool round trip.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -152,11 +153,25 @@ struct RecallArgs {
     limit: Option<usize>,
 }
 
+impl BuiltinTool for RecallTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "recall",
+        label: "Recall",
+        action: Some(&ToolAction::Search),
+        guidance: Some((220, "Search earlier sessions")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for RecallTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "recall".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Search earlier dx sessions of this project for prompts and assistant \
                           replies that mention the query. Returns bounded excerpts with the session \
                           id, age, mode, title, and role. Tool calls and tool results are never \

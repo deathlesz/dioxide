@@ -10,6 +10,7 @@
 //! members it concerns, and the runtime reads them with
 //! [`dx_core::board::mentions`] when it journals the post.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -135,11 +136,28 @@ struct PostArgs {
     done: bool,
 }
 
+impl BuiltinTool for BoardPostTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "board_post",
+        label: "Post",
+        action: None,
+        guidance: Some((
+            160,
+            "Post a message every swarm member reads; write `@name` to wake that entity",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for BoardPostTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "board_post".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Post one message to the swarm board. Every member sees every post, so \
                           there are no private messages. Write `@name` in the text — a member, a \
                           group, `@all`, `@coordinator`, or `@user` — to notify and wake that \
@@ -264,11 +282,28 @@ struct ReadArgs {
     limit: Option<usize>,
 }
 
+impl BuiltinTool for BoardReadTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "board_read",
+        label: "Read board",
+        action: Some(&ToolAction::BoardRead),
+        guidance: Some((
+            170,
+            "Read the swarm board in full, optionally after a cursor or from one author",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for BoardReadTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "board_read".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Read the swarm board: the posts after a cursor, optionally only those \
                           from one author, newest last. A wake notice carries every unread post \
                           truncated at 8000 bytes; this shows the full text. Use `since` with the \

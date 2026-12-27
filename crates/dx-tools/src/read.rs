@@ -6,6 +6,7 @@
 //! bytes and returned as an image reference instead of text, because a
 //! chat-completions tool message cannot carry pixels.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -72,11 +73,25 @@ impl ReadFileTool {
     }
 }
 
+impl BuiltinTool for ReadFileTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "read_file",
+        label: "Read",
+        action: Some(&ToolAction::Read),
+        guidance: Some((10, "Read a text file")),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for ReadFileTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "read_file".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Read a bounded range of a UTF-8 text file. Lines are 1-based and the \
                           range is inclusive. For a file that is one long line, pass byte_offset \
                           (zero-based) instead; the response reports the next offset when \

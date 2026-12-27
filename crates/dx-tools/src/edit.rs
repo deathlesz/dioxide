@@ -1,3 +1,4 @@
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -38,11 +39,25 @@ struct Replacement {
 #[derive(Debug, Default)]
 pub struct EditFileTool;
 
+impl BuiltinTool for EditFileTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "edit_file",
+        label: "Edit",
+        action: Some(&ToolAction::Edit),
+        guidance: Some((30, "Exact-text edit")),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for EditFileTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "edit_file".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Make one or more exact-text replacements in one file in a single \
                           atomic write. Every edit is matched against the original text; each \
                           old_text must match exactly once unless its own replace_all is set. \

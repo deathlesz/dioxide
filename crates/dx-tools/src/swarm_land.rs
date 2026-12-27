@@ -11,6 +11,7 @@
 //! branch, so plan mode refuses it like any other write. A plan-mode member
 //! never has files to land anyway.
 
+use dx_core::tool::{BuiltinTool, ToolMetadata};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -104,11 +105,29 @@ struct LandArgs {
     report: Option<String>,
 }
 
+impl BuiltinTool for SwarmLandTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "swarm_land",
+        label: "Land",
+        action: None,
+        guidance: Some((
+            180,
+            "Land your worktree's finished work on the swarm integration branch; its `report` carries \
+         what the coordinator must know, so no separate post is needed",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for SwarmLandTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "swarm_land".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Land the work in your own worktree on the swarm's integration branch. \
                           Everything you changed is committed as `@you: summary`, untracked files \
                           included, so delete build artifacts (`__pycache__`, `target/`) or \

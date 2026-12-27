@@ -16,79 +16,20 @@ use crate::tool::{Availability, ToolRegistry};
 pub const BASE_PREAMBLE: &str =
     "You are a coding assistant running inside dx, a coding agent harness.";
 
-/// One summary line per tool the prompt can describe.
-///
-/// The `<tools>` block is rendered from this table and the live registry, so a
-/// withheld tool disappears from the prompt with the registry entry that
-/// offered it instead of being advertised and then failing at dispatch. The
-/// full schemas travel in the request's tool list; these lines are a compact
-/// index, not a second copy of the tool documentation.
-pub const TOOL_GUIDANCE: &[(&str, &str)] = &[
-    ("read_file", "Read a text file"),
-    ("write_file", "Create or rewrite a file"),
-    ("edit_file", "Exact-text edit"),
-    (
-        crate::codemode::NAME,
-        "Compose any available tool in one bounded JavaScript worker",
-    ),
-    ("bash", "Run bash; give background=true jobs a name"),
-    (
-        "process_output",
-        "Read a managed process's output so far without stopping it",
-    ),
-    ("process_status", "Check a managed process"),
-    ("process_list", "List background processes"),
-    (
-        "process_wait",
-        "Wait for a managed background process to exit, or a bounded timeout; call it when the \
-         next step needs the result, because that exit is not announced again",
-    ),
-    (
-        "process_stop",
-        "Stop a managed background process when its work is no longer needed",
-    ),
-    (
-        "agent_steer",
-        "Wake a sleeping or paused member with a message, or pass it to a working one",
-    ),
-    (
-        "agent_remove",
-        "Remove members permanently; keep their worktrees and branches",
-    ),
-    (
-        "agent_update",
-        "Change an idle member's model or reasoning level from its next turn",
-    ),
-    (
-        "agent_wait",
-        "Wait until the named members report, then return their reports",
-    ),
-    (
-        "agent_status",
-        "Report what members are doing without waiting",
-    ),
-    (
-        "board_post",
-        "Post a message every swarm member reads; write `@name` to wake that entity",
-    ),
-    (
-        "board_read",
-        "Read the swarm board in full, optionally after a cursor or from one author",
-    ),
-    (
-        "swarm_land",
-        "Land your worktree's finished work on the swarm integration branch; its `report` carries \
-         what the coordinator must know, so no separate post is needed",
-    ),
-    ("ask_user_question", "Ask the user questions"),
-    ("present_plan", "Present a plan in plan mode"),
-    ("skill", "Load an installed skill"),
-    ("recall", "Search earlier sessions"),
-    (
-        crate::tool_search::NAME,
-        "Find MCP tools by keyword or exact name and load their schemas for the next request",
-    ),
-];
+fn guidance(tools: &ToolRegistry) -> Vec<(&'static str, &'static str)> {
+    let mut rows = tools
+        .iter()
+        .filter_map(|(_, tool)| {
+            let meta = tool.metadata()?;
+            let (position, summary) = meta.guidance?;
+            Some((position, meta.name, summary))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|row| row.0);
+    rows.into_iter()
+        .map(|(_, name, summary)| (name, summary))
+        .collect()
+}
 
 pub const BASE_RULES: &str = "<rules>
 - Edit by intent: read_file to inspect file contents; edit_file for one or more exact-text \
@@ -235,7 +176,7 @@ fn base_prompt(tools: &ToolRegistry) -> String {
 fn push_tools_section(prompt: &mut String, tools: &ToolRegistry) {
     prompt.push_str("<tools>");
 
-    for (name, summary) in TOOL_GUIDANCE {
+    for (name, summary) in guidance(tools) {
         if is_static(tools, name) {
             prompt.push_str("\n- ");
             prompt.push_str(name);
@@ -286,15 +227,11 @@ fn is_static(tools: &ToolRegistry, name: &str) -> bool {
 }
 
 /// The guidance line for each conditional tool in `tools`, keyed by name.
-///
-/// [`TOOL_GUIDANCE`] is the one place a builtin's summary lives, so the agent
-/// loop reads the same words here for the per-request section that the static
-/// section uses for a static tool.
 pub fn conditional_guidance(tools: &ToolRegistry) -> BTreeMap<String, String> {
     let caller = AgentId::root();
     let mut guidance = BTreeMap::new();
 
-    for (name, summary) in TOOL_GUIDANCE {
+    for (name, summary) in self::guidance(tools) {
         let Some(tool) = tools.get(name) else {
             continue;
         };
@@ -303,7 +240,7 @@ pub fn conditional_guidance(tools: &ToolRegistry) -> BTreeMap<String, String> {
             continue;
         }
 
-        guidance.insert((*name).to_owned(), (*summary).to_owned());
+        guidance.insert(name.to_owned(), summary.to_owned());
     }
 
     guidance

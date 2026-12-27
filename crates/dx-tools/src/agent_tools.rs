@@ -10,6 +10,7 @@
 //! which the composition root implements because it owns the provider, the tool
 //! registry, and the sandbox.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -336,11 +337,94 @@ impl SpawnAgentsTool {
     }
 }
 
+/// The attempted agent count and explicit member names from a spawn batch's
+/// structured arguments.
+pub fn spawn_agents_details(arguments: Option<&serde_json::Value>) -> (usize, Vec<String>) {
+    let Some(arguments) = arguments else {
+        return (0, Vec::new());
+    };
+    let Some(agents) = arguments
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return (0, Vec::new());
+    };
+
+    let mut total = 0u64;
+    let mut names = Vec::new();
+
+    for agent in agents {
+        let count = agent
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(1);
+
+        total = total.saturating_add(count);
+
+        if count == 1
+            && let Some(name) = agent
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+        {
+            names.push(name.to_owned());
+        }
+    }
+
+    (usize::try_from(total).unwrap_or(usize::MAX), names)
+}
+
+/// Attach the attempted agent count of a spawn batch to its display facts.
+///
+/// Producer facts stay authoritative; legacy rows without them fill what the
+/// structured arguments still carry.
+pub fn attach_spawn_facts(
+    tool: &str,
+    arguments: Option<&serde_json::Value>,
+    facts: Option<ToolDisplayFacts>,
+) -> Option<ToolDisplayFacts> {
+    if tool != SpawnAgentsTool::META.name {
+        return facts;
+    }
+
+    let (count, names) = spawn_agents_details(arguments);
+
+    if count == 0 && names.is_empty() {
+        return facts;
+    }
+
+    let mut facts = facts.unwrap_or_default();
+
+    if facts.agents.is_none() && count > 0 {
+        facts.agents = Some(u32::try_from(count).unwrap_or(u32::MAX));
+    }
+
+    if facts.agent_names.is_empty() {
+        facts.agent_names = names.into_boxed_slice();
+    }
+
+    Some(facts)
+}
+
+impl BuiltinTool for SpawnAgentsTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "spawn_agents",
+        label: "Spawn agents",
+        action: Some(&ToolAction::Spawn),
+        guidance: None,
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for SpawnAgentsTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "spawn_agents".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Start one or more child agents to work in parallel. This returns \
                           immediately with their ids; it does not wait for them. Each child has its \
                           own context, so verbose work it does never enters your conversation. A \
@@ -995,11 +1079,28 @@ impl Drop for RootWaiting {
     }
 }
 
+impl BuiltinTool for AgentWaitTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "agent_wait",
+        label: "Wait for agents",
+        action: Some(&ToolAction::AgentWait),
+        guidance: Some((
+            140,
+            "Wait until the named members report, then return their reports",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for AgentWaitTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "agent_wait".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Wait until a member you name reports, then return its report. Use it \
                           when your next step depends on what that member produced. The wait ends \
                           with the first report, not the last: members that are still working are \
@@ -1243,11 +1344,25 @@ impl AgentStatusTool {
     }
 }
 
+impl BuiltinTool for AgentStatusTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "agent_status",
+        label: "Agent status",
+        action: Some(&ToolAction::AgentStatus),
+        guidance: Some((150, "Report what members are doing without waiting")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for AgentStatusTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "agent_status".to_owned(),
+            name: Self::META.name.to_owned(),
             description:
                 "Report what child agents are doing without waiting: state, role, elapsed \
                           time, steps taken, and worktree. Finished agents keep their last report, \
@@ -1369,11 +1484,28 @@ impl AgentSteerTool {
     }
 }
 
+impl BuiltinTool for AgentSteerTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "agent_steer",
+        label: "Message agent",
+        action: None,
+        guidance: Some((
+            110,
+            "Wake a sleeping or paused member with a message, or pass it to a working one",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for AgentSteerTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "agent_steer".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Wake a sleeping or paused member with a message and return \
                           immediately. A working member is handed the message in its running turn \
                           at its next step boundary. The member keeps its conversation; a removed \
@@ -1481,11 +1613,28 @@ impl AgentRemoveTool {
     }
 }
 
+impl BuiltinTool for AgentRemoveTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "agent_remove",
+        label: "Remove agents",
+        action: Some(&ToolAction::AgentRemove),
+        guidance: Some((
+            120,
+            "Remove members permanently; keep their worktrees and branches",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for AgentRemoveTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "agent_remove".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Remove members permanently. A turn in flight is cancelled and its \
                           outcome is never replayed; the member's transcript, worktree, and branch \
                           stay on disk. Each entry may be an id, a name, or a group."
@@ -1592,11 +1741,28 @@ impl AgentUpdateTool {
     }
 }
 
+impl BuiltinTool for AgentUpdateTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "agent_update",
+        label: "Update agent",
+        action: Some(&ToolAction::AgentUpdate),
+        guidance: Some((
+            130,
+            "Change an idle member's model or reasoning level from its next turn",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for AgentUpdateTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "agent_update".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Change the model or reasoning level an idle member uses from its next \
                           turn. The member keeps its conversation. A model pin is validated like a \
                           spawn pin: the route must be authenticated, and an unsupported reasoning \

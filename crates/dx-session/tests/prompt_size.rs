@@ -82,6 +82,10 @@ impl StubTool {
 
 #[async_trait]
 impl Tool for StubTool {
+    fn metadata(&self) -> Option<&'static dx_core::tool::ToolMetadata> {
+        dx_session::config::builtin_metadata(&self.spec.name)
+    }
+
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
     }

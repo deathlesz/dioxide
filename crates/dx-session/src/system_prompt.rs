@@ -65,7 +65,7 @@ mod tests {
     use crate::compose::tests::settings;
     use crate::config::SkillSource;
     use crate::skills::{DiscoveredSkill, test_catalog};
-    use dx_core::prompt::{BASE_PREAMBLE, BASE_RULES, TOOL_GUIDANCE};
+    use dx_core::prompt::{BASE_PREAMBLE, BASE_RULES};
     use dx_core::tool::Availability;
 
     fn registry() -> ToolRegistry {
@@ -154,43 +154,23 @@ mod tests {
     }
 
     #[test]
-    fn the_guidance_table_covers_every_tool_the_registry_can_offer() {
-        for name in dx_tools::BUILTIN_TOOL_NAMES {
-            assert!(
-                TOOL_GUIDANCE.iter().any(|(tool, _)| tool == name),
-                "the prompt has no guidance for {name}"
-            );
+    fn builtins_have_unique_names_and_ordered_guidance() {
+        let mut names = std::collections::HashSet::new();
+        let mut positions = std::collections::HashSet::new();
+        for meta in crate::config::tool_metadata() {
+            assert!(names.insert(meta.name), "duplicate {}", meta.name);
+            if let Some((position, summary)) = meta.guidance {
+                assert!(positions.insert(position));
+                assert!(!summary.is_empty());
+            }
+            assert!(!dx_mcp::is_mcp_name(meta.name));
         }
-
-        // Tools that exist only in a session with children are described
-        // like any other builtin, but they are not part of the static
-        // `BUILTIN_TOOL_NAMES` registry.
-        const SESSION_ONLY: [&str; 9] = [
-            "recall",
-            "agent_steer",
-            "agent_remove",
-            "agent_update",
-            "agent_wait",
-            "agent_status",
-            "board_post",
-            "board_read",
-            "swarm_land",
-        ];
-
-        for (name, _) in TOOL_GUIDANCE {
-            assert!(
-                dx_tools::BUILTIN_TOOL_NAMES.contains(name) || SESSION_ONLY.contains(name),
-                "stale guidance for {name}"
-            );
-        }
-
-        // MCP tools are discovered at runtime, so they are described in the
-        // dynamic `<mcp>` block instead of the static table.
-        for name in registry().names() {
-            assert!(
-                !dx_mcp::is_mcp_name(name) || !TOOL_GUIDANCE.iter().any(|(tool, _)| *tool == name),
-                "an MCP tool must not be in the static table: {name}"
-            );
+        let tools = registry();
+        for &name in dx_tools::BUILTIN_TOOL_NAMES {
+            let tool = tools.get(name).expect("registered builtin");
+            let meta = tool.metadata().unwrap();
+            assert_eq!(meta.name, name);
+            assert!(meta.guidance.is_some());
         }
     }
 
@@ -199,6 +179,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl dx_core::tool::Tool for OfferedConditional {
+        fn metadata(&self) -> Option<&'static dx_core::tool::ToolMetadata> {
+            crate::config::builtin_metadata("process_wait")
+        }
+
         fn spec(&self) -> dx_core::tool::ToolSpec {
             dx_core::tool::ToolSpec {
                 name: "process_wait".to_owned(),

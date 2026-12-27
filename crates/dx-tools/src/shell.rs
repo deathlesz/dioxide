@@ -1,3 +1,4 @@
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -51,11 +52,25 @@ impl BashTool {
     }
 }
 
+impl BuiltinTool for BashTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "bash",
+        label: "Bash",
+        action: Some(&ToolAction::Command),
+        guidance: Some((50, "Run bash; give background=true jobs a name")),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for BashTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "bash".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Run a Bash command in a fresh process. Output is bounded and \
                           truncation is reported. For a command that may run long, set \
                           background=true: dx manages it, this call returns a process id \

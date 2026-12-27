@@ -117,75 +117,20 @@ impl CallKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GroupKey(pub(crate) CallKey);
 
-/// What one call did, as the group summary describes it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ActionKind {
-    Command,
-    Search,
-    Read,
-    Edit,
-    Write,
-    Script,
-    Mcp,
-    Spawn,
-    TaskCreate,
-    TaskUpdate,
-    TaskList,
-    BoardRead,
-    Skill,
-    ProcessOutput,
-    ProcessStatus,
-    ProcessList,
-    ProcessWait,
-    ProcessStop,
-    AgentWait,
-    AgentStatus,
-    AgentUpdate,
-    AgentRemove,
-    Unknown(String),
-}
+pub(crate) use dx_core::tool::ToolAction as ActionKind;
 
-/// Whether one tool name belongs in a group at all.
-///
-/// Explicit user skill invocations are user rows, not model tool calls;
-/// delivery cards (`agent_steer`, `board_post`, `swarm_land`), plans and
-/// questions keep their own cards. Everything else, including model-invoked
-/// skills, groups.
 pub(crate) fn tool_is_groupable(name: &str) -> bool {
-    !matches!(
-        name,
-        "agent_steer" | "board_post" | "swarm_land" | "ask_user_question" | "present_plan"
-    )
+    dx_session::config::builtin_metadata(name).is_none_or(|meta| meta.action.is_some())
 }
 
-/// Classify one call from its tool name only.
-///
-/// Shell calls stay commands even when their command line runs `rg`, `grep`
-/// or `find`; only a dedicated search tool enters the search action.
 pub(crate) fn action_kind(tool: &str) -> ActionKind {
+    if let Some(action) = dx_session::config::builtin_metadata(tool).and_then(|meta| meta.action) {
+        return action.clone();
+    }
     match tool {
-        "bash" => ActionKind::Command,
-        "read_file" => ActionKind::Read,
-        "edit_file" => ActionKind::Edit,
-        "write_file" => ActionKind::Write,
-        dx_core::codemode::NAME => ActionKind::Script,
-        "spawn_agents" => ActionKind::Spawn,
-        "task_create" => ActionKind::TaskCreate,
-        "task_update" => ActionKind::TaskUpdate,
-        "task_list" => ActionKind::TaskList,
-        "board_read" => ActionKind::BoardRead,
-        "skill" => ActionKind::Skill,
-        "process_output" => ActionKind::ProcessOutput,
-        "process_status" => ActionKind::ProcessStatus,
-        "process_list" => ActionKind::ProcessList,
-        "process_wait" => ActionKind::ProcessWait,
-        "process_stop" => ActionKind::ProcessStop,
-        "agent_wait" => ActionKind::AgentWait,
-        "agent_status" => ActionKind::AgentStatus,
-        "agent_update" => ActionKind::AgentUpdate,
-        "agent_remove" => ActionKind::AgentRemove,
-        "tool_search" | "recall" | "search" | "search_files" | "file_search" | "code_search"
-        | "grep_search" => ActionKind::Search,
+        "search" | "search_files" | "file_search" | "code_search" | "grep_search" => {
+            ActionKind::Search
+        }
         other if dx_core::mcp_name::split_model_name(other).is_some() => ActionKind::Mcp,
         other => ActionKind::Unknown(other.to_owned()),
     }
@@ -225,42 +170,7 @@ pub(crate) fn spawn_agents_count(arguments: Option<&serde_json::Value>) -> usize
     if count > 0 { count } else { 1 }
 }
 
-/// The attempted agent count and explicit member names from a spawn batch's
-/// structured arguments.
-pub(crate) fn spawn_agents_details(arguments: Option<&serde_json::Value>) -> (usize, Vec<String>) {
-    let Some(arguments) = arguments else {
-        return (0, Vec::new());
-    };
-    let Some(agents) = arguments
-        .get("agents")
-        .and_then(serde_json::Value::as_array)
-    else {
-        return (0, Vec::new());
-    };
-
-    let mut total = 0u64;
-    let mut names = Vec::new();
-
-    for agent in agents {
-        let count = agent
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1);
-
-        total = total.saturating_add(count);
-
-        if count == 1
-            && let Some(name) = agent
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .filter(|name| !name.is_empty())
-        {
-            names.push(name.to_owned());
-        }
-    }
-
-    (usize::try_from(total).unwrap_or(usize::MAX), names)
-}
+pub(crate) use dx_session::{attach_spawn_facts, spawn_agents_details};
 
 /// The description of a dedicated search action, when the call carries one.
 pub(crate) fn search_detail(arguments: Option<&serde_json::Value>, title: &str) -> Option<String> {
@@ -306,38 +216,6 @@ pub(crate) fn retained_title(tool: &str, title: &str, arguments: &serde_json::Va
     } else {
         title.to_owned()
     }
-}
-
-/// Attach the attempted agent count of a spawn batch to its display facts.
-///
-/// Producer facts stay authoritative; legacy rows without them fill what the
-/// structured arguments still carry.
-pub(crate) fn attach_spawn_facts(
-    tool: &str,
-    arguments: Option<&serde_json::Value>,
-    facts: Option<dx_core::tool::ToolDisplayFacts>,
-) -> Option<dx_core::tool::ToolDisplayFacts> {
-    if !matches!(action_kind(tool), ActionKind::Spawn) {
-        return facts;
-    }
-
-    let (count, names) = spawn_agents_details(arguments);
-
-    if count == 0 && names.is_empty() {
-        return facts;
-    }
-
-    let mut facts = facts.unwrap_or_default();
-
-    if facts.agents.is_none() && count > 0 {
-        facts.agents = Some(u32::try_from(count).unwrap_or(u32::MAX));
-    }
-
-    if facts.agent_names.is_empty() {
-        facts.agent_names = names.into_boxed_slice();
-    }
-
-    Some(facts)
 }
 
 /// The MCP output detail for one call, using the shared name splitter.

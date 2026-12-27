@@ -2025,18 +2025,21 @@ impl Agent {
             }
 
             // Registry entries can come from external servers.
-            let name = match call.name.as_str() {
-                name @ ("bash"
-                | "read_file"
-                | "write_file"
-                | "edit_file"
-                | "spawn_agents"
-                | "ask_user_question"
-                | crate::codemode::NAME
-                | tool_search::NAME) => name,
-                name if crate::mcp_name::is_mcp_name(name) => "mcp",
-                _ => "other",
-            };
+            let name = self
+                .tools
+                .get(&call.name)
+                .and_then(|tool| tool.metadata())
+                .filter(|meta| meta.log_name)
+                .map_or_else(
+                    || {
+                        if crate::mcp_name::is_mcp_name(&call.name) {
+                            "mcp"
+                        } else {
+                            "other"
+                        }
+                    },
+                    |meta| meta.name,
+                );
             let started = Instant::now();
             let started_wall = unix_seconds();
             tracing::debug!(index, tool = name, "tool dispatch started");

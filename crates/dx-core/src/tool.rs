@@ -750,8 +750,55 @@ pub enum Availability {
     Unavailable(String),
 }
 
+/// What one call did, as the group summary describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ToolAction {
+    Command,
+    Search,
+    Read,
+    Edit,
+    Write,
+    Script,
+    Mcp,
+    Spawn,
+    TaskCreate,
+    TaskUpdate,
+    TaskList,
+    BoardRead,
+    Skill,
+    ProcessOutput,
+    ProcessStatus,
+    ProcessList,
+    ProcessWait,
+    ProcessStop,
+    AgentWait,
+    AgentStatus,
+    AgentUpdate,
+    AgentRemove,
+    Unknown(String),
+}
+
+/// Static presentation data. Authorization and availability stay on the tool.
+#[derive(Debug)]
+pub struct ToolMetadata {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub action: Option<&'static ToolAction>,
+    /// Stable prompt position and compact summary, if advertised.
+    pub guidance: Option<(u16, &'static str)>,
+    pub log_name: bool,
+}
+
+pub trait BuiltinTool: Tool {
+    const META: ToolMetadata;
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        None
+    }
+
     fn spec(&self) -> ToolSpec;
 
     fn effect(&self) -> ToolEffect {

@@ -46,6 +46,7 @@ pub use codemode::{
     worker_status as codemode_worker_status,
 };
 pub use compose::sandbox_available;
+pub use dx_tools::agent_tools::{attach_spawn_facts, spawn_agents_details};
 pub use last_model::remembered_model;
 pub use listing::{SessionRow, session_rows};
 pub use manage::{

@@ -34,25 +34,33 @@ pub const DEFAULT_SWARM_BUDGET_USD: &str = "5";
 /// them is off, so one configuration file works whether or not `[agents]` is
 /// enabled.
 pub fn known_tool_names() -> Vec<&'static str> {
-    let mut names = dx_tools::BUILTIN_TOOL_NAMES.to_vec();
+    tool_metadata().map(|meta| meta.name).collect()
+}
 
-    names.extend([
-        "recall",
-        "task_create",
-        "task_update",
-        "task_list",
-        "spawn_agents",
-        "agent_wait",
-        "agent_status",
-        "agent_steer",
-        "agent_remove",
-        "agent_update",
-        "board_post",
-        "board_read",
-        "swarm_land",
-    ]);
+/// Includes disabled and conditional built-ins for configuration and journal replay.
+pub fn tool_metadata() -> impl Iterator<Item = &'static dx_core::tool::ToolMetadata> {
+    use dx_core::tool::{BuiltinTool, ToolMetadata};
+    use dx_tools::{agent_tools, task_tools};
+    const SESSION: &[ToolMetadata] = &[
+        dx_tools::RecallTool::META,
+        task_tools::TaskCreateTool::META,
+        task_tools::TaskUpdateTool::META,
+        task_tools::TaskListTool::META,
+        agent_tools::SpawnAgentsTool::META,
+        agent_tools::AgentWaitTool::META,
+        agent_tools::AgentStatusTool::META,
+        agent_tools::AgentSteerTool::META,
+        agent_tools::AgentRemoveTool::META,
+        agent_tools::AgentUpdateTool::META,
+        dx_tools::BoardPostTool::META,
+        dx_tools::BoardReadTool::META,
+        dx_tools::SwarmLandTool::META,
+    ];
+    dx_tools::BUILTIN_METADATA.iter().chain(SESSION)
+}
 
-    names
+pub fn builtin_metadata(name: &str) -> Option<&'static dx_core::tool::ToolMetadata> {
+    tool_metadata().find(|meta| meta.name == name)
 }
 
 /// Default idle interval between session-warming requests.

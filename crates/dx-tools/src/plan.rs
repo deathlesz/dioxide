@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use dx_core::tool::{BuiltinTool, ToolMetadata};
 use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolSpec};
 use serde::Deserialize;
 use serde_json::json;
@@ -17,11 +18,25 @@ impl Default for PresentPlanTool {
     }
 }
 
+impl BuiltinTool for PresentPlanTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "present_plan",
+        label: "Plan",
+        action: None,
+        guidance: Some((200, "Present a plan in plan mode")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for PresentPlanTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "present_plan".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Present a complete implementation plan to the user and return control. \
                           This does not switch to coding mode; the user decides whether to leave \
                           plan mode."

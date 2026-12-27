@@ -1,6 +1,7 @@
 //! Provider-neutral discovery of deferred schemas. Search sees metadata only;
 //! registration and the dispatch gate remain the sources of tool authority.
 
+use crate::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::collections::{BTreeSet, VecDeque};
 
 use async_trait::async_trait;
@@ -219,11 +220,28 @@ struct Arguments {
     query: String,
 }
 
+impl BuiltinTool for ToolSearch {
+    const META: ToolMetadata = ToolMetadata {
+        name: NAME,
+        label: "Search tools",
+        action: Some(&ToolAction::Search),
+        guidance: Some((
+            230,
+            "Find MCP tools by keyword or exact name and load their schemas for the next request",
+        )),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for ToolSearch {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: NAME.to_owned(),
+            name: Self::META.name.to_owned(),
             description: GUIDANCE.to_owned(),
             parameters: json!({
                 "type": "object",

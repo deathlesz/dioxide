@@ -51,50 +51,46 @@ pub use skill::{NoSkills, SkillDocument, SkillLibrary, SkillLoadSource, SkillSum
 pub use swarm_land::{SwarmLandTool, SwarmLanding};
 pub use write::WriteFileTool;
 
-/// Create the built-in tool set backed by one process manager, the discovered
-/// skill library, and session-owned image storage.
-pub fn builtin_registry(
-    processes: Arc<ProcessManager>,
-    skills: Arc<dyn SkillLibrary>,
-    attachments: Arc<dyn AttachmentStore>,
-) -> ToolRegistry {
-    let mut registry = ToolRegistry::new();
+use dx_core::{
+    codemode::Codemode,
+    tool::{BuiltinTool, ToolMetadata},
+    tool_search::ToolSearch,
+};
 
-    registry.register(ReadFileTool::new(attachments));
-    registry.register(WriteFileTool);
-    registry.register(EditFileTool);
-    registry.register(AskUserQuestionTool);
-    registry.register(PresentPlanTool);
-    registry.register(SkillTool::new(skills));
-    registry.register(dx_core::tool_search::ToolSearch);
-    registry.register(dx_core::codemode::Codemode);
-    registry.register(BashTool::new(Arc::clone(&processes)));
-    registry.register(ProcessOutputTool::new(Arc::clone(&processes)));
-    registry.register(ProcessStatusTool::new(Arc::clone(&processes)));
-    registry.register(ProcessListTool::new(Arc::clone(&processes)));
-    registry.register(ProcessWaitTool::new(Arc::clone(&processes)));
-    registry.register(ProcessStopTool::new(processes));
+macro_rules! builtins {
+    (($processes:ident, $skills:ident, $attachments:ident) => [$($tool:ident $(($arg:expr))?),+ $(,)?]) => {
+        pub const BUILTIN_TOOL_NAMES: &[&str] = &[$($tool::META.name),+];
+        pub const BUILTIN_METADATA: &[ToolMetadata] = &[$($tool::META),+];
 
-    registry
+        /// Create the built-in tool set backed by the session's resources.
+        pub fn builtin_registry(
+            $processes: Arc<ProcessManager>,
+            $skills: Arc<dyn SkillLibrary>,
+            $attachments: Arc<dyn AttachmentStore>,
+        ) -> ToolRegistry {
+            let mut registry = ToolRegistry::new();
+            $(registry.register($tool $(::new($arg))?);)+
+            registry
+        }
+    };
 }
 
-/// Names of the tools this crate provides, in registration order.
-pub const BUILTIN_TOOL_NAMES: &[&str] = &[
-    "read_file",
-    "write_file",
-    "edit_file",
-    "ask_user_question",
-    "present_plan",
-    "skill",
-    dx_core::tool_search::NAME,
-    dx_core::codemode::NAME,
-    "bash",
-    "process_output",
-    "process_status",
-    "process_list",
-    "process_wait",
-    "process_stop",
-];
+builtins!((processes, skills, attachments) => [
+    ReadFileTool(attachments),
+    WriteFileTool,
+    EditFileTool,
+    AskUserQuestionTool,
+    PresentPlanTool,
+    SkillTool(skills),
+    ToolSearch,
+    Codemode,
+    BashTool(Arc::clone(&processes)),
+    ProcessOutputTool(Arc::clone(&processes)),
+    ProcessStatusTool(Arc::clone(&processes)),
+    ProcessListTool(Arc::clone(&processes)),
+    ProcessWaitTool(Arc::clone(&processes)),
+    ProcessStopTool(processes),
+]);
 
 #[cfg(test)]
 mod tests {

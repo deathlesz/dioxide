@@ -4,6 +4,7 @@
 //! supporting files. Nothing in a skill repository is executed here, and a
 //! skill cannot widen the policy of the current mode.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -109,11 +110,25 @@ struct SkillArgs {
     name: String,
 }
 
+impl BuiltinTool for SkillTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "skill",
+        label: "Skill",
+        action: Some(&ToolAction::Skill),
+        guidance: Some((210, "Load an installed skill")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for SkillTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "skill".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Load an installed skill's instructions by name. The <skills> section \
                           of the system prompt lists the available names; when that section is \
                           absent, no skills are installed."

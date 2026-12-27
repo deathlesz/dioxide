@@ -1,3 +1,4 @@
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -21,11 +22,25 @@ struct WriteArgs {
 #[derive(Debug, Default)]
 pub struct WriteFileTool;
 
+impl BuiltinTool for WriteFileTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "write_file",
+        label: "Write",
+        action: Some(&ToolAction::Write),
+        guidance: Some((20, "Create or rewrite a file")),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for WriteFileTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "write_file".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Create a file or deliberately replace its entire contents. Use \
                           edit_file for small changes to an existing file."
                 .to_owned(),

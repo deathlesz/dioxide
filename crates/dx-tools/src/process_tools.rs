@@ -1,5 +1,6 @@
 //! Tools for inspecting, waiting for, and stopping managed background processes.
 
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,11 +98,28 @@ impl ProcessOutputTool {
     }
 }
 
+impl BuiltinTool for ProcessOutputTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "process_output",
+        label: "Process output",
+        action: Some(&ToolAction::ProcessOutput),
+        guidance: Some((
+            60,
+            "Read a managed process's output so far without stopping it",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for ProcessOutputTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "process_output".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Show the output collected so far for a managed background process."
                 .to_owned(),
             parameters: json!({
@@ -196,11 +214,25 @@ impl ProcessStatusTool {
     }
 }
 
+impl BuiltinTool for ProcessStatusTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "process_status",
+        label: "Process status",
+        action: Some(&ToolAction::ProcessStatus),
+        guidance: Some((70, "Check a managed process")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for ProcessStatusTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "process_status".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Report whether a managed background process is still running and its \
                           exit code or signal."
                 .to_owned(),
@@ -257,11 +289,25 @@ impl ProcessListTool {
     }
 }
 
+impl BuiltinTool for ProcessListTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "process_list",
+        label: "Process list",
+        action: Some(&ToolAction::ProcessList),
+        guidance: Some((80, "List background processes")),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for ProcessListTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "process_list".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "List every background process managed by this dx instance.".to_owned(),
             parameters: json!({
                 "type": "object",
@@ -325,11 +371,29 @@ impl ProcessWaitTool {
     }
 }
 
+impl BuiltinTool for ProcessWaitTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "process_wait",
+        label: "Process wait",
+        action: Some(&ToolAction::ProcessWait),
+        guidance: Some((
+            90,
+            "Wait for a managed background process to exit, or a bounded timeout; call it when the \
+         next step needs the result, because that exit is not announced again",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for ProcessWaitTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "process_wait".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Wait for a managed background process to exit, or for a timeout. \
                           timeout_s is in seconds: 120 by default, 0 waits with no deadline, and \
                           one day is the maximum. An exit read here is not announced again; the \
@@ -452,11 +516,28 @@ impl ProcessStopTool {
     }
 }
 
+impl BuiltinTool for ProcessStopTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "process_stop",
+        label: "Process stop",
+        action: Some(&ToolAction::ProcessStop),
+        guidance: Some((
+            100,
+            "Stop a managed background process when its work is no longer needed",
+        )),
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for ProcessStopTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "process_stop".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Terminate a managed background process group, escalating to SIGKILL if \
                           it does not stop. A descendant that called setsid is outside the group \
                           and may survive."

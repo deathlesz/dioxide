@@ -7,6 +7,7 @@
 use async_trait::async_trait;
 use dx_core::event::AgentEvent;
 use dx_core::task::{TaskError, TaskGraph, TaskId, TaskState};
+use dx_core::tool::{BuiltinTool, ToolAction, ToolMetadata};
 use dx_core::tool::{Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolSpec};
 use serde::Deserialize;
 use serde_json::json;
@@ -315,11 +316,25 @@ impl TaskCreateTool {
     }
 }
 
+impl BuiltinTool for TaskCreateTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "task_create",
+        label: "Create task",
+        action: Some(&ToolAction::TaskCreate),
+        guidance: None,
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for TaskCreateTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "task_create".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Add an item to your own todo list for this session. Use it to plan \
                           work you will do across several steps. Tasks are independent of child \
                           agents: starting an agent creates no task, and a task names no agent. \
@@ -400,11 +415,25 @@ impl TaskUpdateTool {
     }
 }
 
+impl BuiltinTool for TaskUpdateTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "task_update",
+        label: "Update task",
+        action: Some(&ToolAction::TaskUpdate),
+        guidance: None,
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for TaskUpdateTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "task_update".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Change a task's state or dependencies. Mark your own work in_progress \
                           when you start it and completed only when it is actually done; a task \
                           that is not completed keeps its dependents blocked."
@@ -521,11 +550,25 @@ impl TaskListTool {
     }
 }
 
+impl BuiltinTool for TaskListTool {
+    const META: ToolMetadata = ToolMetadata {
+        name: "task_list",
+        label: "Tasks",
+        action: Some(&ToolAction::TaskList),
+        guidance: None,
+        log_name: false,
+    };
+}
+
 #[async_trait]
 impl Tool for TaskListTool {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "task_list".to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Show your todo list for this session with each task's state and whether \
                           it is blocked by an incomplete dependency."
                 .to_owned(),

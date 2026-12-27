@@ -10,6 +10,7 @@ use crate::tool::{
     Availability, Tool, ToolCall, ToolContext, ToolEffect, ToolError, ToolOutput, ToolResult,
     ToolSpec, ToolStatus,
 };
+use crate::tool::{BuiltinTool, ToolAction, ToolMetadata};
 
 pub const NAME: &str = "codemode";
 pub const ARGUMENT_LIMIT: usize = 64 * 1024;
@@ -42,11 +43,28 @@ pub fn target_name(name: &str) -> bool {
 
 pub struct Codemode;
 
+impl BuiltinTool for Codemode {
+    const META: ToolMetadata = ToolMetadata {
+        name: NAME,
+        label: "Run JavaScript",
+        action: Some(&ToolAction::Script),
+        guidance: Some((
+            40,
+            "Compose any available tool in one bounded JavaScript worker",
+        )),
+        log_name: true,
+    };
+}
+
 #[async_trait]
 impl Tool for Codemode {
+    fn metadata(&self) -> Option<&'static ToolMetadata> {
+        Some(&Self::META)
+    }
+
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: NAME.to_owned(),
+            name: Self::META.name.to_owned(),
             description: "Compose any available tool with an async JavaScript function body: files, shell and managed processes, MCP, recall, skills, tasks, the swarm board, and subagents. Use `await tools.search(query)`, `await tools.schema(name)`, and `await tools.call(name, args)`. Calls resolve to `{status, content, truncated, images, metadata}`. Return the answer explicitly. Await all requests (use Promise.all for reads). Direct tools remain available.".to_owned(),
             parameters: json!({
                 "type": "object", "properties": {"code": {"type": "string"}},
