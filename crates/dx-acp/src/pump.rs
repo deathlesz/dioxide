@@ -63,6 +63,57 @@ struct TrackedToolCall {
     plan_markdown: Option<String>,
 }
 
+#[derive(Default)]
+struct ToolCalls {
+    calls: HashMap<CallKey, TrackedToolCall>,
+    processes: HashMap<String, String>,
+}
+
+impl ToolCalls {
+    fn insert(&mut self, key: CallKey, call: TrackedToolCall) {
+        self.calls.insert(key, call);
+    }
+
+    fn progress_id(&self, key: &CallKey, call_id: &str) -> Option<&str> {
+        self.calls
+            .get(key)
+            .or_else(|| self.calls.values().find(|call| call.call_id == call_id))
+            .map(|call| call.tool_call_id.as_str())
+    }
+
+    fn take_result(&mut self, key: &CallKey, call_id: &str) -> Option<TrackedToolCall> {
+        if let Some(call) = self.calls.remove(key) {
+            return Some(call);
+        }
+
+        let fallback = self
+            .calls
+            .iter()
+            .find_map(|(key, call)| (call.call_id == call_id).then(|| key.clone()))?;
+        self.calls.remove(&fallback)
+    }
+
+    fn clear_active(&mut self) {
+        self.calls.clear();
+    }
+
+    fn track_process(&mut self, process_id: String, tool_call_id: String) {
+        self.processes.insert(process_id, tool_call_id);
+    }
+
+    fn process_call(&self, process_id: &str) -> Option<&str> {
+        self.processes.get(process_id).map(String::as_str)
+    }
+
+    fn finish_process_call(&mut self, process_id: &str, final_update: bool) -> Option<String> {
+        if final_update {
+            self.processes.remove(process_id)
+        } else {
+            self.processes.get(process_id).cloned()
+        }
+    }
+}
+
 struct PumpRun {
     session: Arc<SessionState>,
     events: SessionEvents,
@@ -72,8 +123,7 @@ struct PumpRun {
     replayed: bool,
     ready: Option<oneshot::Sender<()>>,
     release: Option<oneshot::Receiver<()>>,
-    tool_calls: HashMap<CallKey, TrackedToolCall>,
-    process_calls: HashMap<String, String>,
+    tools: ToolCalls,
     current_turn: u64,
     fallback_text_id: Option<String>,
     fallback_reasoning_id: Option<String>,
@@ -99,8 +149,7 @@ pub(crate) fn spawn_pump(
             replayed: false,
             ready: None,
             release: None,
-            tool_calls: HashMap::new(),
-            process_calls: HashMap::new(),
+            tools: ToolCalls::default(),
             current_turn: 0,
             fallback_text_id: None,
             fallback_reasoning_id: None,
@@ -321,16 +370,11 @@ impl PumpRun {
                 truncated,
                 reset,
             } => {
-                if let Some(call_id) = self.process_calls.get(&process_id)
-                    && !chunk.is_empty()
+                if !chunk.is_empty()
+                    && let Some(call_id) = self.tools.process_call(&process_id).map(str::to_owned)
                 {
-                    self.send(OutUpdate::tool_progress(
-                        call_id.clone(),
-                        chunk,
-                        truncated,
-                        reset,
-                    ))
-                    .await;
+                    self.send(OutUpdate::tool_progress(call_id, chunk, truncated, reset))
+                        .await;
                 }
             }
             SessionTransition::SessionChanged { .. }
@@ -361,6 +405,7 @@ impl PumpRun {
         match event {
             AgentEvent::TurnStarted { turn } => {
                 self.current_turn = turn;
+                self.tools.clear_active();
                 self.streamed_text.clear();
                 self.fallback_text_id = None;
                 self.fallback_reasoning_id = None;
@@ -517,7 +562,7 @@ impl PumpRun {
                 let locations =
                     tool_locations(&self.session.launch_dir, &tool, Some(&arguments), None);
 
-                self.tool_calls.insert(
+                self.tools.insert(
                     key,
                     TrackedToolCall {
                         tool_call_id: tool_call_id.clone(),
@@ -555,16 +600,16 @@ impl PumpRun {
                     &call_id,
                     None,
                 );
-                let tracked = self.find_tracked(&key, &call_id);
-                let Some(tracked) = tracked else {
-                    return;
-                };
                 if chunk.is_empty() {
                     return;
                 }
+                let Some(tool_call_id) = self.tools.progress_id(&key, &call_id).map(str::to_owned)
+                else {
+                    return;
+                };
 
                 self.send(OutUpdate::tool_progress(
-                    tracked.tool_call_id,
+                    tool_call_id,
                     chunk,
                     truncated,
                     false,
@@ -591,23 +636,24 @@ impl PumpRun {
                     &call_id,
                     parent_call_id.as_deref(),
                 );
-                let tracked = self.find_tracked(&key, &call_id);
+                let tracked = self.tools.take_result(&key, &call_id);
+                let matched = tracked.is_some();
 
-                let (tool_call_id, title, name, kind, arguments, plan_markdown) = match &tracked {
+                let (tool_call_id, title, name, kind, arguments, plan_markdown) = match tracked {
                     Some(tracked) => (
-                        tracked.tool_call_id.clone(),
-                        tracked.title.clone(),
-                        tracked.name.clone(),
+                        tracked.tool_call_id,
+                        tracked.title,
+                        tracked.name,
                         tracked.kind,
-                        tracked.arguments.clone(),
-                        tracked.plan_markdown.clone(),
+                        tracked.arguments,
+                        tracked.plan_markdown,
                     ),
                     None => (
                         tool_call_id_for(identity_call, &self.session),
                         tool_friendly_name(&tool),
                         tool.clone(),
                         tool_kind(&tool),
-                        nested_arguments.clone(),
+                        nested_arguments,
                         None,
                     ),
                 };
@@ -654,11 +700,11 @@ impl PumpRun {
                 let raw_output = result_raw_output(status, process_id.as_deref(), facts.as_ref());
 
                 if let Some(process_id) = &process_id {
-                    self.process_calls
-                        .insert(process_id.clone(), tool_call_id.clone());
+                    self.tools
+                        .track_process(process_id.clone(), tool_call_id.clone());
                 }
 
-                if tracked.is_some() {
+                if matched {
                     self.send(OutUpdate::ToolCallUpdate(ToolCallPatch {
                         id: tool_call_id,
                         status: Some(mapping_status(status)),
@@ -694,7 +740,9 @@ impl PumpRun {
                 state,
                 exit_code,
             } => {
-                let Some(call_id) = self.process_calls.get(&process_id).cloned() else {
+                let final_update = !matches!(state, dx_core::event::ProcessState::Running);
+                let Some(call_id) = self.tools.finish_process_call(&process_id, final_update)
+                else {
                     return;
                 };
                 let status = match state {
@@ -752,6 +800,7 @@ impl PumpRun {
                     .await;
                 }
 
+                self.tools.clear_active();
                 self.streamed_text.clear();
                 self.fallback_text_id = None;
                 self.fallback_reasoning_id = None;
@@ -936,15 +985,6 @@ impl PumpRun {
             }
         }
     }
-
-    fn find_tracked(&self, key: &CallKey, call_id: &str) -> Option<TrackedToolCall> {
-        self.tool_calls.get(key).cloned().or_else(|| {
-            self.tool_calls
-                .values()
-                .find(|tracked| tracked.call_id == call_id)
-                .cloned()
-        })
-    }
 }
 
 fn call_key(
@@ -1066,5 +1106,144 @@ fn tool_status_label(status: ToolStatus) -> &'static str {
         ToolStatus::Indeterminate => "indeterminate",
         ToolStatus::NotExecuted => "not_executed",
         ToolStatus::InputRequired => "input_required",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_key(turn: u64, call_id: &str) -> CallKey {
+        CallKey::Raw {
+            turn,
+            parent: None,
+            call_id: call_id.to_owned(),
+        }
+    }
+
+    fn tracked(tool_call_id: &str, call_id: &str, argument_bytes: usize) -> TrackedToolCall {
+        TrackedToolCall {
+            tool_call_id: tool_call_id.to_owned(),
+            call_id: call_id.to_owned(),
+            title: "Write".to_owned(),
+            name: "write_file".to_owned(),
+            kind: OutToolKind::Edit,
+            arguments: Some(serde_json::json!({"content": "x".repeat(argument_bytes)})),
+            plan_markdown: None,
+        }
+    }
+
+    #[test]
+    fn completed_calls_release_payloads_and_reused_ids_route_to_active_call() {
+        let mut calls = ToolCalls::default();
+        let reuse_call_id = "reused";
+
+        for turn in 1..=32 {
+            let key = raw_key(turn, reuse_call_id);
+            calls.insert(
+                key.clone(),
+                tracked(&format!("old-{turn}"), reuse_call_id, 64 * 1024),
+            );
+            let taken = calls
+                .take_result(&key, reuse_call_id)
+                .expect("the completed call is returned once");
+            assert_eq!(taken.tool_call_id, format!("old-{turn}"));
+            assert_eq!(
+                calls.progress_id(&key, reuse_call_id),
+                None,
+                "a completed call must not answer later progress"
+            );
+        }
+
+        let active = raw_key(33, reuse_call_id);
+        calls.insert(active.clone(), tracked("active", reuse_call_id, 64 * 1024));
+        assert_eq!(calls.progress_id(&active, reuse_call_id), Some("active"));
+        assert_eq!(
+            calls.calls.len(),
+            1,
+            "only active calls remain tracked after completed work"
+        );
+    }
+
+    #[test]
+    fn nested_results_release_only_their_own_call_identity() {
+        let mut calls = ToolCalls::default();
+        let parent_key = CallKey::Scoped {
+            turn: 1,
+            occurrence: 1,
+            parent_occurrence: None,
+        };
+        let nested_key = CallKey::Scoped {
+            turn: 1,
+            occurrence: 2,
+            parent_occurrence: Some(1),
+        };
+        calls.insert(parent_key.clone(), tracked("call-1-1-root", "parent", 1024));
+        calls.insert(
+            nested_key.clone(),
+            tracked("call-1-2-parent1", "nested-1", 1024),
+        );
+
+        assert_eq!(
+            calls.progress_id(&nested_key, "nested-1"),
+            Some("call-1-2-parent1")
+        );
+        let nested = calls
+            .take_result(&nested_key, "nested-1")
+            .expect("nested result matches");
+        assert_eq!(nested.tool_call_id, "call-1-2-parent1");
+        assert_eq!(
+            calls.progress_id(&parent_key, "parent"),
+            Some("call-1-1-root"),
+            "taking a nested result keeps its parent active"
+        );
+        assert_eq!(
+            calls.progress_id(&raw_key(1, "nested-1"), "nested-1"),
+            None,
+            "a completed nested call must not answer a raw fallback"
+        );
+
+        let parent = calls
+            .take_result(&parent_key, "parent")
+            .expect("parent result matches");
+        assert_eq!(parent.tool_call_id, "call-1-1-root");
+        assert_eq!(calls.progress_id(&parent_key, "parent"), None);
+    }
+
+    #[test]
+    fn process_updates_continue_after_tool_result_until_final_status() {
+        let mut calls = ToolCalls::default();
+        let key = raw_key(1, "bash-1");
+        calls.insert(key.clone(), tracked("call-1", "bash-1", 1024));
+        let result = calls
+            .take_result(&key, "bash-1")
+            .expect("tool result matches");
+        calls.track_process("proc-1".to_owned(), result.tool_call_id);
+
+        assert_eq!(
+            calls.process_call("proc-1"),
+            Some("call-1"),
+            "process output routes after the initiating tool result"
+        );
+        calls.clear_active();
+        assert_eq!(
+            calls.process_call("proc-1"),
+            Some("call-1"),
+            "turn cleanup keeps late process output routable"
+        );
+        assert_eq!(
+            calls.finish_process_call("proc-1", false).as_deref(),
+            Some("call-1")
+        );
+        assert_eq!(calls.process_call("proc-1"), Some("call-1"));
+        assert_eq!(
+            calls.finish_process_call("proc-1", true).as_deref(),
+            Some("call-1")
+        );
+        assert_eq!(
+            calls.process_call("proc-1"),
+            None,
+            "the final process update retires the mapping"
+        );
     }
 }
