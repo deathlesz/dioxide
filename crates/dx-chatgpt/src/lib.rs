@@ -188,7 +188,7 @@ impl ChatGptClient {
             .map_err(|error| AttemptFailure::rejected(transport_error(error)))?;
 
         if !response.status().is_success() {
-            return Err(AttemptFailure::rejected(rejection(response, token).await));
+            return Err(AttemptFailure::rejected(rejection(response).await));
         }
 
         let mut bytes = response.bytes_stream();
@@ -244,14 +244,14 @@ impl ChatGptClient {
     }
 }
 
-async fn rejection(response: reqwest::Response, secret: &Secret) -> ProviderError {
+async fn rejection(response: reqwest::Response) -> ProviderError {
     let status = response.status().as_u16();
     let retry_after_ms = parse_retry_after(response.headers());
     let body = bounded_error_body(response).await;
-    let redacted_body = dx_openai::redact(&body, secret.expose());
-    tracing::warn!(status, body = ?redacted_body, "ChatGPT error response");
-
     let error: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let category = dx_openai::error::structured_failure(&error["error"]);
+    tracing::warn!(status, ?category, "ChatGPT error response");
+
     let message = subscription_error(error["error"]["code"].as_str())
         .map(|(_, message)| message)
         .unwrap_or(match status {
@@ -261,8 +261,8 @@ async fn rejection(response: reqwest::Response, secret: &Secret) -> ProviderErro
             429 => "ChatGPT plan limit reached; check ChatGPT Settings → Usage",
             _ => "ChatGPT subscription request failed",
         });
-    status_error(status, message.into(), retry_after_ms)
-        .classified(dx_openai::error::structured_failure(&error["error"]))
+
+    status_error(status, message.into(), retry_after_ms).classified(category)
 }
 
 fn subscription_error(code: Option<&str>) -> Option<(&'static str, &'static str)> {
@@ -356,7 +356,7 @@ impl Provider for ChatGptClient {
                 .await
                 .map_err(transport_error)?;
             if !response.status().is_success() {
-                return Err(rejection(response, &token).await);
+                return Err(rejection(response).await);
             }
             let body = read_capped_body(response, MAX_MODEL_CATALOG_BYTES).await?;
             let list: ModelList = serde_json::from_slice(&body)
@@ -983,6 +983,38 @@ mod tests {
                 .all(|record| record.path == "/v1/responses"),
             "the fixed-origin client must never follow the redirect"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_warnings_exclude_response_content() {
+        let server = FakeServer::start(vec![Reply::status(
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"private-prompt test-key","metadata":"other-secret"}}"#,
+        )]).await;
+        let (reader, writer) = std::io::pipe().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Arc::new(writer))
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let error = client(&server).list_models().await.unwrap_err();
+        drop(guard);
+
+        assert_eq!(
+            error.category(),
+            Some(dx_core::error::ProviderFailure::QuotaExhausted)
+        );
+        let logged = std::io::read_to_string(reader).unwrap();
+        assert!(logged.contains("ChatGPT error response"), "{logged}");
+        assert!(
+            logged.contains("429") && logged.contains("QuotaExhausted"),
+            "{logged}"
+        );
+        for marker in ["test-key", "other-secret", "private-prompt"] {
+            assert!(!logged.contains(marker), "{logged}");
+        }
     }
 
     #[tokio::test]

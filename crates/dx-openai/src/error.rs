@@ -126,8 +126,10 @@ fn classify_with_secret(
     hooks: WireHooks,
     secret: Option<&str>,
 ) -> ProviderError {
-    let redacted_body = redact(body, secret.unwrap_or_default());
-    tracing::warn!(status, body = ?redacted_body, "provider error response");
+    let finish = |error: ProviderError| {
+        tracing::warn!(status, category = ?error.category(), "provider error response");
+        scrub(error, secret)
+    };
 
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     let payload = &parsed["error"];
@@ -136,7 +138,7 @@ fn classify_with_secret(
     if let Some(refusal) = hooks.refusal
         && let Some(error) = refusal(status, payload, &detail, retry_after_ms)
     {
-        return scrub(error, secret);
+        return finish(error);
     }
 
     let mut category = payload_category(payload, hooks).or_else(|| structured_failure(&parsed));
@@ -152,10 +154,7 @@ fn classify_with_secret(
         category = Some(ProviderFailure::ContextOverflow);
     }
 
-    scrub(
-        status_error(status, detail, retry_after_ms).classified(category),
-        secret,
-    )
+    finish(status_error(status, detail, retry_after_ms).classified(category))
 }
 
 /// The user-facing detail for a rejected response.
@@ -227,17 +226,12 @@ pub fn in_band_error_with_secret(
         category = Some(ProviderFailure::ContextOverflow);
     }
 
+    tracing::warn!(?status, ?category, "provider in-band error");
+
     // An in-band error frame is bounded by the SSE frame limit, not by the
     // error-body limit an HTTP rejection goes through. Summarize it too, so a
     // huge provider message cannot grow an event or an error display.
     let secret = secret.map(Secret::expose);
-    let redacted_payload = redact(&payload.to_string(), secret.unwrap_or_default());
-    let redacted_message = redact(&message, secret.unwrap_or_default());
-    tracing::warn!(
-        payload = ?redacted_payload,
-        message = ?redacted_message,
-        "provider in-band error"
-    );
     let message = summarize_redacted(&message, secret);
     let error = match status {
         Some(status) => status_error(status, message, None).classified(category),
@@ -321,8 +315,7 @@ fn summarize_redacted(text: &str, secret: Option<&str>) -> String {
     }
 }
 
-/// Collapse an error body into one bounded line so logs stay readable and do not
-/// dump a whole HTML page.
+/// Collapse an error body into one bounded line for display.
 pub fn summarize(body: &str) -> String {
     let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
 
@@ -579,49 +572,52 @@ mod tests {
     }
 
     #[test]
-    fn the_full_provider_error_body_is_logged_with_the_secret_redacted() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
+    fn provider_warnings_exclude_response_content() {
+        use crate::{RetryPolicy, RetryStage, Secret, retry_delay_for};
+        use dx_core::error::ProviderFailure;
 
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-
-        impl Write for Capture {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("capture").extend_from_slice(bytes);
-
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-            type Writer = Capture;
-
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let secret = "sk-CANARY-LOG-SECRET-TOKEN";
-        let body = format!("<html>full provider body {secret}</html>");
-        let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+        let secret = Secret::new("sk-CANARY-BEARER");
+        let message = format!("private-prompt {}", secret.expose());
+        let payload = serde_json::json!({
+            "code": "insufficient_quota", "message": message, "metadata": "other-secret"
+        });
+        let body = serde_json::json!({"error": payload}).to_string();
+        let (reader, writer) = std::io::pipe().unwrap();
         let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Arc::new(writer))
             .with_ansi(false)
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let guard = tracing::subscriber::set_default(subscriber);
+        let hooks = WireHooks::default();
 
-        let error = classify_with_secret(500, &body, None, WireHooks::default(), Some(secret));
-        let logged = String::from_utf8(capture.0.lock().expect("capture").clone()).unwrap();
+        let http = classify_with_secret(429, &body, Some(1000), hooks, Some(secret.expose()));
+        let stream =
+            super::in_band_error_with_secret(Some(429), &payload, message, hooks, Some(&secret));
+        drop(guard);
 
-        assert!(logged.contains("full provider body"), "{logged}");
-        assert!(!logged.contains(secret), "{logged}");
-        assert!(logged.contains("[redacted]"), "{logged}");
-        assert!(!error.to_string().contains("full provider body"), "{error}");
+        for (error, stage) in [
+            (http, RetryStage::Rejected),
+            (stream, RetryStage::MidStream),
+        ] {
+            assert_eq!(error.category(), Some(ProviderFailure::QuotaExhausted));
+            assert!(error.to_string().contains("private-prompt [redacted]"));
+            assert_eq!(
+                retry_delay_for(&error, 1, hooks, stage, RetryPolicy::default()),
+                None
+            );
+        }
+
+        let logged = std::io::read_to_string(reader).unwrap();
+        assert!(logged.contains("provider error response"), "{logged}");
+        assert!(logged.contains("provider in-band error"), "{logged}");
+        assert!(
+            logged.contains("429") && logged.contains("QuotaExhausted"),
+            "{logged}"
+        );
+        for marker in [secret.expose(), "other-secret", "private-prompt"] {
+            assert!(!logged.contains(marker), "{logged}");
+        }
     }
 
     #[test]
