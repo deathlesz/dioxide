@@ -19,7 +19,9 @@ use dx_mcp::{McpHub, ServerState};
 use dx_sandbox::Bubblewrap;
 use dx_session::model_select::ModelPin;
 use dx_session::providers::Route;
+use dx_session::text::terminal_safe_line;
 use dx_session::{CodemodePreflightError, codemode_preflight, remembered_model};
+#[cfg(feature = "tui")]
 use dx_tui::images::ImageEnv;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -32,7 +34,6 @@ use crate::config::{
 use crate::exit;
 use crate::root::{self, RootInfo, RootSource};
 use crate::state::StatePaths;
-use crate::text::terminal_safe_line;
 use crate::trust::{self, ProjectTrust, TrustState};
 
 /// Bump with an incompatible change to the doctor report schema.
@@ -960,14 +961,39 @@ fn source_label(source: AuthSource) -> &'static str {
 fn check_terminal() -> Check {
     let stdin_tty = std::io::stdin().is_terminal();
     let stdout_tty = std::io::stdout().is_terminal();
-    let env = ImageEnv::from_environment();
 
-    terminal_check(stdin_tty, stdout_tty, &env)
+    #[cfg(feature = "tui")]
+    let (raw_term, protocol, protocol_override) = {
+        let env = ImageEnv::from_environment();
+        let protocol = dx_tui::images::protocol_label(&env);
+        let protocol_override = env.protocol.is_some();
+
+        (env.term, protocol, protocol_override)
+    };
+    #[cfg(not(feature = "tui"))]
+    let (raw_term, protocol, protocol_override) = (
+        std::env::var("TERM").unwrap_or_default(),
+        "not built",
+        false,
+    );
+
+    terminal_check(
+        stdin_tty,
+        stdout_tty,
+        &raw_term,
+        protocol,
+        protocol_override,
+    )
 }
 
-fn terminal_check(stdin_tty: bool, stdout_tty: bool, env: &ImageEnv) -> Check {
-    let protocol = dx_tui::images::protocol_label(env);
-    let raw_term = env.term.trim();
+fn terminal_check(
+    stdin_tty: bool,
+    stdout_tty: bool,
+    raw_term: &str,
+    protocol: &'static str,
+    protocol_override: bool,
+) -> Check {
+    let raw_term = raw_term.trim();
     let term = (!raw_term.is_empty()).then(|| single_line(raw_term, 80));
     let tty_summary = match (stdin_tty, stdout_tty) {
         (true, true) => "stdin and stdout are terminals",
@@ -993,7 +1019,7 @@ fn terminal_check(stdin_tty: bool, stdout_tty: bool, env: &ImageEnv) -> Check {
         "environment": environment,
         "term": term,
         "image_protocol": protocol,
-        "image_protocol_override": env.protocol.is_some(),
+        "image_protocol_override": protocol_override,
     });
 
     if headless {
@@ -1774,7 +1800,6 @@ mod tests {
         Check, DoctorReport, Status, first_untrusted_mcp_marker, namespace_setup_denied,
         render_plain, sandbox_probe_failure, sanitize_mcp_error, single_line, terminal_check,
     };
-    use dx_tui::images::ImageEnv;
     use serde_json::json;
 
     #[test]
@@ -1970,20 +1995,9 @@ mod tests {
         assert!(first_untrusted_mcp_marker(safe).is_none());
     }
 
-    fn image_env(term: &str) -> ImageEnv {
-        ImageEnv {
-            protocol: None,
-            term: term.to_owned(),
-            term_program: String::new(),
-            lc_terminal: String::new(),
-            tmux: false,
-            kitty_window: false,
-        }
-    }
-
     #[test]
     fn terminal_check_distinguishes_headless_from_broken_interactive_terminal() {
-        let headless = terminal_check(false, false, &image_env("xterm-256color"));
+        let headless = terminal_check(false, false, "xterm-256color", "halfblocks", false);
 
         assert_eq!(headless.status, Status::Pass);
         assert_eq!(headless.data["headless"], json!(true));
@@ -1991,7 +2005,7 @@ mod tests {
         assert!(headless.summary.contains("headless environment"));
         assert!(headless.detail.is_none());
 
-        let broken_stdin = terminal_check(false, true, &image_env("xterm-256color"));
+        let broken_stdin = terminal_check(false, true, "xterm-256color", "halfblocks", false);
 
         assert_eq!(broken_stdin.status, Status::Warn);
         assert_eq!(broken_stdin.data["headless"], json!(false));
@@ -2005,13 +2019,13 @@ mod tests {
         );
 
         for term in ["", "dumb"] {
-            let broken_term = terminal_check(true, true, &image_env(term));
+            let broken_term = terminal_check(true, true, term, "halfblocks", false);
 
             assert_eq!(broken_term.status, Status::Warn, "{term:?}");
             assert_eq!(broken_term.data["headless"], json!(false));
         }
 
-        let interactive = terminal_check(true, true, &image_env("xterm-256color"));
+        let interactive = terminal_check(true, true, "xterm-256color", "halfblocks", false);
 
         assert_eq!(interactive.status, Status::Pass);
         assert!(interactive.detail.is_none());

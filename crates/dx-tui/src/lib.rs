@@ -41,7 +41,7 @@ pub use question::{PendingQuestion, TuiQuestionRouter};
 pub use run::{AskOutcome, DriverEnd, TuiConfig, TuiError, ask, run as run_tui, run_with_services};
 pub use state::{
     AppState, DownView, Entry, Header, MemberView, PostView, PromptRoute, SwarmView, UsageTotals,
-    format_age, now_seconds, route_prompt,
+    format_age, route_prompt,
 };
 pub use terminal::TerminalGuard;
 pub use theme::Theme;

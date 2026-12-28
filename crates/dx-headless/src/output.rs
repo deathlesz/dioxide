@@ -12,7 +12,7 @@ use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::OutputFormat;
-use crate::text::{terminal_safe, terminal_safe_line};
+use dx_session::text::{terminal_safe, terminal_safe_line};
 
 /// Frontend numbering excludes internal session transitions.
 #[derive(Debug, Clone)]

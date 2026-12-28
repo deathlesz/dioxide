@@ -64,9 +64,11 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Serve the Agent Client Protocol over stdin/stdout for editors.
+    #[cfg(feature = "acp")]
     Acp,
 
     /// Run one prompt without the full-screen interface.
+    #[cfg(feature = "headless")]
     Run(RunArgs),
 
     /// List the models the configured account can use.
@@ -584,6 +586,7 @@ mod tests {
         assert!(cli.command.is_none());
     }
 
+    #[cfg(feature = "acp")]
     #[test]
     fn acp_subcommand_accepts_its_global_options() {
         let cli = Cli::try_parse_from([
@@ -612,6 +615,7 @@ mod tests {
         assert!(cli.trust_project);
     }
 
+    #[cfg(feature = "headless")]
     #[test]
     fn run_defaults_to_text_output() {
         let cli = Cli::try_parse_from(["dx", "run", "hello"]).expect("parses");
@@ -624,6 +628,7 @@ mod tests {
         assert_eq!(args.prompt.as_deref(), Some("hello"));
     }
 
+    #[cfg(feature = "headless")]
     #[test]
     fn run_accepts_json_and_run_options() {
         let cli = Cli::try_parse_from([
@@ -665,12 +670,16 @@ mod tests {
         assert_eq!(cli.resume.as_deref(), Some("session-1"));
         assert_eq!(cli.model.as_deref(), Some("litellm:vendor/model"));
 
-        let cli =
-            Cli::try_parse_from(["dx", "run", "go", "--model", "vendor/model"]).expect("parses");
-        assert_eq!(cli.model.as_deref(), Some("vendor/model"));
-        assert!(matches!(cli.command, Some(Command::Run(_))));
+        #[cfg(feature = "headless")]
+        {
+            let cli = Cli::try_parse_from(["dx", "run", "go", "--model", "vendor/model"])
+                .expect("parses");
+            assert_eq!(cli.model.as_deref(), Some("vendor/model"));
+            assert!(matches!(cli.command, Some(Command::Run(_))));
+        }
     }
 
+    #[cfg(feature = "headless")]
     #[test]
     fn removed_authorization_flags_are_rejected() {
         for flag in ["--allow-dangerous", "--autonomous"] {
@@ -818,6 +827,7 @@ mod tests {
         assert_eq!(args.output_format(), OutputFormat::Text);
     }
 
+    #[cfg(feature = "headless")]
     #[test]
     fn run_accepts_repeatable_skill_activations() {
         let cli =
@@ -886,6 +896,7 @@ mod phase_two_tests {
 
     use super::{Cli, Command, ModeArg};
 
+    #[cfg(feature = "headless")]
     #[test]
     fn resume_and_mode_are_global_options() {
         let cli = Cli::try_parse_from([
@@ -951,8 +962,12 @@ mod session_cli_tests {
         assert!(cli.continue_session);
         assert!(cli.command.is_none());
 
-        let cli = Cli::try_parse_from(["dx", "run", "hello", "--continue"]).expect("parses global");
-        assert!(cli.continue_session);
+        #[cfg(feature = "headless")]
+        {
+            let cli =
+                Cli::try_parse_from(["dx", "run", "hello", "--continue"]).expect("parses global");
+            assert!(cli.continue_session);
+        }
 
         let error =
             Cli::try_parse_from(["dx", "--continue", "--resume", "id"]).expect_err("conflict");

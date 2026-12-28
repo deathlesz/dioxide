@@ -4,7 +4,7 @@ use crate::bridge::TuiCommandSender;
 use crate::commands;
 use crate::edit::Editor;
 
-use super::{AppState, now_seconds};
+use super::AppState;
 
 /// The command and mention popup over the composer.
 #[derive(Debug, Clone, Default)]
@@ -124,7 +124,7 @@ impl AppState {
             models: &self.catalog.models,
             models_ready,
             reasoning: &self.reasoning.levels,
-            now: now_seconds(),
+            now: dx_session::state::unix_seconds(),
         });
         self.completions.last_input = typed;
         self.completions.dismissed = false;

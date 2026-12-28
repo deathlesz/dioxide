@@ -7,6 +7,7 @@ pub mod swarm;
 
 mod attachments;
 pub mod auth;
+pub mod browser;
 mod catalog_cache;
 pub mod chatgpt_auth;
 mod child_journal;
@@ -38,6 +39,7 @@ mod spawner;
 pub mod state;
 mod swarm_hub;
 mod system_prompt;
+pub mod text;
 pub mod trust;
 mod usage;
 mod worktrees;

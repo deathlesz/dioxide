@@ -48,7 +48,7 @@ The image is published for `linux/amd64` and `linux/arm64`, runs against `/work`
 cargo install --git https://github.com/deathlesz/dioxide dx
 ```
 
-Requires Rust 1.90 or newer. This installs only `dx`; codemode needs the static worker below. To build and install both from one checkout, install Rustup and your distro's musl tools (`musl-gcc`):
+Requires Rust 1.90 or newer. This installs only `dx`; codemode needs the static worker below. All three frontends build by default; use `--no-default-features` for CLI-only and add `--features tui`, `headless`, or `acp` individually as needed. To build and install both from one checkout, install Rustup and your distro's musl tools (`musl-gcc`):
 
 ```bash
 arch=$(uname -m)  # x86_64 or aarch64

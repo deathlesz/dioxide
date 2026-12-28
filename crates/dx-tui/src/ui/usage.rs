@@ -221,7 +221,7 @@ fn push_limits(
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
             ));
             lines.push(Line::default());
-            let now = crate::state::now_seconds();
+            let now = dx_session::state::unix_seconds();
             // Keep percentages in one column, even if only one window has a warning.
             let show_bars = windows.iter().all(|w| {
                 let floor = if w.unit == LimitUnit::Usd { 44 } else { 36 };

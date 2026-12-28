@@ -1,40 +1,53 @@
 //! The `dx` binary: CLI parsing, state, and process entry points.
 
-use std::io::{IsTerminal, Read, Write};
+#[cfg(feature = "headless")]
+use std::io::Read;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+#[cfg(feature = "headless")]
+use std::sync::Arc;
+use std::sync::OnceLock;
 
+#[cfg(feature = "tui")]
 use dx_tui::{DriverEnd, Header, TuiConfig, UsageTotals};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[cfg(feature = "headless")]
+use crate::cli::RunArgs;
 use crate::cli::{
-    Cli, Command, CompletionsArgs, ModelsArgs, OutputFormat, RunArgs, SessionExportArg,
-    SessionsArgs, SessionsCommand, SessionsDeleteArgs, SessionsExportArgs, SessionsPruneArgs,
-    SessionsShowArgs, SkillsArgs, SkillsCommand, SkillsInstallArgs, SkillsUpdateArgs, TrustArgs,
-    TrustCommand, UsageArgs,
+    Cli, Command, CompletionsArgs, ModelsArgs, OutputFormat, SessionExportArg, SessionsArgs,
+    SessionsCommand, SessionsDeleteArgs, SessionsExportArgs, SessionsPruneArgs, SessionsShowArgs,
+    SkillsArgs, SkillsCommand, SkillsInstallArgs, SkillsUpdateArgs, TrustArgs, TrustCommand,
+    UsageArgs,
 };
 use crate::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings, resolve,
 };
 
 use crate::state::StatePaths;
-use crate::text::terminal_safe_line;
 use crate::trust::ProjectTrust;
 
+#[cfg(feature = "tui")]
 use dx_core::question::{Question, QuestionOption, QuestionRequest};
 
 mod cli;
 mod config;
 mod doctor;
+mod exit;
 mod login;
-use dx_headless::{exit, swarm_command_guidance, text};
+mod output;
+#[cfg(feature = "tui")]
+use dx_session::is_resumable;
 use dx_session::{
     AuthSources, SENSITIVE_EXPORT_WARNING, SessionExportFormat, SessionId, auth, chatgpt_auth,
-    delete_session as delete_saved_session, export_session as export_saved_session, instructions,
-    is_resumable, latest_session_for_project, providers, prune_sessions as prune_saved_sessions,
-    root, runtime, session_rows, skills, state, trust,
+    delete_session as delete_saved_session, export_session as export_saved_session, providers,
+    prune_sessions as prune_saved_sessions, root, session_rows, skills, state,
+    text::{terminal_safe, terminal_safe_line},
+    trust,
 };
+#[cfg(any(feature = "tui", feature = "headless"))]
+use dx_session::{instructions, latest_session_for_project, runtime};
 fn main() -> std::process::ExitCode {
     let cli = cli::parse();
 
@@ -51,11 +64,23 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    init_tracing(cli.log.as_deref(), cli.command.is_none(), &paths);
+    init_tracing(
+        cli.log.as_deref(),
+        cfg!(feature = "tui") && cli.command.is_none(),
+        &paths,
+    );
     let started = std::time::Instant::now();
     let interface = match &cli.command {
-        None => "tui",
+        None => {
+            if cfg!(feature = "tui") {
+                "tui"
+            } else {
+                "cli"
+            }
+        }
+        #[cfg(feature = "acp")]
         Some(Command::Acp) => "acp",
+        #[cfg(feature = "headless")]
         Some(Command::Run(_)) => "headless",
         _ => "cli",
     };
@@ -103,8 +128,16 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
     }
 
     match &cli.command {
+        #[cfg(feature = "tui")]
         None => run_tui(&cli, paths).await,
+        #[cfg(not(feature = "tui"))]
+        None => {
+            eprintln!("dx: this build does not include the full-screen interface");
+            exit::USAGE
+        }
+        #[cfg(feature = "acp")]
         Some(Command::Acp) => run_acp(&cli, paths).await,
+        #[cfg(feature = "headless")]
         Some(Command::Run(args)) => run_headless(&cli, args, paths).await,
         Some(Command::Models(args)) => run_models(&cli, args, paths).await,
         Some(Command::Login {
@@ -616,6 +649,7 @@ fn settings_for(
     startup.resolve(overrides, require_model, project)
 }
 
+#[cfg(any(feature = "tui", feature = "headless"))]
 fn startup_instructions(settings: &Settings) -> Result<instructions::Instructions, i32> {
     let snapshot = instructions::load(
         &settings.root.path,
@@ -742,6 +776,7 @@ fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<Ap
     })
 }
 
+#[cfg(feature = "acp")]
 async fn run_acp(cli: &Cli, paths: &StatePaths) -> i32 {
     let options = dx_acp::AcpOptions {
         paths: paths.clone(),
@@ -761,6 +796,7 @@ async fn run_acp(cli: &Cli, paths: &StatePaths) -> i32 {
     }
 }
 
+#[cfg(feature = "tui")]
 async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     if !std::io::stdout().is_terminal() {
         eprintln!(
@@ -935,6 +971,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     code
 }
 
+#[cfg(feature = "headless")]
 async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
     match headless_inputs(cli, args, paths) {
         Ok((options, input)) => dx_headless::run(options, input).await,
@@ -945,6 +982,7 @@ async fn run_headless(cli: &Cli, args: &RunArgs, paths: &StatePaths) -> i32 {
 /// Resolve the settings, instructions, skills, prompt, and target a headless run
 /// needs. Refuse `/swarm` before opening a journal. The session validates
 /// attachment contents later, when it stores them.
+#[cfg(feature = "headless")]
 fn headless_inputs(
     cli: &Cli,
     args: &RunArgs,
@@ -956,7 +994,7 @@ fn headless_inputs(
         exit::USAGE
     })?;
 
-    if let Some(guidance) = swarm_command_guidance(&prompt) {
+    if let Some(guidance) = dx_headless::swarm_command_guidance(&prompt) {
         eprintln!("dx: {guidance}");
 
         return Err(exit::USAGE);
@@ -1255,6 +1293,7 @@ fn report_provider_warning(routing: &providers::RoutingProvider) {
     }
 }
 
+#[cfg(any(feature = "tui", feature = "headless"))]
 fn explicit_session_target(
     cli: &Cli,
     project_root: &std::path::Path,
@@ -1368,7 +1407,7 @@ fn list_sessions(json: bool, paths: &StatePaths) -> i32 {
             ]
         }));
         if std::io::stdout().is_terminal() {
-            dx_tui::terminal::aligned_rows(&table, ["  "; 7])
+            crate::output::aligned_rows(&table, ["  "; 7])
         } else {
             table.iter().map(|row| row.join("\t") + "\n").collect()
         }
@@ -1391,11 +1430,7 @@ fn show_session(args: &SessionsShowArgs, json: bool, paths: &StatePaths) -> i32 
     match export_saved_session(paths, &id, format) {
         Ok(text) => {
             eprintln!("dx: warning: {SENSITIVE_EXPORT_WARNING}");
-            let text = if json {
-                text
-            } else {
-                dx_headless::text::terminal_safe(&text)
-            };
+            let text = if json { text } else { terminal_safe(&text) };
             finish_stdout(&text)
         }
         Err(error) => {
@@ -1511,7 +1546,8 @@ fn prune_sessions(args: &SessionsPruneArgs, paths: &StatePaths) -> i32 {
         }
     }
 
-    let cutoff = dx_tui::now_seconds().saturating_sub(args.older_than.saturating_mul(86_400));
+    let cutoff =
+        dx_session::state::unix_seconds().saturating_sub(args.older_than.saturating_mul(86_400));
 
     match prune_saved_sessions(paths, cutoff) {
         Ok(report) => {
@@ -1542,6 +1578,7 @@ fn prune_sessions(args: &SessionsPruneArgs, paths: &StatePaths) -> i32 {
 /// authority, so opening an ordinary repository stays silent. Answering is a
 /// three-way choice: trust and remember, continue without the project layer for
 /// this run, or exit.
+#[cfg(feature = "tui")]
 async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<Settings, i32> {
     let overrides = CliOverrides {
         model: cli.model.clone(),
@@ -1612,7 +1649,7 @@ async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<
             let owned_paths = paths.clone();
             let root = startup.root.path.clone();
             let hash = hash.map(str::to_owned);
-            let now = dx_tui::now_seconds();
+            let now = dx_session::state::unix_seconds();
             let saved = tokio::task::spawn_blocking(move || {
                 trust::record(&owned_paths, &root, hash.as_deref(), now)
             })
@@ -1643,6 +1680,7 @@ async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<
 }
 
 /// What the user chose at the trust prompt.
+#[cfg(feature = "tui")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TrustAnswer {
     Trust,
@@ -1651,6 +1689,7 @@ enum TrustAnswer {
 }
 
 /// The three-way prompt.
+#[cfg(feature = "tui")]
 fn trust_request(
     startup: &Startup,
     wanted: &[String],
@@ -1727,8 +1766,9 @@ fn run_trust(args: &TrustArgs, paths: &StatePaths) -> i32 {
                 return exit::SUCCESS;
             }
 
+            let now = dx_session::state::unix_seconds();
             for (path, entry) in projects {
-                let age = dx_tui::format_age(entry.trusted_at, dx_tui::now_seconds());
+                let age = crate::output::format_age(entry.trusted_at, now);
 
                 println!("{}\ttrusted {age}", terminal_safe_line(&path));
             }
@@ -2256,6 +2296,7 @@ mod usage_text_tests {
     }
 }
 
+#[cfg(feature = "headless")]
 fn read_prompt(prompt: Option<&str>) -> Result<String, String> {
     match prompt {
         Some("-") => read_stdin(),
@@ -2273,6 +2314,7 @@ fn read_prompt(prompt: Option<&str>) -> Result<String, String> {
     }
 }
 
+#[cfg(feature = "headless")]
 fn read_stdin() -> Result<String, String> {
     let mut buffer = String::new();
 
@@ -2287,6 +2329,7 @@ fn read_stdin() -> Result<String, String> {
     Ok(buffer)
 }
 
+#[cfg(feature = "headless")]
 #[test]
 fn swarm_lookalike_prompts_remain_ordinary_prompts() {
     for prompt in [
@@ -2296,11 +2339,15 @@ fn swarm_lookalike_prompts_remain_ordinary_prompts() {
         "/ swarming",
         "/swarm-lane",
     ] {
-        assert_eq!(crate::swarm_command_guidance(prompt), None, "{prompt:?}");
+        assert_eq!(
+            dx_headless::swarm_command_guidance(prompt),
+            None,
+            "{prompt:?}"
+        );
     }
 
     for prompt in ["/swarm", "/swarm start", "/swarm finish", "  /swarm audit"] {
-        let guidance = crate::swarm_command_guidance(prompt).expect("refused command");
+        let guidance = dx_headless::swarm_command_guidance(prompt).expect("refused command");
         assert!(guidance.contains("terminal interface"), "{prompt:?}");
         assert!(guidance.contains("/swarm finish"), "{prompt:?}");
     }

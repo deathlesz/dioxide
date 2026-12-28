@@ -7,10 +7,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
-use dx_headless::text::terminal_safe_line;
 use dx_session::auth::AuthSource;
 use dx_session::root::RootInfo;
 use dx_session::state::StatePaths;
+use dx_session::text::terminal_safe_line;
 use dx_session::trust::{self, ProjectTrust, TrustState};
 
 use crate::cli::{Cli, ConfigArgs, ConfigCommand, ConfigSetArgs, ConfigUnsetArgs};
@@ -227,7 +227,7 @@ fn show(cli: &Cli, paths: &StatePaths) -> i32 {
         })
         .collect::<Vec<_>>();
     let mut out = if std::io::stdout().is_terminal() {
-        dx_tui::terminal::aligned_rows(&table, [" = ", "  ", ""])
+        crate::output::aligned_rows(&table, [" = ", "  ", ""])
     } else {
         table
             .iter()

@@ -496,6 +496,7 @@ fn sandbox_check_warns_when_disabled() {
     );
 }
 
+#[cfg(feature = "tui")]
 #[derive(Clone, Copy)]
 struct TerminalCase {
     term: Option<&'static str>,
@@ -506,6 +507,7 @@ struct TerminalCase {
     expected_detail: Option<&'static str>,
 }
 
+#[cfg(feature = "tui")]
 fn terminal_cases() -> Vec<TerminalCase> {
     vec![
         TerminalCase {
@@ -567,6 +569,7 @@ fn terminal_cases() -> Vec<TerminalCase> {
     ]
 }
 
+#[cfg(feature = "tui")]
 #[test]
 fn terminal_env_matrix_reports_protocols_and_headless_environment() {
     let fixture = DoctorFixture::new();
@@ -616,6 +619,31 @@ fn terminal_env_matrix_reports_protocols_and_headless_environment() {
             assert_eq!(terminal["data"]["term"], Value::Null);
         }
     }
+}
+
+#[cfg(not(feature = "tui"))]
+#[test]
+fn feature_doctor_reports_image_protocol_not_built_without_tui() {
+    let fixture = DoctorFixture::new();
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        set_optional_env(command, "TERM", Some("xterm-kitty"));
+        set_optional_env(command, "DX_IMAGE_PROTOCOL", Some("kitty"));
+    });
+    let report = parse_report(&output);
+    let terminal = check(&report, "terminal");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(terminal["status"], json!("pass"), "{terminal}");
+    assert_eq!(terminal["data"]["headless"], json!(true));
+    assert_eq!(terminal["data"]["image_protocol"], json!("not built"));
+    assert_eq!(terminal["data"]["image_protocol_override"], json!(false));
+    assert!(
+        terminal["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("images: not built"),
+        "{terminal}"
+    );
 }
 
 fn set_optional_env(command: &mut std::process::Command, name: &str, value: Option<&str>) {

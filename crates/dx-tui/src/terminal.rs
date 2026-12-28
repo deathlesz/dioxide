@@ -147,42 +147,8 @@ fn is_ui_thread(current: ThreadId, ui: ThreadId) -> bool {
     current == ui
 }
 
-/// Render already sanitized cells, padding by terminal columns rather than bytes.
-pub fn aligned_rows<const N: usize>(rows: &[[String; N]], separators: [&str; N]) -> String {
-    let width = |s: &str| ratatui::text::Span::raw(s).width();
-    let mut widths = [0; N];
-    for row in rows {
-        for (max, cell) in widths.iter_mut().zip(row).take(N - 1) {
-            *max = (*max).max(width(cell));
-        }
-    }
-    let mut out = String::new();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            out.push_str(cell);
-            if i + 1 < N {
-                out.extend(std::iter::repeat_n(' ', widths[i] - width(cell)));
-                out.push_str(separators[i]);
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn aligns_wide_and_combining_text_by_terminal_cells() {
-        let rows = [
-            ["界".to_owned(), "x".to_owned()],
-            ["e\u{301}".to_owned(), "y".to_owned()],
-        ];
-        assert_eq!(
-            super::aligned_rows(&rows, ["  ", ""]),
-            "界  x\ne\u{301}   y\n"
-        );
-    }
 
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};

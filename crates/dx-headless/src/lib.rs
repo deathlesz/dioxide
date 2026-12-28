@@ -2,7 +2,6 @@
 pub mod exit;
 mod output;
 mod run;
-pub mod text;
 
 pub use run::{RunInput, run, swarm_command_guidance};
 

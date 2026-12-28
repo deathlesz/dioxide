@@ -1644,13 +1644,6 @@ pub(super) fn short_failure_reason(message: &str) -> String {
     bounded
 }
 
-pub fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0)
-}
-
 /// A short elapsed time: `4.0s`, `1m20s`, `1h05m`.
 pub fn format_elapsed(ms: u128) -> String {
     let seconds = ms / 1000;

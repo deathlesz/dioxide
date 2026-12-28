@@ -22,7 +22,7 @@ dx (binary, CLI, wiring)
         └── dx-sandbox    Bubblewrap sandbox and codemode isolation
 ```
 
-There are no frontend dependencies in `dx-core` or `dx-session`, and core knows nothing about terminals, HTTP, or process management. Frontends never call providers or tools directly; they drive `dx-session` through a typed handle and consume ordered events.
+There are no frontend dependencies in `dx-core` or `dx-session`, and core knows nothing about terminals, HTTP, or process management. Frontends never call providers or tools directly; they drive `dx-session` through a typed handle and consume ordered events. `dx` makes the three frontend crates optional through the default `tui`, `headless`, and `acp` Cargo features; a disabled frontend's dependency and subcommand are omitted while CLI-only commands still build.
 
 ## Crates
 

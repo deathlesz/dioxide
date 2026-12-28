@@ -699,3 +699,71 @@ fn useful_global_options_remain_accepted() {
     ]);
     assert!(skills.status.success(), "{}", stderr(&skills));
 }
+
+#[cfg(not(feature = "tui"))]
+#[test]
+fn feature_bare_invocation_without_tui_reports_missing_interface() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&[]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("does not include the full-screen interface"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[cfg(not(feature = "acp"))]
+#[test]
+fn feature_acp_command_is_hidden_without_acp() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["acp", "--help"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let bash = stdout(&fixture.run(&["completions", "bash"]));
+    assert!(!bash.contains("dx,acp)"), "{bash}");
+}
+
+#[cfg(not(feature = "headless"))]
+#[test]
+fn feature_run_command_is_hidden_without_headless() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["run", "--help"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let bash = stdout(&fixture.run(&["completions", "bash"]));
+    assert!(!bash.contains("dx,run)"), "{bash}");
+}
+
+#[cfg(not(any(feature = "tui", feature = "headless", feature = "acp")))]
+#[test]
+fn feature_cli_commands_smoke_without_frontends() {
+    let fixture = Fixture::new();
+
+    for args in [
+        &["config", "path"][..],
+        &["sessions", "--json"],
+        &["trust", "list"],
+        &["login", "--help"],
+        &["completions", "bash"],
+    ] {
+        let output = fixture.run(args);
+        assert!(
+            output.status.success(),
+            "dx {} failed: {}",
+            args.join(" "),
+            stderr(&output)
+        );
+    }
+
+    let doctor = fixture.run(&["doctor", "--json"]);
+    assert!(
+        matches!(doctor.status.code(), Some(0) | Some(1)),
+        "dx doctor failed without a report: {}",
+        stderr(&doctor)
+    );
+    let report = stdout(&doctor);
+    assert!(report.contains("\"schema_version\""), "{report}");
+    assert!(report.contains("images: not built"), "{report}");
+}

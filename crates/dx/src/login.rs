@@ -2,8 +2,8 @@
 use dx_core::Secret;
 use dx_http::ProxyPolicy;
 use dx_session::auth::{self, AuthError, MAX_API_KEY_LEN};
+use dx_session::browser::open_browser;
 use dx_session::chatgpt_auth::{Error, MAX_CALLBACK, begin};
-use dx_tui::open_browser;
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 

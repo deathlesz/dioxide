@@ -1669,7 +1669,7 @@ fn render_session_picker(frame: &mut Frame, area: Rect, state: &AppState, select
                 return vec![hint_line(theme, placeholder)];
             }
 
-            let now = crate::state::now_seconds();
+            let now = dx_session::state::unix_seconds();
             let ages: Vec<_> = rows[window.clone()]
                 .iter()
                 .map(|session| crate::state::format_age(session.last_message_at, now))
@@ -4049,7 +4049,10 @@ mod tests {
             let screen = draw_board(&mut state, width, height);
             assert!(
                 screen.lines().any(|row| row.contains("> Task 15:")
-                    && row.contains(&crate::state::format_age(1, crate::state::now_seconds()))),
+                    && row.contains(&crate::state::format_age(
+                        1,
+                        dx_session::state::unix_seconds(),
+                    ))),
                 "{screen}"
             );
             assert!(

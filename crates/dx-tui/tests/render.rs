@@ -2485,7 +2485,7 @@ fn the_model_picker_filters_and_reports_an_empty_result() {
 #[test]
 fn the_session_picker_lists_titles_ages_and_orders_by_recency() {
     let mut app = state();
-    let now = dx_tui::now_seconds();
+    let now = dx_session::state::unix_seconds();
 
     // Published oldest-message-first on purpose: the picker orders by recency,
     // not by the order the snapshot happened to use.
@@ -7665,7 +7665,7 @@ fn resume_and_model_suggestions_align_without_session_ids() {
             .filter(|character| !character.is_whitespace())
             .collect()
     };
-    let now = dx_tui::now_seconds();
+    let now = dx_session::state::unix_seconds();
     let mut app = state();
     app.apply_sessions(dx_tui::bridge::SessionSnapshot::Loaded {
         sessions: vec![

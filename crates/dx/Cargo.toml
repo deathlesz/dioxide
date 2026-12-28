@@ -14,18 +14,24 @@ publish.workspace = true
 name = "dx"
 path = "src/main.rs"
 
+[features]
+default = ["acp", "headless", "tui"]
+acp = ["dep:dx-acp"]
+headless = ["dep:dx-headless"]
+tui = ["dep:dx-tui"]
+
 [dependencies]
 futures-util.workspace = true
 crossterm.workspace = true
-dx-acp.workspace = true
+dx-acp = { workspace = true, optional = true }
 dx-core.workspace = true
 dx-session.workspace = true
 dx-litellm.workspace = true
-dx-headless.workspace = true
+dx-headless = { workspace = true, optional = true }
 dx-http.workspace = true
 dx-mcp.workspace = true
 dx-sandbox.workspace = true
-dx-tui.workspace = true
+dx-tui = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete.workspace = true
 serde.workspace = true
@@ -33,6 +39,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 dx-tools.workspace = true

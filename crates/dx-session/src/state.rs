@@ -54,8 +54,8 @@ impl StatePaths {
     }
 }
 
-/// Wall-clock Unix seconds for local sidecar records.
-pub(crate) fn unix_seconds() -> u64 {
+/// Wall-clock Unix seconds for local sidecar records and CLI display.
+pub fn unix_seconds() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     SystemTime::now()

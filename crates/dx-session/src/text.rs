@@ -2,7 +2,7 @@
 //!
 //! Model output, file contents, skill metadata, and session titles can carry
 //! control characters. The TUI's cell buffer and `--format json` neutralize
-//! them; the text renderer must do the same before writing to a terminal.
+//! them; CLI and text renderers must do the same before writing to a terminal.
 
 /// Escape every control character except newline and tab.
 pub fn terminal_safe(text: &str) -> String {
