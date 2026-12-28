@@ -13,7 +13,7 @@ use dx_core::message::Message;
 use dx_core::policy::Mode;
 use serde_json::json;
 
-use crate::listing::{SessionRow, scan_session_rows};
+use crate::listing::{SessionRow, scan_session_rows, session_rows};
 use crate::private_state;
 use crate::session::{self, LoadedSession, SessionError, SessionId};
 use crate::state::StatePaths;
@@ -388,10 +388,11 @@ pub fn latest_session_for_project(paths: &StatePaths, project_root: &Path) -> Op
     let canonical_root =
         std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
 
-    session::summaries(paths)
-        .into_iter()
-        .find(|listing| listing.project_root == canonical_root)
-        .map(|listing| listing.id)
+    let (rows, _) = session_rows(paths).ok()?;
+
+    rows.into_iter()
+        .find(|row| row.project_root == canonical_root)
+        .map(|row| row.id)
 }
 
 /// Whether a saved session holds a prompt and can be resumed.

@@ -309,7 +309,18 @@ pub fn parse() -> Cli {
     let command = scoped_command();
     let matches = command.get_matches();
 
-    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+
+    // Clap checks conflicts before merging globals from opposite sides of a subcommand.
+    if cli.continue_session && cli.resume.is_some() {
+        clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "'--continue' cannot be used with '--resume <ID>'",
+        )
+        .exit();
+    }
+
+    cli
 }
 
 /// Render one shell completion script from the same scoped command surface.

@@ -654,7 +654,7 @@ async fn continue_resumes_the_latest_session_and_headless_prints_no_resume_hint(
 }
 
 #[test]
-fn continue_without_saved_sessions_and_with_resume_are_rejected() {
+fn continue_without_saved_sessions_is_rejected() {
     let fixture = Fixture::new();
     let victim = fixture.home.path().join("linked-victim");
     fixture.write_journal_at(&victim, "linked", 1_000, &[("user", "linked prompt")]);
@@ -675,22 +675,65 @@ fn continue_without_saved_sessions_and_with_resume_are_rejected() {
     assert_eq!(no_sessions.status.code(), Some(1));
     let stderr = stdout(&no_sessions.stderr);
     assert!(stderr.contains("no saved sessions to continue"), "{stderr}");
+}
 
-    let conflict = fixture
-        .command()
-        .args([
-            "--continue",
-            "--resume",
-            "session-1",
-            "--model",
-            "litellm:vendor/test-model",
-            "run",
-            "hello",
-        ])
-        .assert()
-        .failure();
-    let stderr = stdout(&conflict.get_output().stderr);
-    assert!(stderr.contains("cannot be used with"), "{stderr}");
+#[test]
+fn continue_conflicts_with_resume_across_run() {
+    let fixture = Fixture::new();
+    fixture.write_session("recent", 1, &[("user", "prompt")]);
+
+    for args in [
+        ["--continue", "run", "--resume", "recent", "hello"],
+        ["--resume", "recent", "run", "--continue", "hello"],
+        ["--continue", "--resume", "recent", "run", "hello"],
+    ] {
+        let conflict = fixture.command().args(args).assert().code(2);
+        let stderr = stdout(&conflict.get_output().stderr);
+        assert!(stderr.contains("cannot be used with"), "{stderr}");
+    }
+}
+
+#[test]
+fn continue_uses_active_messages_beyond_the_picker_preview() {
+    use std::io::Write;
+
+    let fixture = Fixture::new();
+    fixture.write_session("small", 9, &[("user", "other")]);
+    let small = fixture.session_dir("small").join("journal.jsonl");
+    let journal = std::fs::read_to_string(&small).unwrap();
+    std::fs::write(small, journal.replace("litellm:", "openrouter:")).unwrap();
+
+    fixture.write_session(
+        "large",
+        0,
+        &[("user", "first"), ("assistant", &"x".repeat(4_200_000))],
+    );
+    let mut large = std::fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.session_dir("large").join("journal.jsonl"))
+        .unwrap();
+    let message = json!({
+        "v": 1, "at": 30, "kind": "message",
+        "message": {"role": "user", "content": [{"kind": "text", "text": "second"}]}
+    });
+    let rewind = json!({
+        "v": 1, "at": 31, "kind": "rewind", "user_index": 1,
+        "keep_messages": 2, "keep_conversation": 2, "prompt": "second"
+    });
+
+    for (record, route) in [(message, "LiteLLM"), (rewind, "OpenRouter")] {
+        writeln!(large, "{record}").unwrap();
+        let result = fixture
+            .command()
+            .args(["--continue", "run", "hello"])
+            .assert()
+            .code(2);
+        let stderr = stdout(&result.get_output().stderr);
+        assert!(
+            stderr.contains(&format!("{route} credentials are missing")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
