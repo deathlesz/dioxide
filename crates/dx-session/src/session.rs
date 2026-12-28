@@ -2038,6 +2038,20 @@ pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSessio
     Ok(loaded)
 }
 
+/// Rank only journals whose accepted prefix could be resumed in this project.
+pub(crate) fn continuation_time(
+    paths: &StatePaths,
+    id: &SessionId,
+    project_root: &Path,
+) -> Option<u64> {
+    let path = checked_journal_path(paths, id).ok()?;
+    let mut file = open_regular_nofollow(&path).ok()?;
+    let (loaded, _) = load::inspect_trailing(&mut file, &path, project_root).ok()?;
+    check_session_id(&loaded, id).ok()?;
+
+    has_prompt(&loaded.conversation).then_some(loaded.last_message_at.max(loaded.header.created_at))
+}
+
 fn check_session_id(loaded: &LoadedSession, id: &SessionId) -> Result<(), SessionError> {
     if &loaded.header.id != id {
         return Err(SessionError::Corrupt {

@@ -257,19 +257,29 @@ async fn missing_saved_credentials_leave_repairable_journals_unchanged() {
     let torn = format!("{original}{{\"kind\":");
     let missing =
         "dx: LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.\n";
-    let no_session = format!(
-        "dx: no saved sessions to continue for {}\n",
-        project.dir.path().canonicalize().unwrap().display()
-    );
+    // A strict scan would silently select a different billing route.
+    let older = project.state().join("sessions/older");
+    std::fs::create_dir(&older).unwrap();
+    let header = json!({
+        "v": 1, "kind": "header", "session_id": "older", "project_root": project.dir.path(),
+        "created_at": 1, "model": "openrouter:vendor/other", "mode": "coding"
+    });
+    let prompt = json!({
+        "v": 1, "kind": "message", "at": 2,
+        "message": {"role": "user", "content": [{"kind": "text", "text": "older"}]}
+    });
+    let older = older.join("journal.jsonl");
+    let healthy = format!("{header}\n{prompt}\n");
+    std::fs::write(&older, &healthy).unwrap();
+
     let resume = &["--resume", id.as_str()][..];
     let latest = &["--continue"][..];
 
-    for (before, target, code, stderr) in [
-        (unterminated, resume, 2, missing),
-        (unterminated, latest, 2, missing),
-        (&torn, resume, 2, missing),
-        // Read-only discovery skips malformed JSON before credential preflight.
-        (&torn, latest, 1, no_session.as_str()),
+    for (before, target) in [
+        (unterminated, resume),
+        (unterminated, latest),
+        (&torn, resume),
+        (&torn, latest),
     ] {
         std::fs::write(&journal, before).unwrap();
         project
@@ -278,9 +288,10 @@ async fn missing_saved_credentials_leave_repairable_journals_unchanged() {
             .args(target)
             .args(["run", "continue"])
             .assert()
-            .code(code)
+            .code(2)
             .stdout("")
-            .stderr(stderr.to_owned());
+            .stderr(missing);
+        assert_eq!(std::fs::read_to_string(&older).unwrap(), healthy);
         assert_eq!(
             std::fs::read(&journal).unwrap(),
             before.as_bytes(),

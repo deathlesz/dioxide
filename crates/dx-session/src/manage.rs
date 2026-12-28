@@ -13,7 +13,7 @@ use dx_core::message::Message;
 use dx_core::policy::Mode;
 use serde_json::json;
 
-use crate::listing::{SessionRow, scan_session_rows, session_rows};
+use crate::listing::{SessionRow, scan_session_rows};
 use crate::private_state;
 use crate::session::{self, LoadedSession, SessionError, SessionId};
 use crate::state::StatePaths;
@@ -385,14 +385,16 @@ fn prune_candidate(
 
 /// The newest saved session belonging to `project_root`, for `--continue`.
 pub fn latest_session_for_project(paths: &StatePaths, project_root: &Path) -> Option<SessionId> {
-    let canonical_root =
-        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    session::root_session_ids(paths)
+        .ok()?
+        .into_iter()
+        .filter_map(|id| {
+            let at = session::continuation_time(paths, &id, project_root)?;
 
-    let (rows, _) = session_rows(paths).ok()?;
-
-    rows.into_iter()
-        .find(|row| row.project_root == canonical_root)
-        .map(|row| row.id)
+            Some((std::cmp::Reverse(at), id))
+        })
+        .min()
+        .map(|(_, id)| id)
 }
 
 /// Whether a saved session holds a prompt and can be resumed.
@@ -443,6 +445,21 @@ mod tests {
             .expect("journal");
 
         id
+    }
+
+    #[test]
+    fn continuation_inspects_a_torn_tail_but_prune_refuses_it() {
+        let (_dir, paths) = fixture();
+        let id = write_session(&paths, "torn", 10);
+        let path = paths.journal_path(id.as_str());
+        let torn = format!("{}{{", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &torn).unwrap();
+
+        assert_eq!(latest_session_for_project(&paths, &paths.root), Some(id));
+        let report = prune_sessions(&paths, 20).unwrap();
+        assert!(report.removed.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), torn);
     }
 
     #[test]
