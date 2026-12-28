@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1045,10 +1045,27 @@ impl JournalCandidate {
             .map_err(|error| SessionError::Io(std::io::Error::other(error)))?
     }
 
+    fn check_journal_identity(&self) -> Result<(), SessionError> {
+        checked_session_dir(&self.paths, &self.id)?;
+        let current = std::fs::symlink_metadata(self.paths.journal_path(self.id.as_str()))?;
+        let opened = self.file.metadata()?;
+
+        if !current.is_file() || (current.dev(), current.ino()) != (opened.dev(), opened.ino()) {
+            return Err(SessionError::Unsafe(format!(
+                "session `{}` journal changed during resume",
+                self.id
+            )));
+        }
+
+        Ok(())
+    }
+
     fn accept_blocking(mut self) -> Result<(SessionJournal, LoadedSession), SessionError> {
+        self.check_journal_identity()?;
         load::apply_trailing_repair(&mut self.file, self.repair)?;
         self.file
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        self.check_journal_identity()?;
 
         let Self {
             paths,
@@ -3001,7 +3018,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn accepting_a_candidate_does_not_chmod_a_replacement_symlink_target() {
+    async fn accepting_a_candidate_rejects_replaced_journals_before_repair() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let (dir, project, state, ledger) = fixture();
@@ -3017,6 +3034,23 @@ mod tests {
         .unwrap();
         let id = journal.id().clone();
         drop(journal);
+        let path = state.journal_path(id.as_str());
+        let torn = format!("{}{{", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &torn).unwrap();
+        let candidate = SessionJournal::open_candidate(&state, &id, &project, Arc::clone(&ledger))
+            .await
+            .unwrap();
+        let original = dir.path().join("original");
+        std::fs::rename(&path, &original).unwrap();
+        std::fs::write(&path, &torn).unwrap();
+
+        assert!(matches!(
+            candidate.accept().await,
+            Err(SessionError::Unsafe(_))
+        ));
+        assert_eq!(std::fs::read_to_string(original).unwrap(), torn);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), torn);
+
         let candidate = SessionJournal::open_candidate(&state, &id, &project, ledger)
             .await
             .unwrap();
@@ -3024,11 +3058,13 @@ mod tests {
         let target = dir.path().join("target");
         std::fs::write(&target, b"unrelated").unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let path = state.journal_path(id.as_str());
         std::fs::remove_file(&path).unwrap();
         symlink(&target, path).unwrap();
 
-        candidate.accept().await.unwrap();
+        assert!(matches!(
+            candidate.accept().await,
+            Err(SessionError::Unsafe(_))
+        ));
         assert_eq!(
             std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o644
