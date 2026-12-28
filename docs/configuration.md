@@ -72,6 +72,10 @@ dx config set provider.model openrouter:anthropic/claude-sonnet-4
 dx config unset provider.model
 ```
 
+## `[telegram]`
+
+`allowed_user_ids` is an array of positive integer Telegram user IDs (default `[]`). Only the user file and explicit `--config` may set it. A higher layer replaces the list, as does repeated `--allow-user` on [`dx telegram`](telegram.md). An empty list prevents startup. Even trusted project and system files cannot grant access. Set `DX_TELEGRAM_BOT_TOKEN` in the launch environment only; never put the token in TOML.
+
 ## `[provider]`
 
 | Key | Type | Default | Notes |
@@ -220,7 +224,7 @@ Choose exactly one transport:
 | `headers` | map<string, string> | remote | Header name to environment variable *name*. |
 | `plan` | string | both | `"mutating"` (default) denies this server's tools in plan mode; `"read-only"` allows them. Only mark a server read-only when it actually is. |
 
-Credential variable names may not use provider credential variables (`OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, `LITELLM_API_KEY`, `OPENAI_API_KEY`, `DX_CHATGPT_ACCOUNT_ID`, `DX_CHATGPT_*_TOKEN`). Variables named in server config are automatically added to shell denials. Local plan-mode servers receive no `pass_env`; remote read-only depends on the server itself.
+Credential variable names may not use provider credential variables (`OPENROUTER_API_KEY`, `OPENCODE_GO_API_KEY`, `LITELLM_API_KEY`, `OPENAI_API_KEY`, `DX_CHATGPT_ACCOUNT_ID`, `DX_CHATGPT_*_TOKEN`, `DX_TELEGRAM_BOT_TOKEN`). Variables named in server config are automatically added to shell denials. Local plan-mode servers receive no `pass_env`; remote read-only depends on the server itself.
 
 ## Example
 

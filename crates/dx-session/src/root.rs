@@ -86,7 +86,7 @@ pub fn discover_with(launch: &Path, git: Option<&Path>) -> Result<RootInfo, Root
         });
     };
 
-    let output = std::process::Command::new(git)
+    let output = git_command(git)
         .arg("-C")
         .arg(&launch)
         .args(["rev-parse", "--show-toplevel"])
@@ -177,9 +177,23 @@ pub fn branch(launch: &Path) -> Option<String> {
     branch_with(launch, &git)
 }
 
+/// Git can launch repository-controlled hooks, filters and credential helpers.
+pub(crate) fn git_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    for name in dx_core::CREDENTIAL_VARIABLES {
+        command.env_remove(name);
+    }
+    for name in std::env::vars_os().map(|(name, _)| name) {
+        if name.to_str().is_some_and(dx_core::is_credential_variable) {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 /// Branch detection with an explicit git program.
 pub fn branch_with(launch: &Path, git: &Path) -> Option<String> {
-    let output = std::process::Command::new(git)
+    let output = git_command(git)
         .arg("-C")
         .arg(launch)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
@@ -271,6 +285,15 @@ mod tests {
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
         git(dir, &["add", "README.md"]);
         git(dir, &["commit", "--quiet", "-m", "initial"]);
+    }
+
+    #[test]
+    fn git_subprocesses_do_not_inherit_the_telegram_token() {
+        let cmd = super::git_command("git");
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "DX_TELEGRAM_BOT_TOKEN" && value.is_none())
+        );
     }
 
     #[test]

@@ -114,6 +114,50 @@ fn line<'a>(text: &'a str, prefix: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing line starting `{prefix}` in:\n{text}"))
 }
 
+#[cfg(feature = "telegram")]
+#[test]
+fn telegram_rejects_project_and_system_grants_and_requires_a_secret() {
+    let f = ConfigFixture::new();
+    let acl = "[telegram]\nallowed_user_ids = [7, 9]\n";
+    f.write_file(&f.system_config(), acl);
+    f.write_file(&f.project_config(), acl);
+    let launch = |args: &[&str]| {
+        f.command()
+            .env_remove("DX_TELEGRAM_BOT_TOKEN")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = launch(&["telegram", "--trust-project"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --allow-user"));
+    for args in [
+        vec!["telegram", "--allow-user", "123"],
+        vec!["telegram", "--allow-user", "123", "--allow-user", "456"],
+    ] {
+        let out = launch(&args);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("DX_TELEGRAM_BOT_TOKEN"));
+    }
+    f.write_file(&f.user_config(), acl);
+    let out = launch(&["telegram"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("DX_TELEGRAM_BOT_TOKEN"));
+    f.write_file(&f.explicit_config(), "[telegram]\nallowed_user_ids=[]\n");
+    let out = launch(&[
+        "telegram",
+        "--config",
+        f.explicit_config().to_str().unwrap(),
+    ]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --allow-user"));
+    let out = f
+        .command()
+        .args(["telegram"])
+        .env("DX_TELEGRAM_BOT_TOKEN", "sensitive/token")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("sensitive"));
+}
+
 #[test]
 fn config_show_reports_effective_sources_and_defaults() {
     let fixture = ConfigFixture::new();

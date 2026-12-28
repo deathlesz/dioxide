@@ -351,8 +351,22 @@ impl SessionHandle {
     }
 
     pub async fn submit(&self, prompt: Prompt) -> Result<TurnTicket, SessionError> {
-        self.request(|reply| ActorCommand::Submit { prompt, reply })
-            .await
+        self.request(|reply| ActorCommand::Submit {
+            prompt,
+            reply,
+            idle_only: false,
+        })
+        .await
+    }
+
+    /// Reject instead of queueing a text-only follow-up if a turn started during upload.
+    pub async fn submit_if_idle(&self, prompt: Prompt) -> Result<TurnTicket, SessionError> {
+        self.request(|reply| ActorCommand::Submit {
+            prompt,
+            reply,
+            idle_only: true,
+        })
+        .await
     }
 
     pub async fn steer(&self, text: String) -> Result<(), SessionError> {
@@ -435,8 +449,24 @@ impl SessionHandle {
         mode: Option<Mode>,
         seed: Option<String>,
     ) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::NewSession { mode, seed, reply })
-            .await
+        self.request(|reply| ActorCommand::NewSession {
+            mode,
+            seed,
+            reply,
+            idle_only: false,
+        })
+        .await
+    }
+
+    /// Reject a reset during an active turn rather than scheduling it at the boundary.
+    pub async fn new_session_if_idle(&self) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::NewSession {
+            mode: None,
+            seed: None,
+            reply,
+            idle_only: true,
+        })
+        .await
     }
 
     pub async fn remove_attachment(&self, id: String) -> Result<(), SessionError> {
@@ -499,6 +529,11 @@ impl SessionHandle {
     /// request; the terminal details view reads [`Self::inspect_process`].
     pub async fn process_output(&self, id: String) -> Result<ProcessOutput, SessionError> {
         self.request(|reply| ActorCommand::ProcessOutput { id, reply })
+            .await
+    }
+
+    pub async fn swarm_view(&self) -> Result<Option<super::requests::SwarmView>, SessionError> {
+        self.request(|reply| ActorCommand::SwarmView { reply })
             .await
     }
 

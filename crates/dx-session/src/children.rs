@@ -1991,6 +1991,7 @@ pub(crate) mod tests {
 
     pub(crate) fn test_settings() -> crate::config::Settings {
         crate::config::Settings {
+            telegram_users: vec![],
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
             warming: crate::config::WarmingSettings::default(),

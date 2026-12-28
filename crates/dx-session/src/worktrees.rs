@@ -138,7 +138,7 @@ impl GitWorktrees {
     ///
     /// Only landing requires a clean integration tree. Spawns report ignored paths.
     async fn tree_status(&self) -> Result<TreeStatus, WorktreeError> {
-        let output = tokio::process::Command::new("git")
+        let output = tokio::process::Command::from(crate::root::git_command("git"))
             .arg("-C")
             .arg(&self.repo)
             .args([
@@ -173,7 +173,7 @@ impl GitWorktrees {
     /// so the directory listing alone would miss it.
     async fn branch_agents(&self) -> Result<Vec<AgentId>, String> {
         let prefix = format!("refs/heads/dx/{}/", self.session);
-        let output = tokio::process::Command::new("git")
+        let output = tokio::process::Command::from(crate::root::git_command("git"))
             .arg("-C")
             .arg(&self.repo)
             .args(["for-each-ref", "--format=%(refname)"])
@@ -246,7 +246,7 @@ impl GitWorktrees {
             )));
         }
 
-        let output = tokio::process::Command::new("git")
+        let output = tokio::process::Command::from(crate::root::git_command("git"))
             .arg("-C")
             .arg(&self.repo)
             .args(["worktree", "add", "-b"])
@@ -441,7 +441,7 @@ impl Worktrees for GitWorktrees {
     }
 
     async fn remove(&self, worktree: &Worktree) -> Result<(), WorktreeError> {
-        let output = tokio::process::Command::new("git")
+        let output = tokio::process::Command::from(crate::root::git_command("git"))
             .arg("-C")
             .arg(&self.repo)
             .args(["worktree", "remove", "--force"])
@@ -744,7 +744,7 @@ impl Worktrees for SessionWorktrees {
 /// Blocking on purpose: this is used only during setup, and `discover` runs
 /// before the executor takes over.
 fn git_output(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let output = std::process::Command::new("git")
+    let output = crate::root::git_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -805,7 +805,7 @@ impl GitCall {
 /// Settings go through `-c` rather than a configuration file: a landing fills in
 /// a missing commit identity without ever writing to the user's Git config.
 async fn git_call(dir: &Path, settings: &[&str], args: &[&str]) -> Result<GitCall, String> {
-    let mut command = tokio::process::Command::new("git");
+    let mut command = tokio::process::Command::from(crate::root::git_command("git"));
 
     command.arg("-C").arg(dir);
 

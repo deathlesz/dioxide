@@ -8,6 +8,7 @@
 dx (binary, CLI, wiring)
 ├── dx-tui        full-screen terminal frontend
 ├── dx-headless   noninteractive `dx run` frontend
+├── dx-telegram   private Telegram bot frontend (`dx telegram`)
 └── dx-acp        Agent Client Protocol stdio frontend (`dx acp`)
         │
         ▼
@@ -22,7 +23,7 @@ dx (binary, CLI, wiring)
         └── dx-sandbox    Bubblewrap sandbox and codemode isolation
 ```
 
-There are no frontend dependencies in `dx-core` or `dx-session`, and core knows nothing about terminals, HTTP, or process management. Frontends never call providers or tools directly; they drive `dx-session` through a typed handle and consume ordered events. `dx` makes the three frontend crates optional through the default `tui`, `headless`, and `acp` Cargo features; a disabled frontend's dependency and subcommand are omitted while CLI-only commands still build.
+There are no frontend dependencies in `dx-core` or `dx-session`, and core knows nothing about terminals, HTTP, or process management. Frontends never call providers or tools directly; they drive `dx-session` through a typed handle and consume ordered events. `dx` makes the four frontend crates optional through the default `tui`, `headless`, `telegram`, and `acp` Cargo features; a disabled frontend's dependency and subcommand are omitted while CLI-only commands still build.
 
 ## Crates
 
@@ -33,6 +34,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 | `dx-session` | Shared application runtime: session actor, command/event boundary, journal persistence, config/trust/skills, route/auth/catalog, tool composition, MCP lifecycle, child runtime, swarms, worktrees, compaction/warming. |
 | `dx-tui` | Terminal frontend: input loop, state/transcript projection, rendering, bridge to the session actor, questions, notifications, images/clipboard. |
 | `dx-headless` | `dx run` frontend: prompt submission, ordered event pump, text/versioned JSONL output, signals and exit codes. |
+| `dx-telegram` | Telegram long polling, private sender checks, delivery, interactive questions and per-user session adapters. |
 | `dx-acp` | `dx acp` frontend over stdio: ACP v1/experimental v2 SDK router and handlers, session lifecycle, event/plan updates, form-elicitation question bridge, client MCP validation, stderr diagnostics. |
 | `dx-tools` | Built-in tool implementations: files, edit, shell, managed processes, skills, recall, tasks, agent/swarm controls, questions, plans. |
 | `dx-http` | Shared TLS roots, proxy policy, capped body reads, SSE framing. |
@@ -67,6 +69,7 @@ There are no frontend dependencies in `dx-core` or `dx-session`, and core knows 
 - **TUI** (`dx-tui`) owns terminal input, state, rendering, question routing, image/clipboard services, and local UI state (transcript scroll, expansion, composer draft). It translates input to `TuiCommand`, sends it through the bridge, and updates state from events/snapshots. `Esc` cancels; `Ctrl-C` also pauses members; rewind and fork are orchestrations over session commands.
 - **Headless** (`dx-headless`) is the minimal noninteractive consumer. It opens the session with `IdleWake::CallerDriven` and no interactive question handler, pumps the ordered event stream to text or JSONL, maps outcomes to exit codes, and rejects `/swarm` and active-swarm resume.
 - **ACP** (`dx-acp`) sits beside `dx-headless` as a `dx-session` consumer for editors. It owns stdio JSON-RPC transport and v1/v2 protocol mapping through the official SDK router, session lifecycle and event/plan translation, the form-elicitation `QuestionRouter` bridge, and client MCP validation/trust; it opens sessions with `IdleWake::CallerDriven`, refuses active-swarm and pending-input resume, shuts down all open sessions on EOF/connection close, and keeps execution policy in `dx-session`/`dx-core`.
+- **Telegram** (`dx-telegram`) authenticates updates before routing to bounded per-user queues. Each worker drives one fresh session with automatic wakes and a question router; the ordered event reader and network delivery run separately. Interactive syntax, discovery readiness and foreground signals are shared through `dx-session`.
 - A future frontend should sit beside `dx-headless` as a `dx-session` consumer, implement `QuestionRouter`, choose idle-wake/resume capabilities, and never move execution policy into the frontend.
 
 ## Providers and transport

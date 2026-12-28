@@ -68,6 +68,7 @@ let
       };
     };
     tools.lazy_mcp = false;
+    telegram.allowed_user_ids = [ 123456789 ];
     network.proxy = "socks5h://127.0.0.1:1080";
     agents.roles = {
       empty = {
@@ -256,6 +257,10 @@ let
     {
       failed = !systemRejects { mcp.servers.demo.command = [ "demo" ]; };
       message = "NixOS: mcp.servers is accepted in the system scope";
+    }
+    {
+      failed = !systemRejects { telegram.allowed_user_ids = [ 123 ]; };
+      message = "NixOS: system configuration must not grant Telegram access";
     }
     {
       failed = !systemRejects { tools.lazy_mcp = false; };

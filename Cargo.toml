@@ -28,6 +28,11 @@ dx-session = { path = "crates/dx-session" }
 dx-sandbox = { path = "crates/dx-sandbox" }
 dx-mcp = { path = "crates/dx-mcp" }
 dx-acp = { path = "crates/dx-acp" }
+dx-telegram = { path = "crates/dx-telegram" }
+teloxide-core = { version = "0.13", default-features = false }
+# Teloxide's rustls feature adds ring alongside dx's AWS-LC, breaking
+# automatic provider selection in every other frontend.
+telegram-reqwest = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 dx-codemode-protocol = { path = "crates/dx-codemode-protocol" }
 
 agent-client-protocol = { version = "5.10.0", features = ["stdio", "unstable_protocol_v2"] }

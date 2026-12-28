@@ -83,6 +83,7 @@ pub const MAX_WARMING_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct FileConfig {
+    pub telegram: TelegramSection,
     pub provider: ProviderSection,
     pub network: NetworkConfig,
     pub agent: AgentSection,
@@ -94,6 +95,12 @@ pub struct FileConfig {
     pub swarm: SwarmSection,
     pub warming: WarmingSection,
     pub mcp: dx_mcp::McpSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelegramSection {
+    pub allowed_user_ids: Option<Vec<std::num::NonZeroU64>>,
 }
 
 /// Non-secret transport configuration. Still redact the unvalidated string:
@@ -409,6 +416,10 @@ impl FileConfig {
         } else {
             append_new_names(&mut self.tools.disabled, higher.tools.disabled);
         }
+        self.telegram.allowed_user_ids = higher
+            .telegram
+            .allowed_user_ids
+            .or(self.telegram.allowed_user_ids);
         self.tools.lazy_mcp = higher.tools.lazy_mcp.or(self.tools.lazy_mcp);
         self.tools.codemode_timeout_ms = higher
             .tools
@@ -692,6 +703,7 @@ pub struct SkillRoot {
 /// prints a key.
 #[derive(Debug, Clone)]
 pub struct Settings {
+    pub telegram_users: Vec<std::num::NonZeroU64>,
     pub root: RootInfo,
     /// Directory dx was launched from; shell commands start here.
     pub launch_dir: PathBuf,
@@ -1387,6 +1399,12 @@ fn load(
         let may_grant_authority = kind.may_grant_authority(project);
 
         if matches!(kind, LayerKind::System | LayerKind::Project)
+            && parsed.telegram.allowed_user_ids.take().is_some()
+        {
+            warnings.push("ignoring `telegram.allowed_user_ids`: only user configuration or --config may grant access".to_owned());
+        }
+
+        if matches!(kind, LayerKind::System | LayerKind::Project)
             && parsed.tools.lazy_mcp.take().is_some()
         {
             warnings.push(format!(
@@ -1496,6 +1514,7 @@ fn record_layer_sources(
         agents.worktree_root,
         agents.shared_target_dir,
         agents.wake_on_finish,
+        telegram.allowed_user_ids,
         tools.lazy_mcp,
         tools.codemode_timeout_ms,
         swarm.budget_usd,
@@ -1725,6 +1744,7 @@ fn restrict_untrusted_layer(
     restricted: &mut Vec<String>,
 ) {
     let FileConfig {
+        telegram: _,
         provider,
         network,
         agent,
@@ -2426,6 +2446,7 @@ fn resolve_inner<const REPORT: bool>(
     let mcp_startup_timeout = resolved_mcp.startup_timeout;
 
     let settings = Settings {
+        telegram_users: merged.telegram.allowed_user_ids.unwrap_or_default(),
         agents,
         swarm,
         warming,
@@ -2824,6 +2845,17 @@ fn build_setting_rows(
                 .collect::<Vec<_>>()
                 .join(", ")
         },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "telegram.allowed_user_ids",
+        settings
+            .telegram_users
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
     );
     push_setting(
         &mut rows,

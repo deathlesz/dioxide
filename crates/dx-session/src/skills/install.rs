@@ -6,7 +6,6 @@
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -379,7 +378,7 @@ fn stage(
 }
 
 fn clone(source: &str, target: &Path) -> Result<(), InstallError> {
-    let output = Command::new("git")
+    let output = crate::root::git_command("git")
         .args(["clone", "--quiet", "--no-hardlinks", "--"])
         .arg(source)
         .arg(target)
@@ -399,7 +398,7 @@ fn clone(source: &str, target: &Path) -> Result<(), InstallError> {
 }
 
 fn run_git(directory: Option<&Path>, args: &[&str]) -> Result<String, InstallError> {
-    let mut command = Command::new("git");
+    let mut command = crate::root::git_command("git");
 
     command.args(args).env("GIT_TERMINAL_PROMPT", "0");
 

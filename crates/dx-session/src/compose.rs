@@ -1329,6 +1329,7 @@ pub(crate) mod tests {
 
     pub(crate) fn settings() -> Settings {
         Settings {
+            telegram_users: vec![],
             agents: crate::config::AgentSettings::default(),
             swarm: crate::config::SwarmSettings::default(),
             warming: crate::config::WarmingSettings::default(),

@@ -167,6 +167,7 @@ mod tests {
                 "LITELLM_API_KEY".to_owned(),
                 "OPENAI_API_KEY".to_owned(),
                 "DX_CHATGPT_ACCOUNT_ID".to_owned(),
+                "DX_TELEGRAM_BOT_TOKEN".to_owned(),
                 "GITHUB_TOKEN".to_owned()
             ]
         );

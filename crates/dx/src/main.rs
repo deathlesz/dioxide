@@ -39,6 +39,8 @@ mod login;
 mod output;
 #[cfg(feature = "tui")]
 use dx_session::is_resumable;
+#[cfg(any(feature = "tui", feature = "headless"))]
+use dx_session::latest_session_for_project;
 use dx_session::{
     AuthSources, SENSITIVE_EXPORT_WARNING, SessionExportFormat, SessionId, auth, chatgpt_auth,
     delete_session as delete_saved_session, export_session as export_saved_session, providers,
@@ -46,8 +48,8 @@ use dx_session::{
     text::{terminal_safe, terminal_safe_line},
     trust,
 };
-#[cfg(any(feature = "tui", feature = "headless"))]
-use dx_session::{instructions, latest_session_for_project, runtime};
+#[cfg(any(feature = "tui", feature = "headless", feature = "telegram"))]
+use dx_session::{instructions, runtime};
 fn main() -> std::process::ExitCode {
     let cli = cli::parse();
 
@@ -80,6 +82,8 @@ fn main() -> std::process::ExitCode {
         }
         #[cfg(feature = "acp")]
         Some(Command::Acp) => "acp",
+        #[cfg(feature = "telegram")]
+        Some(Command::Telegram { .. }) => "telegram",
         #[cfg(feature = "headless")]
         Some(Command::Run(_)) => "headless",
         _ => "cli",
@@ -137,6 +141,10 @@ async fn run(cli: Cli, paths: &StatePaths) -> i32 {
         }
         #[cfg(feature = "acp")]
         Some(Command::Acp) => run_acp(&cli, paths).await,
+        #[cfg(feature = "telegram")]
+        Some(Command::Telegram { allow_user }) => run_telegram(&cli, paths, allow_user)
+            .await
+            .unwrap_or_else(|code| code),
         #[cfg(feature = "headless")]
         Some(Command::Run(args)) => run_headless(&cli, args, paths).await,
         Some(Command::Models(args)) => run_models(&cli, args, paths).await,
@@ -649,7 +657,7 @@ fn settings_for(
     startup.resolve(overrides, require_model, project)
 }
 
-#[cfg(any(feature = "tui", feature = "headless"))]
+#[cfg(any(feature = "tui", feature = "headless", feature = "telegram"))]
 fn startup_instructions(settings: &Settings) -> Result<instructions::Instructions, i32> {
     let snapshot = instructions::load(
         &settings.root.path,
@@ -704,6 +712,70 @@ fn apply_auth_detailed(
         print_diagnostic(error);
         exit::FAILURE
     })
+}
+
+#[cfg(feature = "telegram")]
+async fn run_telegram(
+    cli: &Cli,
+    paths: &StatePaths,
+    allowed: &[std::num::NonZeroU64],
+) -> Result<i32, i32> {
+    if cli.resume.is_some() || cli.continue_session {
+        eprintln!("dx: telegram cannot resume sessions");
+        return Err(exit::USAGE);
+    }
+
+    let mut settings = settings_for(
+        cli,
+        CliOverrides {
+            model: cli.model.clone(),
+            mode: cli.mode.map(Into::into),
+            max_steps: None,
+        },
+        false,
+        paths,
+    )?;
+    let users = if allowed.is_empty() {
+        &settings.telegram_users
+    } else {
+        allowed
+    };
+    let users = users
+        .iter()
+        .map(|id| id.get())
+        .collect::<std::collections::HashSet<_>>();
+    if users.is_empty() {
+        eprintln!("dx: set telegram.allowed_user_ids or pass --allow-user");
+        return Err(exit::USAGE);
+    }
+    let token = std::env::var("DX_TELEGRAM_BOT_TOKEN").unwrap_or_default();
+    if !dx_telegram::valid_token(&token) {
+        eprintln!("dx: set a valid DX_TELEGRAM_BOT_TOKEN");
+        return Err(exit::USAGE);
+    }
+
+    let instructions = startup_instructions(&settings)?;
+    let auth_sources = apply_auth(&mut settings, paths)?;
+    let paths = paths.clone();
+    let explicit_mode = cli.mode.is_some();
+    let options = move || runtime::OpenOptions {
+        paths: paths.clone(),
+        target: runtime::OpenTarget::New { lazy: true },
+        explicit_model: settings.model.is_some(),
+        explicit_mode,
+        remember_model: false,
+        settings: settings.clone(),
+        capabilities: runtime::Capabilities {
+            idle_wake: runtime::IdleWake::Automatic,
+            ..Default::default()
+        },
+        services: runtime::Services {
+            auth_sources,
+            instructions: instructions.clone(),
+            catalog: None,
+        },
+    };
+    Ok(dx_telegram::run(token, users, options).await)
 }
 
 #[cfg(feature = "acp")]

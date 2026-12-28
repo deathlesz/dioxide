@@ -854,6 +854,14 @@ async fn caller_driven_rejects_active_submit_and_stores_queued_followups() {
         .await
         .expect("first request arrives");
 
+    assert!(matches!(
+        handle.new_session_if_idle().await,
+        Err(SessionError::Busy(_))
+    ));
+    assert!(matches!(
+        handle.submit_if_idle(Prompt::new("image caption")).await,
+        Err(SessionError::Busy(_))
+    ));
     let error = handle
         .submit(Prompt::new("queued prompt"))
         .await
@@ -875,6 +883,10 @@ async fn caller_driven_rejects_active_submit_and_stores_queued_followups() {
         .expect("first turn completes");
     assert_eq!(first_outcome.finish, TurnFinish::Stop);
     assert_eq!(server.requests().len(), 1);
+    handle
+        .new_session_if_idle()
+        .await
+        .expect("idle reset succeeds");
     drop(handle);
 
     let loaded = load_read_only(&fixture.paths, &SessionId::parse(&session_id).unwrap())

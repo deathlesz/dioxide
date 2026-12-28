@@ -10,15 +10,15 @@ Global options may appear before or after a subcommand. Subcommand help and gene
 
 | Option | Effect | Shown on |
 | --- | --- | --- |
-| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `acp`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
+| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `acp`, `telegram`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 | `--log <LEVEL>`/`DX_LOG` | Diagnostics level (`error`, `warn`, `info`, `debug`, `trace`) | Every command (including `acp`) and the TUI (TUI writes to `$XDG_STATE_HOME/dx/logs/dx.log`) |
 | `--resume <ID>` | Resume an existing session by id | TUI, `run` |
 | `--continue` | Resume the most recent saved session for this project; conflicts with `--resume` | TUI, `run` |
-| `--mode coding\|plan` | Request a mode; only explicit input switches mode | TUI, `run`, `acp`, `config show`, `config validate` |
-| `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `acp`, `config show`, `config validate`, `doctor` |
-| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `acp`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
+| `--mode coding\|plan` | Request a mode; only explicit input switches mode | TUI, `run`, `acp`, `telegram`, `config show`, `config validate` |
+| `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `acp`, `telegram`, `config show`, `config validate`, `doctor` |
+| `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `acp`, `telegram`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 
-`acp` shows `--config`, `--log`, `--mode`, `--model`, and `--trust-project` (not `--resume` or `--continue`). `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
+`acp` and `telegram` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project` (not `--resume` or `--continue`). `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
 
 Scoping affects help and completion output only: global flags remain accepted at runtime for compatibility and are ignored by commands they do not affect.
 
@@ -28,6 +28,7 @@ Scoping affects help and completion output only: global flags remain accepted at
 | --- | --- |
 | `dx` | Full-screen TUI; requires stdin and stdout terminals. First launch on an unconfigured install opens guided setup. |
 | `dx run [OPTIONS] [PROMPT]` | Headless single-prompt run; see [Headless runs](#headless-runs). |
+| `dx telegram [--allow-user <ID>]…` | Foreground private bot; see [Telegram](telegram.md). |
 | `dx acp` | Native Agent Client Protocol frontend over stdin/stdout for editors; see [ACP](acp.md). |
 | `dx models [--json]` | List models available to the configured account. Contacts the provider/catalog endpoints. |
 | `dx login <route> [--url URL]` | Sign in to `chatgpt`, `openrouter`, `opencode-go`, or `litellm`. `--url` is LiteLLM-only. See [Authentication](authentication.md). |

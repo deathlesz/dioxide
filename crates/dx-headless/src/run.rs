@@ -20,7 +20,7 @@ use crate::output::{OutputWriter, SendOutcome, WRITER_SHUTDOWN_TIMEOUT, WriterSt
 use crate::{OutputFormat, exit};
 use dx_session::config::ConfigError;
 use dx_session::runtime::stream::{EventKind, SessionEvent};
-use dx_session::runtime::subscriptions::{CatalogSnapshot, McpSnapshot};
+use dx_session::runtime::{termination_signal, wait_discovery_ready};
 use dx_session::{
     Capabilities, IdleWake, OpenOptions, Prompt, ResumeRestrictions, SessionError, SessionHandle,
 };
@@ -542,39 +542,6 @@ async fn setup_and_turn(
     Ok(ticket.finish().await)
 }
 
-/// Wait for model metadata and MCP readiness before submitting the prompt.
-///
-/// Headless execution has no composer to queue behind discovery, and its
-/// caller expects the same cold-start settlement as the old one-shot build:
-/// no "waiting for model metadata" notice becomes part of the public stream.
-/// Subscriptions are opened before checking state so no transition is missed.
-async fn wait_discovery_ready(handle: &SessionHandle) {
-    let mut catalog = handle.watch_catalog();
-    let mut mcp = handle.watch_mcp();
-
-    loop {
-        let catalog_ready = !matches!(catalog.borrow_and_update().value, CatalogSnapshot::Pending);
-        let mcp_ready = !matches!(mcp.borrow_and_update().value, McpSnapshot::Pending);
-
-        if catalog_ready && mcp_ready {
-            return;
-        }
-
-        tokio::select! {
-            changed = catalog.changed(), if !catalog_ready => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            changed = mcp.changed(), if !mcp_ready => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
 fn report_setup_error(error: SessionError) -> i32 {
     eprintln!("dx: {error}");
     match error {
@@ -615,41 +582,6 @@ pub(crate) fn headless_exit_code(
         Ok(_) => exit::SUCCESS,
         Err(SessionError::Agent(dx_core::AgentError::Cancelled)) => exit::INTERRUPTED,
         Err(_) => exit::FAILURE,
-    }
-}
-
-/// The first termination signal (SIGINT, SIGTERM, or SIGHUP), as process exit
-/// code 128 + signal number.
-async fn termination_signal() -> i32 {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let Ok(mut interrupt) = signal(SignalKind::interrupt()) else {
-            std::future::pending::<()>().await;
-            unreachable!()
-        };
-        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
-            std::future::pending::<()>().await;
-            unreachable!()
-        };
-        let Ok(mut hangup) = signal(SignalKind::hangup()) else {
-            std::future::pending::<()>().await;
-            unreachable!()
-        };
-
-        tokio::select! {
-            _ = interrupt.recv() => exit::INTERRUPTED,
-            _ = terminate.recv() => exit::TERMINATED,
-            _ = hangup.recv() => exit::HUNG_UP,
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-
-        exit::INTERRUPTED
     }
 }
 

@@ -34,6 +34,8 @@ Use `nix build --no-link` to avoid a `result` symlink. Use `git add -N <file>` f
 
 ## Modules
 
+The default package includes [Telegram](telegram.md). Use `settings.telegram.allowed_user_ids = [ 123456789 ];` in user configuration. System configuration cannot grant access. Supply `DX_TELEGRAM_BOT_TOKEN` at launch, never in the Nix store.
+
 ### Usage
 
 Add `inputs.dx.url = "github:deathlesz/dioxide";` to your flake. Import either or both:

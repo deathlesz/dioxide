@@ -79,6 +79,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Control independent dx sessions from private Telegram chats.
+    #[cfg(feature = "telegram")]
+    Telegram {
+        /// Allowed numeric user ID. Repeat to replace the entire configured list.
+        #[arg(long)]
+        allow_user: Vec<std::num::NonZeroU64>,
+    },
+
     /// Serve the Agent Client Protocol over stdin/stdout for editors.
     #[cfg(feature = "acp")]
     Acp,
@@ -429,7 +437,9 @@ fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
         [] | ["run"] => ALL_GLOBALS,
         ["models"] | ["login"] | ["skills", ..] => CONFIG_LOG_TRUST,
         ["logout", ..] => LOG_GLOBAL,
-        ["acp"] | ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
+        ["acp"] | ["telegram"] | ["config", "show"] | ["config", "validate"] => {
+            CONFIG_LOG_MODE_MODEL_TRUST
+        }
         ["doctor", ..] => CONFIG_LOG_MODEL_TRUST,
         _ => LOG_GLOBAL,
     }
@@ -587,6 +597,16 @@ mod tests {
     use clap::Parser;
 
     use super::{Cli, Command, OutputFormat};
+
+    #[cfg(feature = "telegram")]
+    #[test]
+    fn telegram_access_flags() {
+        assert!(
+            Cli::try_parse_from(["dx", "telegram", "--allow-user", "7", "--allow-user", "9"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["dx", "telegram", "--allow-user", "0"]).is_err());
+    }
 
     #[test]
     fn bare_invocation_launches_the_tui() {

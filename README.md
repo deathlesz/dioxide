@@ -67,6 +67,10 @@ Model selection precedence: `--model`, then `DX_MODEL`, then `provider.model`. A
 
 Editors can use dx through the Agent Client Protocol: configure your editor's ACP agent to run `dx acp` over stdio. See [ACP](docs/acp.md) for Zed/Neovim setup, protocol support, and trust/MCP notes.
 
+## Telegram
+
+Run `dx telegram --allow-user 123456789` in your project with `DX_TELEGRAM_BOT_TOKEN` set. Only allow people you trust with your OS account: **every allowed user can enable unsandboxed coding**. See [Telegram setup and commands](docs/telegram.md).
+
 ## Configure, trust, and autonomous coding
 
 Settings are TOML, merged highest-first: CLI flags, environment (`DX_MODEL`, `DX_MODE`, …), `--config <file>`, `<project>/.dx/config.toml`, `$XDG_CONFIG_HOME/dx/config.toml`, `/etc/xdg/dx/config.toml`, defaults.

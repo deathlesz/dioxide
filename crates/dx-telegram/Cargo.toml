@@ -1,0 +1,31 @@
+[package]
+name = "dx-telegram"
+description = "Telegram frontend for dx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+url.workspace = true
+rustls.workspace = true
+teloxide-core.workspace = true
+telegram-reqwest.workspace = true
+futures-util.workspace = true
+pulldown-cmark.workspace = true
+async-trait.workspace = true
+dx-core.workspace = true
+dx-session.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+dx-openai = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

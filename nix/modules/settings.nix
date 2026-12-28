@@ -352,6 +352,10 @@ in
           SOCKS4/4a/5/5h proxy URL. Never include credentials in the URL.
         '';
 
+        telegram.allowed_user_ids = optional (types.listOf types.ints.positive) ''
+          Numeric Telegram user IDs allowed to control dx in private chats.
+        '';
+
         skills.paths = mkOption {
           type = types.listOf types.path;
           default = [ ];

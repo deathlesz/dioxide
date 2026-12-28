@@ -27,7 +27,8 @@ name = "pty"
 required-features = ["tui"]
 
 [features]
-default = ["acp", "headless", "tui"]
+default = ["acp", "headless", "telegram", "tui"]
+telegram = ["dep:dx-telegram"]
 acp = ["dep:dx-acp"]
 headless = ["dep:dx-headless"]
 tui = ["dep:dx-tui"]
@@ -35,6 +36,7 @@ tui = ["dep:dx-tui"]
 [dependencies]
 futures-util.workspace = true
 crossterm.workspace = true
+dx-telegram = { workspace = true, optional = true }
 dx-acp = { workspace = true, optional = true }
 dx-core.workspace = true
 dx-session.workspace = true

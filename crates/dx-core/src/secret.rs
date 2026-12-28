@@ -16,6 +16,7 @@ pub const CREDENTIAL_VARIABLES: &[&str] = &[
     "LITELLM_API_KEY",
     "OPENAI_API_KEY",
     "DX_CHATGPT_ACCOUNT_ID",
+    "DX_TELEGRAM_BOT_TOKEN",
 ];
 
 /// Whether `name` is a credential variable that must not reach an untrusted
@@ -89,6 +90,7 @@ mod tests {
             "OPENAI_API_KEY",
             "DX_CHATGPT_ACCOUNT_ID",
             "DX_CHATGPT_SAMPLE_TOKEN",
+            "DX_TELEGRAM_BOT_TOKEN",
         ] {
             assert!(is_credential_variable(name), "{name}");
         }

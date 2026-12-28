@@ -445,11 +445,7 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// which is how completion knows the command itself may still be a prefix.
 /// Once there is whitespace, the argument is trimmed so dispatch and
 /// completion agree on tabs and repeated spaces.
-pub(crate) fn split_slash_input(input: &str) -> (&str, Option<&str>) {
-    input
-        .split_once(char::is_whitespace)
-        .map_or((input, None), |(name, rest)| (name, Some(rest.trim())))
-}
+pub(crate) use dx_session::interactive::split_slash_input;
 
 /// The command row a typed name names, including the hidden `/coding` alias.
 pub(crate) fn canonical_spec(name: &str) -> Option<&'static CommandSpec> {
@@ -709,8 +705,7 @@ fn valid_token_command(
 
     match spec.name {
         "/login" | "/logout" => route::resolve(token).map(|_| decision),
-        "/reasoning" => ReasoningEffort::parse(token)
-            .filter(|effort| state.reasoning_options().contains(effort))
+        "/reasoning" => dx_session::interactive::reasoning_choice(token, state.reasoning_options())
             .map(|_| decision),
         _ => Some(decision),
     }

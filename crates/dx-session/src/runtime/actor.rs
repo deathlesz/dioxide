@@ -107,6 +107,7 @@ pub(crate) struct ObservedDiagnostics {
 pub(super) enum ActorCommand {
     Submit {
         prompt: Prompt,
+        idle_only: bool,
         reply: oneshot::Sender<Result<TurnTicket, SessionError>>,
     },
     Steer {
@@ -155,6 +156,7 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     NewSession {
+        idle_only: bool,
         mode: Option<Mode>,
         seed: Option<String>,
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -196,6 +198,9 @@ pub(super) enum ActorCommand {
     ProcessOutput {
         id: String,
         reply: oneshot::Sender<Result<super::requests::ProcessOutput, SessionError>>,
+    },
+    SwarmView {
+        reply: oneshot::Sender<Result<Option<super::requests::SwarmView>, SessionError>>,
     },
     ProcessesSnapshot {
         reply: oneshot::Sender<Result<ProcessesSnapshot, SessionError>>,
@@ -2183,6 +2188,31 @@ fn snapshot_context_limit(
         .profile(&snapshot.id)
         .filter(|profile| profile.model == snapshot.model)
         .and_then(|profile| crate::children::normalized_context_limit(&profile))
+}
+
+fn swarm_view(session: &Session) -> Option<super::requests::SwarmView> {
+    let view = session.agents.as_ref()?.swarm.view()?;
+    let posts = view
+        .posts
+        .into_iter()
+        .map(|post| super::requests::SwarmPost {
+            id: post.id,
+            from: post.from,
+            to: post.to,
+            text: post.text,
+            at_ms: post.at_ms,
+            done: post.done,
+        })
+        .collect();
+    let integration_branch = view.integration.and_then(|worktree| worktree.branch);
+    Some(super::requests::SwarmView {
+        name: view.name,
+        phase: view.phase,
+        budget_usd: view.budget_usd,
+        spent_usd: view.spent_usd,
+        posts,
+        integration_branch,
+    })
 }
 
 /// Publish watch snapshots for domains that currently have subscribers.
@@ -4696,35 +4726,9 @@ impl ActorState {
     }
 
     fn enqueue_swarm_snapshot(&mut self) {
-        let Some(state) = &self.session.agents else {
-            return;
-        };
-        let Some(view) = state.swarm.view() else {
-            return;
-        };
-        let posts = view
-            .posts
-            .into_iter()
-            .map(|post| super::requests::SwarmPost {
-                id: post.id,
-                from: post.from,
-                to: post.to,
-                text: post.text,
-                at_ms: post.at_ms,
-                done: post.done,
-            })
-            .collect();
-        let integration_branch = view.integration.and_then(|worktree| worktree.branch);
-        self.enqueue_transition(SessionTransition::SwarmSnapshot {
-            view: super::requests::SwarmView {
-                name: view.name,
-                phase: view.phase,
-                budget_usd: view.budget_usd,
-                spent_usd: view.spent_usd,
-                posts,
-                integration_branch,
-            },
-        });
+        if let Some(view) = swarm_view(&self.session) {
+            self.enqueue_transition(SessionTransition::SwarmSnapshot { view });
+        }
     }
 
     async fn fork_command(&mut self) -> Result<(), SessionError> {
@@ -5153,6 +5157,7 @@ impl ActorState {
             ActorCommand::Submit {
                 prompt,
                 reply: response,
+                ..
             } => {
                 self.submit_idle(prompt, response).await;
             }
@@ -5250,6 +5255,7 @@ impl ActorState {
                 mode,
                 seed,
                 reply: response,
+                ..
             } => {
                 let result = self.new_session_command(mode, seed).await;
                 if result.is_ok() {
@@ -5368,6 +5374,9 @@ impl ActorState {
             } => {
                 let result = self.process_output(id);
                 reply(response, result);
+            }
+            ActorCommand::SwarmView { reply: response } => {
+                reply(response, Ok(swarm_view(&self.session)));
             }
             ActorCommand::ProcessesSnapshot { reply: response } => {
                 let snapshot = ProcessesSnapshot {
@@ -8090,7 +8099,15 @@ impl ActiveTurns<'_> {
             ActorCommand::Submit {
                 prompt,
                 reply: response,
+                idle_only,
             } => {
+                if idle_only {
+                    reply(
+                        response,
+                        Err(SessionError::Busy("send images when idle".into())),
+                    );
+                    return;
+                }
                 let text = prompt.text;
                 if text.trim().is_empty() {
                     reply(
@@ -8378,7 +8395,17 @@ impl ActiveTurns<'_> {
                 mode,
                 seed,
                 reply: response,
+                idle_only,
             } => {
+                if idle_only {
+                    reply(
+                        response,
+                        Err(SessionError::Busy(
+                            "wait for the current turn to finish before resetting".into(),
+                        )),
+                    );
+                    return;
+                }
                 let result = self.require_space(2).map(|()| {
                     self.boundary.new_session = Some((mode, seed));
                     self.enqueue_warning("the new session starts at the turn boundary".to_owned());
@@ -8565,6 +8592,9 @@ impl ActiveTurns<'_> {
                     })
                     .map_err(|error| SessionError::InvalidInput(error.to_string()));
                 reply(response, result);
+            }
+            ActorCommand::SwarmView { reply: response } => {
+                reply(response, Ok(swarm_view(self.session)));
             }
             ActorCommand::ProcessesSnapshot { reply: response } => {
                 reply(
