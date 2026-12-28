@@ -9,10 +9,10 @@ use agent_client_protocol::{
 use dx_session::runtime::OpenTarget;
 
 use crate::config_options::to_v2_options;
-use crate::content::prepare_prompt_v2;
+use crate::content::incoming_v2;
 use crate::errors::invalid_params;
 use crate::mcp;
-use crate::prompts::{PromptResponder, enqueue_v2};
+use crate::prompts::{PromptResponder, enqueue};
 use crate::protocol::{ConnectionHandle, Version};
 use crate::server::{ClientInfo, Server};
 use crate::session::{
@@ -320,12 +320,12 @@ async fn handle_prompt(
         Ok(session) => session,
         Err(error) => return responder.respond_with_error(error),
     };
-    let key = request
-        .idempotency_key
-        .as_ref()
-        .map(|key| key.as_str().to_owned());
-    let prepared = prepare_prompt_v2(&request.prompt);
-    enqueue_v2(&session, prepared, key, PromptResponder::V2(responder));
+    enqueue(
+        &session,
+        request.prompt.iter().map(incoming_v2),
+        request.idempotency_key.as_ref().map(|key| key.as_str()),
+        PromptResponder::V2(responder),
+    );
     Ok(())
 }
 

@@ -603,11 +603,15 @@ pub(crate) async fn close_session(session: &SessionState) -> Result<(), Error> {
     }
 
     let _ = session.handle.cancel().await;
+    // Let in-flight admission roll back its pending images before shutting down the actor.
+    let submit_gate = session.submit_gate.lock().await;
     let mut result = session
         .handle
         .shutdown()
         .await
         .map_err(|error| map_session_error(session.version, Some(&session.id), error));
+
+    drop(submit_gate);
 
     for task in session.take_tasks() {
         if task.await.is_err() && result.is_ok() {

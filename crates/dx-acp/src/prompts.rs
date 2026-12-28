@@ -12,7 +12,7 @@ use dx_session::runtime::subscriptions::{CatalogSnapshot, McpSnapshot};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::content::PreparedPrompt;
+use crate::content::{IncomingBlock, PromptBudget, encoded_size, prepare_prompt};
 use crate::errors::{agent_error_message, internal_error, invalid_params, map_session_error};
 use crate::protocol::Version;
 use crate::session::{KeyedPrompt, QueuedPrompt, SessionState};
@@ -74,60 +74,14 @@ impl PromptResponder {
     }
 }
 
-pub(crate) fn enqueue_v1(
-    session: &Arc<SessionState>,
-    prepared: PreparedPrompt,
+pub(crate) fn enqueue<'a>(
+    session: &SessionState,
+    blocks: impl Iterator<Item = IncomingBlock<'a>>,
+    key: Option<&str>,
     responder: PromptResponder,
 ) {
     let mut state = session.prompt.lock().expect("prompt lock");
-    state.queue.push_back(QueuedPrompt {
-        prepared,
-        idempotency_key: None,
-        responder,
-    });
-    drop(state);
-    session.queue_notify.notify_one();
-}
-
-pub(crate) fn enqueue_v2(
-    session: &Arc<SessionState>,
-    prepared: Result<PreparedPrompt, String>,
-    key: Option<String>,
-    responder: PromptResponder,
-) {
-    if let Some(key) = &key {
-        let lookup = {
-            let state = session.prompt.lock().expect("prompt lock");
-            match state.idempotency.get(key) {
-                Some(KeyedPrompt::Inserted(message_id)) => Some(Ok(message_id.clone())),
-                Some(KeyedPrompt::Pending { inserted }) => Some(Err(inserted.subscribe())),
-                None => None,
-            }
-        };
-
-        match lookup {
-            Some(Ok(message_id)) => {
-                let _ = responder.respond_v2_accept(&message_id);
-                return;
-            }
-            Some(Err(receiver)) => {
-                spawn_pending_retry(responder, receiver);
-                return;
-            }
-            None => {}
-        }
-    }
-
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(message) => {
-            responder.respond_error(invalid_params(message));
-            return;
-        }
-    };
-
-    let mut state = session.prompt.lock().expect("prompt lock");
-    if let Some(key) = &key {
+    if let Some(key) = key {
         match state.idempotency.get(key) {
             Some(KeyedPrompt::Inserted(message_id)) => {
                 let message_id = message_id.clone();
@@ -143,7 +97,34 @@ pub(crate) fn enqueue_v2(
             }
             None => {}
         }
+    }
 
+    let prepare = || {
+        if state.queue.len() >= 64 {
+            return Err("prompt queue is full".to_owned());
+        }
+        let mut budget = PromptBudget::new(session.max_image_encoded_bytes);
+        budget.charge_text(key.unwrap_or_default().len())?;
+        for job in &state.queue {
+            budget.charge_text(job.idempotency_key.as_deref().unwrap_or_default().len())?;
+            budget.charge_text(job.prepared.text.len())?;
+            for image in &job.prepared.images {
+                budget.charge_image(encoded_size(image.bytes.len()), &image.media_type)?;
+            }
+        }
+        prepare_prompt(blocks, budget)
+    };
+    let prepared = match prepare() {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            drop(state);
+            responder.respond_error(invalid_params(message));
+            return;
+        }
+    };
+
+    let key = key.map(str::to_owned);
+    if let Some(key) = &key {
         state.idempotency.insert(
             key.clone(),
             KeyedPrompt::Pending {
@@ -333,88 +314,75 @@ async fn process_job(
         idempotency_key,
         responder,
     } = job;
-    let mut responder = Some(responder);
+    let cancellation = responder.cancellation();
+    let cancelled = || session.is_active_cancelled() || cancellation.is_cancelled();
     session.clear_expected_user_messages();
     let submit_gate = session.submit_gate.lock().await;
-
-    if !wait_discovery_ready(session, catalog, mcp).await {
-        let responder = responder.take().expect("responder present");
-        remove_pending_key(session, idempotency_key.as_ref());
-        responder.respond_cancelled();
-        session.finish_active_prompt();
-        return;
-    }
-
-    if session.is_active_cancelled() {
-        let responder = responder.take().expect("responder present");
-        remove_pending_key(session, idempotency_key.as_ref());
-        responder.respond_cancelled();
-        session.finish_active_prompt();
-        return;
-    }
-
-    let epoch = session.startup.epoch;
     let mut attachments = Vec::with_capacity(prepared.images.len());
-    for image in prepared.images {
-        match session
-            .handle
-            .attach(
-                epoch,
-                AttachmentInput::Bytes {
-                    bytes: image.bytes,
-                    media_type: Some(image.media_type),
-                },
-            )
-            .await
-        {
-            Ok(id) => attachments.push(id),
+
+    let admission = async {
+        if !wait_discovery_ready(session, catalog, mcp).await {
+            return Err(SessionError::Agent(AgentError::Cancelled));
+        }
+
+        for image in prepared.images {
+            if cancelled() {
+                return Err(SessionError::Agent(AgentError::Cancelled));
+            }
+            let input = AttachmentInput::Bytes {
+                bytes: image.bytes,
+                media_type: Some(image.media_type),
+            };
+            attachments.push(session.handle.attach(session.startup.epoch, input).await?);
+        }
+
+        let gate = session.update_gate.lock().await;
+        if cancelled() {
+            return Err(SessionError::Agent(AgentError::Cancelled));
+        }
+
+        let baseline = session.settled_baseline();
+        let message_id = session.allocate_message_id("user-message");
+        session.push_expected_user_message(message_id.clone());
+        let prompt = Prompt::new(prepared.text).with_attachments(attachments.clone());
+        match session.handle.submit(prompt).await {
+            Ok(ticket) => Ok((ticket, gate, baseline, message_id)),
             Err(error) => {
-                let error = map_session_error(session.version, Some(&session.id), error);
-                let responder = responder.take().expect("responder present");
-                remove_pending_key(session, idempotency_key.as_ref());
-                responder.respond_error(error);
-                session.finish_active_prompt();
-                return;
+                session.remove_expected_user_message(&message_id);
+                Err(error)
             }
         }
     }
+    .await;
 
-    if session.is_active_cancelled() {
-        let responder = responder.take().expect("responder present");
-        remove_pending_key(session, idempotency_key.as_ref());
-        responder.respond_cancelled();
-        session.finish_active_prompt();
-        return;
-    }
-
-    let baseline = session.settled_baseline();
-    let message_id = session.allocate_message_id("user-message");
-    let gate = session.update_gate.lock().await;
-    session.push_expected_user_message(message_id.clone());
-
-    let submit_result = session
-        .handle
-        .submit(Prompt::new(prepared.text).with_attachments(attachments))
-        .await;
-
-    let ticket = match submit_result {
-        Ok(ticket) => ticket,
+    let (ticket, gate, baseline, message_id) = match admission {
+        Ok(accepted) => accepted,
         Err(error) => {
-            session.remove_expected_user_message(&message_id);
-            drop(gate);
+            let mut failed = 0;
+            for id in attachments {
+                if session.handle.remove_attachment(id).await.is_err() {
+                    failed += 1;
+                }
+            }
             remove_pending_key(session, idempotency_key.as_ref());
-            if session.is_active_cancelled() {
-                let responder = responder.take().expect("responder present");
+            if failed > 0 {
+                responder.respond_error(internal_error(format!(
+                    "failed to remove {failed} pending prompt image(s)"
+                )));
+            } else if cancelled() || matches!(error, SessionError::Agent(AgentError::Cancelled)) {
                 responder.respond_cancelled();
             } else {
-                let error = map_session_error(session.version, Some(&session.id), error);
-                let responder = responder.take().expect("responder present");
-                responder.respond_error(error);
+                responder.respond_error(map_session_error(
+                    session.version,
+                    Some(&session.id),
+                    error,
+                ));
             }
             session.finish_active_prompt();
             return;
         }
     };
+    let mut responder = Some(responder);
     drop(submit_gate);
 
     if session.version == Version::V2 {

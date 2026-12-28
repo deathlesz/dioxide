@@ -10,10 +10,10 @@ use dx_core::policy::Mode;
 use dx_session::runtime::OpenTarget;
 
 use crate::config_options::{ConfigOption, to_v1_options};
-use crate::content::prepare_prompt_v1;
+use crate::content::incoming_v1;
 use crate::errors::invalid_params;
 use crate::mcp;
-use crate::prompts::{PromptResponder, enqueue_v1};
+use crate::prompts::{PromptResponder, enqueue};
 use crate::protocol::{ConnectionHandle, Version};
 use crate::server::{ClientInfo, Server};
 use crate::session::{
@@ -387,12 +387,12 @@ async fn handle_prompt(
         Ok(session) => session,
         Err(error) => return responder.respond_with_error(error),
     };
-    let prepared = prepare_prompt_v1(&request.prompt);
-    let prompt_responder = PromptResponder::V1(responder);
-    match prepared {
-        Ok(prepared) => enqueue_v1(&session, prepared, prompt_responder),
-        Err(message) => prompt_responder.respond_error(invalid_params(message)),
-    }
+    enqueue(
+        &session,
+        request.prompt.iter().map(incoming_v1),
+        None,
+        PromptResponder::V1(responder),
+    );
     Ok(())
 }
 

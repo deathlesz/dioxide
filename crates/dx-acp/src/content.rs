@@ -32,47 +32,37 @@ pub(crate) struct DisplayImage {
 
 /// A protocol-neutral prompt content block.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum IncomingBlock {
-    Text(String),
+pub(crate) enum IncomingBlock<'a> {
+    Text(&'a str),
     Image {
-        data: String,
-        mime_type: String,
+        data: &'a str,
+        mime_type: &'a str,
     },
     ResourceLink {
-        name: String,
-        uri: String,
-        title: Option<String>,
-        description: Option<String>,
-        mime_type: Option<String>,
+        name: &'a str,
+        uri: &'a str,
+        title: Option<&'a str>,
+        description: Option<&'a str>,
+        mime_type: Option<&'a str>,
     },
     Audio,
     EmbeddedResource,
     Unsupported,
 }
 
-pub(crate) fn prepare_prompt_v1(blocks: &[v1::ContentBlock]) -> Result<PreparedPrompt, String> {
-    let blocks = blocks.iter().map(incoming_v1).collect::<Vec<_>>();
-    prepare_prompt(blocks)
-}
-
-pub(crate) fn prepare_prompt_v2(blocks: &[v2::ContentBlock]) -> Result<PreparedPrompt, String> {
-    let blocks = blocks.iter().map(incoming_v2).collect::<Vec<_>>();
-    prepare_prompt(blocks)
-}
-
-fn incoming_v1(block: &v1::ContentBlock) -> IncomingBlock {
+pub(crate) fn incoming_v1(block: &v1::ContentBlock) -> IncomingBlock<'_> {
     match block {
-        v1::ContentBlock::Text(text) => IncomingBlock::Text(text.text.clone()),
+        v1::ContentBlock::Text(text) => IncomingBlock::Text(&text.text),
         v1::ContentBlock::Image(image) => IncomingBlock::Image {
-            data: image.data.clone(),
-            mime_type: image.mime_type.clone(),
+            data: &image.data,
+            mime_type: &image.mime_type,
         },
         v1::ContentBlock::ResourceLink(link) => IncomingBlock::ResourceLink {
-            name: link.name.clone(),
-            uri: link.uri.clone(),
-            title: link.title.clone(),
-            description: link.description.clone(),
-            mime_type: link.mime_type.clone(),
+            name: &link.name,
+            uri: &link.uri,
+            title: link.title.as_deref(),
+            description: link.description.as_deref(),
+            mime_type: link.mime_type.as_deref(),
         },
         v1::ContentBlock::Audio(_) => IncomingBlock::Audio,
         v1::ContentBlock::Resource(_) => IncomingBlock::EmbeddedResource,
@@ -80,22 +70,19 @@ fn incoming_v1(block: &v1::ContentBlock) -> IncomingBlock {
     }
 }
 
-fn incoming_v2(block: &v2::ContentBlock) -> IncomingBlock {
+pub(crate) fn incoming_v2(block: &v2::ContentBlock) -> IncomingBlock<'_> {
     match block {
-        v2::ContentBlock::Text(text) => IncomingBlock::Text(text.text.clone()),
+        v2::ContentBlock::Text(text) => IncomingBlock::Text(&text.text),
         v2::ContentBlock::Image(image) => IncomingBlock::Image {
-            data: image.data.clone(),
-            mime_type: image.mime_type.as_ref().to_owned(),
+            data: &image.data,
+            mime_type: image.mime_type.as_ref(),
         },
         v2::ContentBlock::ResourceLink(link) => IncomingBlock::ResourceLink {
-            name: link.name.clone(),
-            uri: link.uri.clone(),
-            title: link.title.clone(),
-            description: link.description.clone(),
-            mime_type: link
-                .mime_type
-                .as_ref()
-                .map(|mime_type| mime_type.as_ref().to_owned()),
+            name: &link.name,
+            uri: &link.uri,
+            title: link.title.as_deref(),
+            description: link.description.as_deref(),
+            mime_type: link.mime_type.as_ref().map(AsRef::as_ref),
         },
         v2::ContentBlock::Audio(_) => IncomingBlock::Audio,
         v2::ContentBlock::Resource(_) => IncomingBlock::EmbeddedResource,
@@ -103,18 +90,63 @@ fn incoming_v2(block: &v2::ContentBlock) -> IncomingBlock {
     }
 }
 
-fn prepare_prompt(blocks: Vec<IncomingBlock>) -> Result<PreparedPrompt, String> {
-    let mut text_parts = Vec::new();
+const QUEUE_FULL: &str = "prompt queue size limit exceeded";
+
+pub(crate) struct PromptBudget {
+    max_image_bytes: usize,
+    image_bytes: usize,
+    images: usize,
+    text_bytes: usize,
+}
+
+impl PromptBudget {
+    pub(crate) fn new(max_image_bytes: usize) -> Self {
+        Self {
+            max_image_bytes,
+            image_bytes: max_image_bytes.saturating_mul(4),
+            images: 64,
+            text_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    pub(crate) fn charge_text(&mut self, len: usize) -> Result<(), String> {
+        self.text_bytes = self.text_bytes.checked_sub(len).ok_or(QUEUE_FULL)?;
+        Ok(())
+    }
+
+    pub(crate) fn charge_image(&mut self, len: usize, mime_type: &str) -> Result<(), String> {
+        if len > self.max_image_bytes {
+            return Err("image exceeds the configured size limit".to_owned());
+        }
+        self.images = self.images.checked_sub(1).ok_or(QUEUE_FULL)?;
+        self.image_bytes = self.image_bytes.checked_sub(len).ok_or(QUEUE_FULL)?;
+        self.charge_text(mime_type.len())
+    }
+}
+
+pub(crate) fn prepare_prompt<'a>(
+    blocks: impl Iterator<Item = IncomingBlock<'a>>,
+    mut budget: PromptBudget,
+) -> Result<PreparedPrompt, String> {
+    let mut text = String::new();
+    let mut append = |budget: &mut PromptBudget, part: &str| -> Result<(), String> {
+        if !part.is_empty() {
+            if !text.is_empty() {
+                budget.charge_text(2)?;
+                text.push_str("\n\n");
+            }
+            budget.charge_text(part.len())?;
+            text.push_str(part);
+        }
+        Ok(())
+    };
     let mut images = Vec::new();
 
     for block in blocks {
         match block {
-            IncomingBlock::Text(text) => {
-                if !text.is_empty() {
-                    text_parts.push(text);
-                }
-            }
+            IncomingBlock::Text(part) => append(&mut budget, part)?,
             IncomingBlock::Image { data, mime_type } => {
+                budget.charge_image(data.len(), mime_type)?;
                 if mime_type.trim().is_empty() {
                     return Err("image content must carry a media type".to_owned());
                 }
@@ -126,7 +158,7 @@ fn prepare_prompt(blocks: Vec<IncomingBlock>) -> Result<PreparedPrompt, String> 
                 }
                 images.push(PromptImage {
                     bytes,
-                    media_type: mime_type,
+                    media_type: mime_type.to_owned(),
                 });
             }
             IncomingBlock::ResourceLink {
@@ -136,16 +168,8 @@ fn prepare_prompt(blocks: Vec<IncomingBlock>) -> Result<PreparedPrompt, String> 
                 description,
                 mime_type,
             } => {
-                let reference = format_resource_link(
-                    &name,
-                    &uri,
-                    title.as_deref(),
-                    description.as_deref(),
-                    mime_type.as_deref(),
-                );
-                if !reference.trim().is_empty() {
-                    text_parts.push(reference);
-                }
+                let reference = format_resource_link(name, uri, title, description, mime_type);
+                append(&mut budget, &reference)?;
             }
             IncomingBlock::Audio => {
                 return Err("audio prompt content is not supported".to_owned());
@@ -159,18 +183,18 @@ fn prepare_prompt(blocks: Vec<IncomingBlock>) -> Result<PreparedPrompt, String> 
         }
     }
 
-    let mut text = text_parts.join("\n\n");
-
     if text.trim().is_empty() {
         if images.is_empty() {
             return Err("prompt must not be empty".to_owned());
         }
 
+        let replaced = text.len();
         text = if images.len() == 1 {
             "See the attached image.".to_owned()
         } else {
             "See the attached images.".to_owned()
         };
+        budget.charge_text(text.len().saturating_sub(replaced))?;
     }
 
     Ok(PreparedPrompt { text, images })
@@ -277,21 +301,25 @@ fn read_bounded_image(path: &Path, max_encoded_bytes: usize) -> Result<Vec<u8>, 
         return Err("image exceeds the configured size limit".to_owned());
     }
 
-    let encoded = encoded_size(bytes.len() as u64);
-    if encoded > max_encoded_bytes as u64 {
+    let encoded = encoded_size(bytes.len());
+    if encoded > max_encoded_bytes {
         return Err("image exceeds the configured size limit".to_owned());
     }
 
     Ok(bytes)
 }
 
-pub(crate) fn encoded_size(raw: u64) -> u64 {
-    raw.div_ceil(3) * 4
+pub(crate) fn encoded_size(raw: usize) -> usize {
+    raw.div_ceil(3).saturating_mul(4)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare_prompt_v1(blocks: &[v1::ContentBlock]) -> Result<PreparedPrompt, String> {
+        prepare_prompt(blocks.iter().map(incoming_v1), PromptBudget::new(1024))
+    }
 
     fn png_bytes() -> Vec<u8> {
         b"\x89PNG\r\n\x1a\n".to_vec()
@@ -329,11 +357,12 @@ mod tests {
 
     #[test]
     fn image_only_prompt_gets_a_placeholder_text() {
-        let blocks = vec![v2::ContentBlock::Image(v2::ImageContent::new(
+        let blocks = [v2::ContentBlock::Image(v2::ImageContent::new(
             png_base64(),
             "image/png",
         ))];
-        let prepared = prepare_prompt_v2(&blocks).expect("prompt");
+        let prepared = prepare_prompt(blocks.iter().map(incoming_v2), PromptBudget::new(1024))
+            .expect("prompt");
 
         assert_eq!(prepared.text, "See the attached image.");
         assert_eq!(prepared.images.len(), 1);

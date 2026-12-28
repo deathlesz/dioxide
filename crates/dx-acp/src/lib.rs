@@ -162,6 +162,225 @@ mod tests {
         (sid.to_owned(), lock)
     }
 
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn image(data: &str) -> Value {
+        json!({"type":"image", "data":data, "mimeType":"image/png"})
+    }
+
+    async fn send_prompt(peer: &mut Peer, id: u64, params: Value) {
+        peer.send(&json!({"jsonrpc":"2.0", "id":id, "method":"session/prompt", "params":params}))
+            .await;
+    }
+
+    async fn wait_until(mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prompt worker reached barrier");
+    }
+
+    #[tokio::test]
+    async fn image_admission_rejects_oversize_and_full_queue_behind_blocked_turn() {
+        for version in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join(".dx")).unwrap();
+            std::fs::write(
+                dir.path().join(".dx/config.toml"),
+                format!("[ui]\nmax_image_encoded_bytes = {}", PNG.len()),
+            )
+            .unwrap();
+            let mut peer = initialized_peer(&dir, version).await;
+            let (sid, _) = open_session(&mut peer, 2, dir.path()).await;
+            let session = peer.server.get_session(&sid).unwrap();
+            let gate = session.submit_gate.lock().await;
+            send_prompt(
+                &mut peer,
+                3,
+                json!({"sessionId":sid,"prompt":[{"type":"text","text":"blocked"}]}),
+            )
+            .await;
+            wait_until(|| session.prompt.lock().unwrap().active).await;
+
+            let oversized = image(&"A".repeat(PNG.len() + 4));
+            let error = peer
+                .request(
+                    4,
+                    "session/prompt",
+                    json!({"sessionId":sid,"prompt":[oversized]}),
+                )
+                .await;
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("size limit"),
+                "{error}"
+            );
+
+            let mut params = json!({"sessionId":sid,"prompt":vec![image(PNG);4]});
+            if version == 2 {
+                params["idempotencyKey"] = json!("original");
+            }
+            send_prompt(&mut peer, 5, params.clone()).await;
+            wait_until(|| !session.prompt.lock().unwrap().queue.is_empty()).await;
+            if version == 2 {
+                params["prompt"] = json!([oversized]);
+                send_prompt(&mut peer, 6, params).await;
+                wait_until(|| {
+                    let state = session.prompt.lock().unwrap();
+                    matches!(state.idempotency.get("original"), Some(session::KeyedPrompt::Pending { inserted }) if inserted.receiver_count() > 0)
+                }).await;
+            }
+            send_prompt(&mut peer, 7, json!({"sessionId":sid,"prompt":[image(PNG)]})).await;
+            loop {
+                let frame = peer.receive().await;
+                if frame.get("id").is_some() {
+                    assert_eq!(frame["id"], 7, "{frame}");
+                    assert_eq!(frame["error"]["code"], -32602, "{frame}");
+                    break;
+                }
+            }
+            session.cancel_session().await;
+            drop(gate);
+            peer.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn image_admission_rolls_back_only_rejected_and_cancelled_images_on_reopen() {
+        use base64::Engine as _;
+        use dx_session::runtime::requests::AttachmentInput;
+        use dx_session::runtime::stream::{EventKind, SessionTransition};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = initialized_peer(&dir, 1).await;
+        let (sid, _) = open_session(&mut peer, 2, dir.path()).await;
+        let session = peer.server.get_session(&sid).unwrap();
+        let kept = session
+            .handle
+            .attach(
+                session.startup.epoch,
+                AttachmentInput::Bytes {
+                    bytes: base64::engine::general_purpose::STANDARD
+                        .decode(PNG)
+                        .unwrap(),
+                    media_type: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mixed = peer
+            .request(
+                3,
+                "session/prompt",
+                json!({"sessionId":sid,"prompt":[image(PNG),image("AAAA")]}),
+            )
+            .await;
+        assert_eq!(mixed["error"]["code"], -32602, "{mixed}");
+        let params = json!({"sessionId":sid,"prompt":[image(PNG)]});
+        let rejected = peer.request(4, "session/prompt", params.clone()).await;
+        assert!(rejected["error"].is_object(), "{rejected}");
+
+        let gate = session.update_gate.lock().await;
+        let images = peer.server.options.paths.attachment_dir(&sid);
+        let before = images.read_dir().unwrap().count();
+        send_prompt(&mut peer, 5, params).await;
+        wait_until(|| images.read_dir().unwrap().count() > before).await;
+        session.cancel_session().await;
+        drop(gate);
+        loop {
+            let frame = peer.receive().await;
+            if frame["id"] == 5 {
+                assert_eq!(frame["result"]["stopReason"], "cancelled", "{frame}");
+                break;
+            }
+        }
+        session
+            .handle
+            .set_model(dx_session::ModelPin::parse("litellm:vendor/test-model").unwrap())
+            .await
+            .unwrap();
+        let close = peer
+            .request(6, "session/close", json!({"sessionId":sid}))
+            .await;
+        assert!(close["result"].is_object(), "{close}");
+
+        let mut reopened = startup::open_runtime(
+            &peer.server,
+            dir.path(),
+            vec![],
+            dx_session::OpenTarget::Resume(dx_session::SessionId::parse(&sid).unwrap()),
+            session.version,
+            session.connection.clone(),
+            Some(&sid),
+        )
+        .await
+        .unwrap();
+        // Removing the original draft provides a stream barrier after replay.
+        reopened
+            .handle
+            .remove_attachment(kept.clone())
+            .await
+            .unwrap();
+        let mut restored = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), reopened.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.kind {
+                EventKind::Transition(SessionTransition::AttachmentAdded { id, .. }) => {
+                    restored.push(id)
+                }
+                EventKind::Transition(SessionTransition::AttachmentRemoved { path })
+                    if path == kept =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(restored, [kept]);
+        reopened.handle.shutdown().await.unwrap();
+        peer.finish().await;
+    }
+
+    #[tokio::test]
+    async fn image_admission_reports_failed_rollback_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = initialized_peer(&dir, 2).await;
+        let (sid, _) = open_session(&mut peer, 2, dir.path()).await;
+        let session = peer.server.get_session(&sid).unwrap();
+        let gate = session.update_gate.lock().await;
+        let images = peer.server.options.paths.attachment_dir(&sid);
+        send_prompt(&mut peer, 3, json!({"sessionId":sid,"prompt":[image(PNG)]})).await;
+        wait_until(|| images.read_dir().is_ok_and(|mut dir| dir.next().is_some())).await;
+        session.handle.fail_next_journal_write().await.unwrap();
+        session.cancel_session().await;
+        drop(gate);
+
+        loop {
+            let frame = peer.receive().await;
+            if frame["id"] == 3 {
+                assert_eq!(frame["error"]["code"], -32603, "{frame}");
+                assert!(
+                    frame["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("failed to remove"),
+                    "{frame}"
+                );
+                break;
+            }
+        }
+        peer.finish().await;
+    }
+
     async fn fail_journal(peer: &Peer, sid: &str) {
         let session = peer.server.get_session(sid).unwrap();
         session.handle.fail_next_journal_write().await.unwrap();
