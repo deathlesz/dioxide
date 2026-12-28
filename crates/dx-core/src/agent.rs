@@ -2025,21 +2025,16 @@ impl Agent {
             }
 
             // Registry entries can come from external servers.
-            let name = self
-                .tools
-                .get(&call.name)
-                .and_then(|tool| tool.metadata())
-                .filter(|meta| meta.log_name)
-                .map_or_else(
-                    || {
-                        if crate::mcp_name::is_mcp_name(&call.name) {
-                            "mcp"
-                        } else {
-                            "other"
-                        }
-                    },
-                    |meta| meta.name,
-                );
+            let name = tool.metadata().filter(|meta| meta.log_name).map_or_else(
+                || {
+                    if crate::mcp_name::is_mcp_name(&call.name) {
+                        "mcp"
+                    } else {
+                        "other"
+                    }
+                },
+                |meta| meta.name,
+            );
             let started = Instant::now();
             let started_wall = unix_seconds();
             tracing::debug!(index, tool = name, "tool dispatch started");
@@ -4028,6 +4023,167 @@ mod tests {
         ) -> Result<Box<dyn crate::codemode::Worker>, String> {
             Err("no worker".to_owned())
         }
+    }
+
+    struct LoggingTool {
+        name: &'static str,
+        metadata: Option<&'static crate::tool::ToolMetadata>,
+    }
+
+    #[async_trait]
+    impl Tool for LoggingTool {
+        fn metadata(&self) -> Option<&'static crate::tool::ToolMetadata> {
+            self.metadata
+        }
+
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.to_owned(),
+                description: "logged tool".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::ReadOnly
+        }
+
+        async fn execute(
+            &self,
+            _call: &ToolCall,
+            _context: &ToolContext,
+        ) -> Result<ToolOutput, ToolError> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    static LOGGED_TOOL: crate::tool::ToolMetadata = crate::tool::ToolMetadata {
+        name: "logged",
+        label: "Logged",
+        action: None,
+        guidance: None,
+        log_name: true,
+    };
+
+    static HIDDEN_TOOL: crate::tool::ToolMetadata = crate::tool::ToolMetadata {
+        name: "hidden",
+        label: "Hidden",
+        action: None,
+        guidance: None,
+        log_name: false,
+    };
+
+    #[derive(Clone, Default)]
+    struct DispatchLog {
+        tools: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for DispatchLog {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct ToolField(Option<String>);
+
+            impl tracing::field::Visit for ToolField {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "tool" {
+                        self.0 = Some(value.to_owned());
+                    }
+                }
+
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "tool" {
+                        self.0 = Some(format!("{value:?}").trim_matches('"').to_owned());
+                    }
+                }
+            }
+
+            let mut field = ToolField(None);
+            event.record(&mut field);
+
+            if let Some(tool) = field.0 {
+                self.tools.lock().unwrap().push(tool);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn dispatch_logs_metadata_names_and_filters_hidden_or_external_tools() {
+        let call = |id: &str, name: &str| ToolCall::new(id, name, json!({}));
+        let provider = WatchingProvider::new(
+            vec![
+                vec![
+                    Ok(ProviderEvent::ToolCallComplete(call("c1", "logged"))),
+                    Ok(ProviderEvent::ToolCallComplete(call("c2", "hidden"))),
+                    Ok(ProviderEvent::ToolCallComplete(call(
+                        "c3",
+                        "mcp__server__remote",
+                    ))),
+                    Ok(ProviderEvent::Finished(FinishReason::ToolCalls)),
+                ],
+                vec![
+                    Ok(ProviderEvent::TextDelta("done".to_owned())),
+                    Ok(ProviderEvent::Finished(FinishReason::Stop)),
+                ],
+            ],
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut registry = ToolRegistry::new();
+
+        registry.register(LoggingTool {
+            name: "logged",
+            metadata: Some(&LOGGED_TOOL),
+        });
+        registry.register(LoggingTool {
+            name: "hidden",
+            metadata: Some(&HIDDEN_TOOL),
+        });
+        registry.register(LoggingTool {
+            name: "mcp__server__remote",
+            metadata: None,
+        });
+
+        let agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(registry),
+            Policy::new(Mode::Coding),
+            AgentConfig::new("test/model", "system"),
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        let logs = DispatchLog::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let (emitter, _events) = bounded_channel();
+        let mut conversation = Conversation::new();
+
+        conversation.push_user_text("go");
+
+        agent
+            .run(&mut conversation, &emitter, &CancellationToken::new())
+            .await
+            .expect("turn");
+
+        assert_eq!(
+            logs.tools.lock().unwrap().as_slice(),
+            ["logged", "logged", "other", "other", "mcp", "mcp"]
+        );
     }
 
     fn agent_with(tools: ToolRegistry) -> Agent {

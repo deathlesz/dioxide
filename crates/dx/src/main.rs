@@ -221,7 +221,7 @@ fn version_text(verbose: bool) -> String {
         return text;
     }
 
-    let _ = writeln!(text, "revision: {}", env!("DX_BUILD_REVISION"));
+    let _ = writeln!(text, "revision: {}", env!("DX_EMBEDDED_REVISION"));
     let _ = writeln!(
         text,
         "architecture: {}-{}",

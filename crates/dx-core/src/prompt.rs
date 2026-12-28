@@ -16,19 +16,17 @@ use crate::tool::{Availability, ToolRegistry};
 pub const BASE_PREAMBLE: &str =
     "You are a coding assistant running inside dx, a coding agent harness.";
 
-fn guidance(tools: &ToolRegistry) -> Vec<(&'static str, &'static str)> {
-    let mut rows = tools
-        .iter()
-        .filter_map(|(_, tool)| {
-            let meta = tool.metadata()?;
-            let (position, summary) = meta.guidance?;
-            Some((position, meta.name, summary))
-        })
-        .collect::<Vec<_>>();
-    rows.sort_unstable_by_key(|row| row.0);
-    rows.into_iter()
-        .map(|(_, name, summary)| (name, summary))
-        .collect()
+fn guidance(tools: &ToolRegistry) -> impl Iterator<Item = (u16, &'static str, &'static str, bool)> {
+    let caller = AgentId::root();
+
+    tools.iter().filter_map(move |(_, tool)| {
+        let meta = tool.metadata()?;
+        let (position, summary) = meta.guidance?;
+
+        let is_static = matches!(tool.availability(&caller), Availability::Always);
+
+        Some((position, meta.name, summary, is_static))
+    })
 }
 
 pub const BASE_RULES: &str = "<rules>
@@ -179,13 +177,16 @@ fn base_prompt(tools: &ToolRegistry) -> String {
 fn push_tools_section(prompt: &mut String, tools: &ToolRegistry) {
     prompt.push_str("<tools>");
 
-    for (name, summary) in guidance(tools) {
-        if is_static(tools, name) {
-            prompt.push_str("\n- ");
-            prompt.push_str(name);
-            prompt.push_str(": ");
-            prompt.push_str(summary);
-        }
+    let mut rows = guidance(tools)
+        .filter(|(.., is_static)| *is_static)
+        .collect::<Vec<_>>();
+    rows.sort_unstable_by_key(|row| row.0);
+
+    for (_, name, summary, _) in rows {
+        prompt.push_str("\n- ");
+        prompt.push_str(name);
+        prompt.push_str(": ");
+        prompt.push_str(summary);
     }
 
     if !tools.lazy_mcp() {
@@ -218,35 +219,12 @@ fn push_tools_section(prompt: &mut String, tools: &ToolRegistry) {
     prompt.push_str("\n</tools>");
 }
 
-/// Whether `name` belongs in the static tool list.
-///
-/// Only `Always` tools do. A conditional tool depends on live state, so the
-/// agent loop describes it in `<conditional_tools>` on the requests that offer
-/// it; naming it here would advertise a tool the request may not carry.
-fn is_static(tools: &ToolRegistry, name: &str) -> bool {
-    tools
-        .get(name)
-        .is_some_and(|tool| matches!(tool.availability(&AgentId::root()), Availability::Always))
-}
-
 /// The guidance line for each conditional tool in `tools`, keyed by name.
 pub fn conditional_guidance(tools: &ToolRegistry) -> BTreeMap<String, String> {
-    let caller = AgentId::root();
-    let mut guidance = BTreeMap::new();
-
-    for (name, summary) in self::guidance(tools) {
-        let Some(tool) = tools.get(name) else {
-            continue;
-        };
-
-        if matches!(tool.availability(&caller), Availability::Always) {
-            continue;
-        }
-
-        guidance.insert(name.to_owned(), summary.to_owned());
-    }
-
-    guidance
+    guidance(tools)
+        .filter(|(.., is_static)| !is_static)
+        .map(|(_, name, summary, _)| (name.to_owned(), summary.to_owned()))
+        .collect()
 }
 
 /// Wrap per-request conditional tool lines in their prompt section.

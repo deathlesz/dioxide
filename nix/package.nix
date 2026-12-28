@@ -94,7 +94,6 @@ let
   commonArgs = {
     inherit src cargoVendorDir version;
 
-    DX_BUILD_REVISION = revision;
     pname = "dx";
     strictDeps = true;
   };
@@ -145,6 +144,7 @@ let
   dx = craneLib.buildPackage (
     commonArgs
     // {
+      DX_BUILD_REVISION = revision;
       inherit cargoArtifacts;
 
       doCheck = false;

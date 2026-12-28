@@ -282,7 +282,12 @@ fn verbose_version_reports_revision_architecture_worker_and_sandbox() {
 
     let revision = version_line(&text, "revision:");
     assert!(!revision.is_empty(), "{text}");
-    if let Some(expected) = git_head_revision() {
+    if let Some(expected) = option_env!("DX_BUILD_REVISION")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        assert_eq!(revision, expected);
+    } else if let Some(expected) = git_head_revision() {
         assert!(
             revision.starts_with(&expected),
             "expected revision {expected:?}, got {revision:?}\n{text}"

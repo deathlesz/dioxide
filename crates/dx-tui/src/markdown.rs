@@ -211,7 +211,8 @@ impl RenderedMarkdownCache {
             else {
                 break;
             };
-            let removed = self.entries.remove(index);
+            // Eviction order comes from `last_used`, so the slot's position can change.
+            let removed = self.entries.swap_remove(index);
 
             self.bytes = self.bytes.saturating_sub(removed.bytes);
             self.rows = self.rows.saturating_sub(removed.rows);
@@ -2821,6 +2822,29 @@ Unicode: héllo → wörld\n";
         single.render(first_doc, 40, &theme);
         assert_eq!(single.entries_len(), 0, "an oversized render was retained");
         assert_eq!(single.row_len(), 0);
+    }
+
+    #[test]
+    fn rendered_markdown_cache_keeps_alternating_long_views_while_short_blocks_churn() {
+        let theme = Theme::fixed();
+        let mut cache = super::RenderedMarkdownCache::default();
+        let long_a = format!("## View A\n\n{}", "alpha body ".repeat(40));
+        let long_b = format!("## View B\n\n{}", "beta body ".repeat(40));
+
+        cache.render(&long_a, 40, &theme);
+        cache.render(&long_b, 40, &theme);
+
+        for block in 0..2048 {
+            cache.render(&long_a, 40, &theme);
+            cache.render(&long_b, 40, &theme);
+            cache.render(&format!("short block {block}"), 40, &theme);
+        }
+
+        assert_eq!(
+            cache.renders(),
+            2 + 2048,
+            "churning short blocks evicted an alternating long view"
+        );
     }
 
     #[test]

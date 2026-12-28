@@ -174,6 +174,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_static_tool_table_follows_guidance_order() {
+        let tools = registry();
+        let prompt = system_prompt(
+            &settings(),
+            &Instructions::default(),
+            &SkillCatalog::default(),
+            Mode::Coding,
+            &tools,
+        );
+        let section = prompt
+            .split_once("<tools>")
+            .and_then(|(_, rest)| rest.split_once("</tools>"))
+            .map(|(section, _)| section)
+            .expect("tools section");
+        let positions = crate::config::tool_metadata()
+            .filter_map(|meta| meta.guidance.map(|(position, _)| (meta.name, position)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let listed = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, _)| {
+                *positions
+                    .get(name)
+                    .unwrap_or_else(|| panic!("tool guidance has no position: {name}"))
+            })
+            .collect::<Vec<_>>();
+
+        assert!(!listed.is_empty());
+        assert!(
+            listed.windows(2).all(|pair| pair[0] < pair[1]),
+            "tool rows are not in guidance order: {listed:?}"
+        );
+    }
+
     /// A conditional tool that is currently offered under a builtin's name.
     struct OfferedConditional;
 

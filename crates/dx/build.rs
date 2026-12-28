@@ -7,17 +7,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DX_BUILD_REVISION");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let root = workspace_root();
-    watch_git_revision(&root);
-
     let revision = std::env::var("DX_BUILD_REVISION")
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-        .or_else(|| git_revision(&root))
+        .or_else(|| {
+            let root = workspace_root();
+            watch_git_revision(&root);
+            git_revision(&root)
+        })
         .unwrap_or_else(|| "unknown".to_owned());
 
-    println!("cargo:rustc-env=DX_BUILD_REVISION={revision}");
+    println!("cargo:rustc-env=DX_EMBEDDED_REVISION={revision}");
 }
 
 fn workspace_root() -> PathBuf {
@@ -51,28 +52,13 @@ fn git_revision(root: &Path) -> Option<String> {
 }
 
 fn watch_git_revision(root: &Path) {
-    let git_dir = git_path(root, "--absolute-git-dir");
-    let common_dir = git_path(root, "--git-common-dir").map(|path| {
-        if path.is_absolute() {
-            path
-        } else {
-            root.join(path)
-        }
-    });
-
-    let Some(git_dir) = git_dir else {
+    let Some(git_dir) = git_path(root, "--absolute-git-dir") else {
         return;
     };
+    let head = git_dir.join("HEAD");
+    println!("cargo:rerun-if-changed={}", head.display());
 
-    for dir in std::iter::once(&git_dir).chain(common_dir.iter()) {
-        println!("cargo:rerun-if-changed={}", dir.join("HEAD").display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            dir.join("packed-refs").display()
-        );
-    }
-
-    if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
+    if let Ok(head) = std::fs::read_to_string(head)
         && let Some(reference) = head.trim().strip_prefix("ref:")
     {
         let reference = reference.trim();
@@ -81,8 +67,21 @@ fn watch_git_revision(root: &Path) {
             && !reference.split('/').any(|part| part == "..");
 
         if relative {
-            for dir in std::iter::once(&git_dir).chain(common_dir.iter()) {
-                println!("cargo:rerun-if-changed={}", dir.join(reference).display());
+            let common = git_path(root, "--git-common-dir")
+                .map(|path| root.join(path))
+                .unwrap_or(git_dir);
+            let loose = common.join(reference);
+
+            // A commit on a packed branch creates a loose ref without changing packed-refs.
+            if !loose.is_file() {
+                let packed = common.join("packed-refs");
+                if packed.is_file() {
+                    println!("cargo:rerun-if-changed={}", packed.display());
+                }
+            }
+
+            if let Some(path) = loose.ancestors().find(|path| path.exists()) {
+                println!("cargo:rerun-if-changed={}", path.display());
             }
         }
     }
