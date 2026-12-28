@@ -27,7 +27,7 @@ impl SessionRow {
     /// A session with no prompt has nothing to resume, so it is not listed. Its
     /// journal may still exist: a mode change, an attachment, or a queued
     /// follow-up is recorded before the first prompt.
-    fn from_loaded(loaded: LoadedSession) -> Option<Self> {
+    pub(crate) fn from_loaded(loaded: LoadedSession) -> Option<Self> {
         let LoadedSession {
             header,
             conversation,
@@ -62,6 +62,21 @@ impl SessionRow {
 /// A journal that fails to load is reported and skipped rather than failing the
 /// whole listing, so one damaged session cannot hide the others.
 pub fn session_rows(paths: &StatePaths) -> std::io::Result<(Vec<SessionRow>, Vec<String>)> {
+    let (mut rows, warnings) = scan_session_rows(paths)?;
+
+    rows.sort_by(|left, right| {
+        right
+            .last_message_at
+            .cmp(&left.last_message_at)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    Ok((rows, warnings))
+}
+
+pub(crate) fn scan_session_rows(
+    paths: &StatePaths,
+) -> std::io::Result<(Vec<SessionRow>, Vec<String>)> {
     let entries = std::fs::read_dir(&paths.sessions)?;
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
@@ -81,13 +96,6 @@ pub fn session_rows(paths: &StatePaths) -> std::io::Result<(Vec<SessionRow>, Vec
             Err(error) => warnings.push(format!("skipping session {id}: {error}")),
         }
     }
-
-    rows.sort_by(|left, right| {
-        right
-            .last_message_at
-            .cmp(&left.last_message_at)
-            .then_with(|| left.id.cmp(&right.id))
-    });
 
     Ok((rows, warnings))
 }

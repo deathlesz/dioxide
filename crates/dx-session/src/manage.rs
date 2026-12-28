@@ -13,6 +13,7 @@ use dx_core::message::Message;
 use dx_core::policy::Mode;
 use serde_json::json;
 
+use crate::listing::{SessionRow, scan_session_rows};
 use crate::private_state;
 use crate::session::{self, LoadedSession, SessionError, SessionId};
 use crate::state::StatePaths;
@@ -287,13 +288,22 @@ fn render_json(detail: &SessionDetail) -> Result<String, SessionError> {
 
 /// Delete one saved session unless another process holds its writer lock.
 pub fn delete_session(paths: &StatePaths, id: &SessionId) -> Result<(), SessionError> {
-    let dir = session::checked_session_dir(paths, id)?;
-
     match session::checked_journal_path(paths, id) {
         Ok(_) | Err(SessionError::NotFound(_)) => {}
         Err(error) => return Err(error),
     }
 
+    delete_if(paths, id, || Ok(true))?;
+
+    Ok(())
+}
+
+fn delete_if(
+    paths: &StatePaths,
+    id: &SessionId,
+    eligible: impl FnOnce() -> Result<bool, SessionError>,
+) -> Result<bool, SessionError> {
+    let dir = session::checked_session_dir(paths, id)?;
     let lock = private_state::try_lock_exclusive(&dir.join("lock")).map_err(|error| {
         if error.kind() == ErrorKind::WouldBlock {
             SessionError::Active(id.to_string())
@@ -302,6 +312,10 @@ pub fn delete_session(paths: &StatePaths, id: &SessionId) -> Result<(), SessionE
         }
     })?;
 
+    if !eligible()? {
+        return Ok(false);
+    }
+
     std::fs::remove_dir_all(&dir)?;
     drop(lock);
 
@@ -309,7 +323,7 @@ pub fn delete_session(paths: &StatePaths, id: &SessionId) -> Result<(), SessionE
         let _ = parent.sync_all();
     }
 
-    Ok(())
+    Ok(true)
 }
 
 /// What a prune removed, skipped as active, or could not inspect.
@@ -326,7 +340,7 @@ pub struct PruneReport {
 /// Active sessions are skipped and reported instead of interrupting another
 /// process. A damaged or unsafe journal is reported and left in place.
 pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, SessionError> {
-    let (rows, warnings) = match crate::listing::session_rows(paths) {
+    let (rows, warnings) = match scan_session_rows(paths) {
         Ok(found) => found,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(PruneReport::default()),
         Err(error) => return Err(error.into()),
@@ -337,12 +351,9 @@ pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, Se
     };
 
     for row in rows {
-        if row.last_message_at >= cutoff {
-            continue;
-        }
-
-        match delete_session(paths, &row.id) {
-            Ok(()) => report.removed.push(row.id),
+        match prune_candidate(paths, &row, cutoff) {
+            Ok(true) => report.removed.push(row.id),
+            Ok(false) => {}
             Err(SessionError::Active(_)) => report.active.push(row.id),
             Err(SessionError::NotFound(_)) => {}
             Err(error) => report
@@ -352,6 +363,23 @@ pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, Se
     }
 
     Ok(report)
+}
+
+fn prune_candidate(
+    paths: &StatePaths,
+    row: &SessionRow,
+    cutoff: u64,
+) -> Result<bool, SessionError> {
+    if row.last_message_at >= cutoff {
+        return Ok(false);
+    }
+
+    // A writer may have finished since the scan. Only the locked row is authoritative.
+    delete_if(paths, &row.id, || {
+        let loaded = session::load_read_only(paths, &row.id)?;
+
+        Ok(SessionRow::from_loaded(loaded).is_some_and(|current| current.last_message_at < cutoff))
+    })
 }
 
 /// The newest saved session belonging to `project_root`, for `--continue`.
@@ -413,6 +441,50 @@ mod tests {
             .expect("journal");
 
         id
+    }
+
+    #[test]
+    fn prune_rechecks_a_stale_candidate_after_a_writer_finishes() {
+        use std::io::Write;
+
+        let (_dir, paths) = fixture();
+        let id = write_session(&paths, "stale", 10);
+        let (rows, _) = scan_session_rows(&paths).unwrap();
+        let dir = paths.session_dir(id.as_str());
+        let journal = dir.join("journal.jsonl");
+
+        let lock = private_state::try_lock_exclusive(&dir.join("lock")).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        let message =
+            json!({"v": 1, "at": 100, "kind": "message", "message": Message::user_text("new")});
+
+        writeln!(file, "{message}").unwrap();
+        drop(file);
+        drop(lock);
+
+        assert!(!prune_candidate(&paths, &rows[0], 100).unwrap());
+        assert!(journal.exists());
+
+        let contents = std::fs::read_to_string(&journal).unwrap();
+        let header = contents.lines().next().unwrap();
+        std::fs::write(&journal, format!("{header}\n")).unwrap();
+        assert!(!prune_candidate(&paths, &rows[0], 100).unwrap());
+
+        std::fs::write(&journal, b"invalid header\n").unwrap();
+        assert!(prune_candidate(&paths, &rows[0], 100).is_err());
+
+        let attachment = dir.join("image.png");
+        std::fs::write(&attachment, b"saved image").unwrap();
+        std::fs::remove_file(journal).unwrap();
+
+        assert!(prune_candidate(&paths, &rows[0], 100).is_err());
+        assert_eq!(std::fs::read(attachment).unwrap(), b"saved image");
+
+        delete_session(&paths, &id).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
