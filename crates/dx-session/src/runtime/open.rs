@@ -43,6 +43,8 @@ pub enum IdleWake {
 pub struct ResumeRestrictions {
     pub refuse_active_swarm: bool,
     pub refuse_pending_input: bool,
+    /// Require credentials when startup restores the saved pin instead of an override.
+    pub require_saved_credentials_on_open: bool,
 }
 
 impl ResumeRestrictions {
@@ -165,6 +167,15 @@ pub(crate) async fn prepare_journal(
                 })?;
 
             if !options.explicit_model {
+                if options
+                    .capabilities
+                    .resume
+                    .require_saved_credentials_on_open
+                    && !options.services.auth_sources.route_authenticated(pin.route)
+                {
+                    return Err(crate::config::ConfigError::MissingCredentials(pin.route).into());
+                }
+
                 options.settings.model = Some(pin.to_string());
             }
 

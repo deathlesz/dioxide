@@ -18,6 +18,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::output::{OutputWriter, SendOutcome, WRITER_SHUTDOWN_TIMEOUT, WriterStatus, WriterStop};
 use crate::{OutputFormat, exit};
+use dx_session::config::ConfigError;
 use dx_session::runtime::stream::{EventKind, SessionEvent};
 use dx_session::runtime::subscriptions::{CatalogSnapshot, McpSnapshot};
 use dx_session::{
@@ -261,6 +262,7 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
         resume: ResumeRestrictions {
             refuse_active_swarm: true,
             refuse_pending_input: true,
+            require_saved_credentials_on_open: true,
         },
     };
     let auth_sources = options.services.auth_sources;
@@ -293,6 +295,11 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
         .collect();
     let (handle, events) = match dx_session::open(options).await {
         Ok(opened) => opened,
+        Err(error @ SessionError::Config(ConfigError::MissingCredentials(_))) => {
+            eprintln!("dx: {error}");
+
+            return exit::USAGE;
+        }
         Err(error) => {
             eprintln!("dx: {error}");
 
@@ -306,14 +313,6 @@ pub async fn run(mut options: OpenOptions, run: RunInput) -> i32 {
         && let Some(error) = model_error
     {
         eprintln!("dx: {error}");
-        let _ = handle.shutdown().await;
-
-        return exit::USAGE;
-    }
-
-    let info = handle.startup_info();
-    if !info.model.trim().is_empty() && !auth_sources.route_authenticated(info.route) {
-        eprintln!("dx: {}", info.route.missing_credentials_message());
         let _ = handle.shutdown().await;
 
         return exit::USAGE;

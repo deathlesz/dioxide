@@ -1102,6 +1102,7 @@ async fn refused_active_swarm_startup_resume_is_non_mutating() {
             resume: ResumeRestrictions {
                 refuse_active_swarm: true,
                 refuse_pending_input: false,
+                require_saved_credentials_on_open: false,
             },
         },
     );
@@ -1144,6 +1145,7 @@ async fn refused_active_swarm_handle_resume_leaves_owner_usable() {
             resume: ResumeRestrictions {
                 refuse_active_swarm: true,
                 refuse_pending_input: false,
+                require_saved_credentials_on_open: false,
             },
         },
     ))
@@ -1224,6 +1226,7 @@ async fn finished_swarm_still_resumes_and_repairs_tail_when_active_swarms_are_re
             resume: ResumeRestrictions {
                 refuse_active_swarm: true,
                 refuse_pending_input: false,
+                require_saved_credentials_on_open: false,
             },
         },
     );
@@ -1284,6 +1287,7 @@ async fn refused_pending_input_resume_is_non_mutating() {
             resume: ResumeRestrictions {
                 refuse_active_swarm: false,
                 refuse_pending_input: true,
+                require_saved_credentials_on_open: false,
             },
         },
     );
@@ -8788,6 +8792,7 @@ async fn watchdog_join_failure_rejects_resume_without_applying_candidate_policy(
             resume: ResumeRestrictions {
                 refuse_active_swarm: false,
                 refuse_pending_input: true,
+                require_saved_credentials_on_open: false,
             },
         },
     );

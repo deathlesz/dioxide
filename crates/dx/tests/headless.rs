@@ -229,6 +229,57 @@ async fn model_selection_rejects_bare_pins_before_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_saved_credentials_leave_repairable_journals_unchanged() {
+    let server = FakeServer::start(vec![Reply::body(text_stream("yes"))]).await;
+    let project = Project::new(&server);
+    project.command().args(["run", "go"]).assert().success();
+    project.write(".dx/config.toml", "[provider]\n");
+
+    let id = session_id(&project);
+    let journal = project
+        .state()
+        .join("sessions")
+        .join(&id)
+        .join("journal.jsonl");
+    let original = std::fs::read_to_string(&journal).unwrap();
+    let unterminated = original.strip_suffix('\n').unwrap();
+
+    let torn = format!("{original}{{\"kind\":");
+    let missing =
+        "dx: LiteLLM credentials are missing. Run dx login litellm or set LITELLM_API_KEY.\n";
+    let no_session = format!(
+        "dx: no saved sessions to continue for {}\n",
+        project.dir.path().canonicalize().unwrap().display()
+    );
+    let resume = &["--resume", id.as_str()][..];
+    let latest = &["--continue"][..];
+
+    for (before, target, code, stderr) in [
+        (unterminated, resume, 2, missing),
+        (unterminated, latest, 2, missing),
+        (&torn, resume, 2, missing),
+        // Read-only discovery skips malformed JSON before credential preflight.
+        (&torn, latest, 1, no_session.as_str()),
+    ] {
+        std::fs::write(&journal, before).unwrap();
+        project
+            .command()
+            .env_remove("LITELLM_API_KEY")
+            .args(target)
+            .args(["run", "continue"])
+            .assert()
+            .code(code)
+            .stdout("")
+            .stderr(stderr.to_owned());
+        assert_eq!(
+            std::fs::read(&journal).unwrap(),
+            before.as_bytes(),
+            "{target:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_routes() {
     let server = FakeServer::start(vec![Reply::body(text_stream("yes"))]).await;
     let project = Project::new(&server);

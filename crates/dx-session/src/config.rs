@@ -1261,6 +1261,9 @@ pub enum ConfigError {
     )]
     ModelNotConfigured,
 
+    #[error("{}", .0.missing_credentials_message())]
+    MissingCredentials(crate::providers::Route),
+
     #[error("cannot read project instructions {path}: {source}")]
     Instructions {
         path: PathBuf,

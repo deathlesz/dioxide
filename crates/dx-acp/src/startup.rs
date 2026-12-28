@@ -188,6 +188,7 @@ pub(crate) async fn open_runtime(
             resume: ResumeRestrictions {
                 refuse_active_swarm: true,
                 refuse_pending_input: true,
+                require_saved_credentials_on_open: false,
             },
         },
         services: Services {
