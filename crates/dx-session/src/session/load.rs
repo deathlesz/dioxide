@@ -1620,7 +1620,7 @@ fn replay_with(
             }
         }
 
-        last_message_at = at;
+        last_message_at = last_message_at.max(at);
         conversation.push_at_turn(message, turn);
 
         if !results.is_empty() {

@@ -62,7 +62,7 @@ impl SessionRow {
 /// A journal that fails to load is reported and skipped rather than failing the
 /// whole listing, so one damaged session cannot hide the others.
 pub fn session_rows(paths: &StatePaths) -> std::io::Result<(Vec<SessionRow>, Vec<String>)> {
-    let (mut rows, warnings) = scan_session_rows(paths)?;
+    let (mut rows, warnings) = scan_session_rows(paths, SessionRow::from_loaded)?;
 
     rows.sort_by(|left, right| {
         right
@@ -76,6 +76,7 @@ pub fn session_rows(paths: &StatePaths) -> std::io::Result<(Vec<SessionRow>, Vec
 
 pub(crate) fn scan_session_rows(
     paths: &StatePaths,
+    row: fn(LoadedSession) -> Option<SessionRow>,
 ) -> std::io::Result<(Vec<SessionRow>, Vec<String>)> {
     let entries = std::fs::read_dir(&paths.sessions)?;
     let mut rows = Vec::new();
@@ -92,7 +93,7 @@ pub(crate) fn scan_session_rows(
 
         match session::load_read_only(paths, &id) {
             // The row takes what it prints and drops the conversation with it.
-            Ok(loaded) => rows.extend(SessionRow::from_loaded(loaded)),
+            Ok(loaded) => rows.extend(row(loaded)),
             Err(error) => warnings.push(format!("skipping session {id}: {error}")),
         }
     }

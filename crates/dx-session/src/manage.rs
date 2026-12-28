@@ -341,7 +341,7 @@ pub struct PruneReport {
 /// Active sessions are skipped and reported instead of interrupting another
 /// process. A damaged or unsafe journal is reported and left in place.
 pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, SessionError> {
-    let (rows, warnings) = match scan_session_rows(paths) {
+    let (rows, warnings) = match scan_session_rows(paths, prune_row) {
         Ok(found) => found,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(PruneReport::default()),
         Err(error) => return Err(error.into()),
@@ -366,6 +366,14 @@ pub fn prune_sessions(paths: &StatePaths, cutoff: u64) -> Result<PruneReport, Se
     Ok(report)
 }
 
+fn prune_row(loaded: LoadedSession) -> Option<SessionRow> {
+    if loaded.last_message_at == 0 {
+        return None;
+    }
+
+    SessionRow::from_loaded(loaded)
+}
+
 fn prune_candidate(
     paths: &StatePaths,
     row: &SessionRow,
@@ -379,7 +387,7 @@ fn prune_candidate(
     delete_if(paths, &row.id, || {
         let loaded = session::load_read_only(paths, &row.id)?;
 
-        Ok(SessionRow::from_loaded(loaded).is_some_and(|current| current.last_message_at < cutoff))
+        Ok(prune_row(loaded).is_some_and(|current| current.last_message_at < cutoff))
     })
 }
 
@@ -468,7 +476,7 @@ mod tests {
 
         let (_dir, paths) = fixture();
         let id = write_session(&paths, "stale", 10);
-        let (rows, _) = scan_session_rows(&paths).unwrap();
+        let (rows, _) = scan_session_rows(&paths, prune_row).unwrap();
         let dir = paths.session_dir(id.as_str());
         let journal = dir.join("journal.jsonl");
 
@@ -489,6 +497,10 @@ mod tests {
 
         let contents = std::fs::read_to_string(&journal).unwrap();
         let header = contents.lines().next().unwrap();
+        let undated = json!({"v": 1, "kind": "message", "message": Message::user_text("legacy")});
+        std::fs::write(&journal, format!("{header}\n{undated}\n")).unwrap();
+        assert!(!prune_candidate(&paths, &rows[0], 100).unwrap());
+
         std::fs::write(&journal, format!("{header}\n")).unwrap();
         assert!(!prune_candidate(&paths, &rows[0], 100).unwrap());
 
@@ -520,6 +532,57 @@ mod tests {
         assert_eq!(report.removed, vec![stale.clone()]);
         assert!(paths.session_dir(active.as_str()).exists());
         assert!(!paths.session_dir(stale.as_str()).exists());
+    }
+
+    #[test]
+    fn continuation_and_prune_use_the_maximum_retained_timestamp() {
+        let (_dir, paths) = fixture();
+        let other = write_session(&paths, "other", 9);
+        let id = write_session(&paths, "recent", 1);
+        let path = paths.journal_path(id.as_str());
+        let original = std::fs::read_to_string(&path).unwrap();
+        let header = original.lines().next().unwrap();
+        let message = |at| json!({"v": 1, "at": at, "kind": "message", "message": Message::user_text("prompt")});
+        let rewind = json!({
+            "v": 1, "at": 50, "kind": "rewind", "user_index": 2,
+            "keep_messages": 2, "keep_conversation": 2, "prompt": "prompt"
+        });
+        std::fs::write(
+            &path,
+            format!(
+                "{header}\n{}\n{}\n{}\n{rewind}\n",
+                message(30),
+                message(2),
+                message(40)
+            ),
+        )
+        .unwrap();
+
+        let latest = latest_session_for_project(&paths, &paths.root);
+        assert_eq!(prune_sessions(&paths, 20).unwrap().removed, vec![other]);
+        assert_eq!(latest, Some(id.clone()));
+        assert_eq!(prune_sessions(&paths, 31).unwrap().removed, vec![id]);
+    }
+
+    #[test]
+    fn continuation_uses_legacy_mtime_but_prune_requires_dated_messages() {
+        let (_dir, paths) = fixture();
+        let other = write_session(&paths, "other", 9);
+        let id = write_session(&paths, "legacy", 1);
+        let path = paths.journal_path(id.as_str());
+        let original = std::fs::read_to_string(&path).unwrap();
+        let header = original.lines().next().unwrap();
+        let message = json!({"v": 1, "kind": "message", "message": Message::user_text("legacy")});
+        std::fs::write(&path, format!("{header}\n{message}\n")).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(30))
+            .unwrap();
+
+        let latest = latest_session_for_project(&paths, &paths.root);
+        assert_eq!(prune_sessions(&paths, 40).unwrap().removed, vec![other]);
+        assert_eq!(latest, Some(id));
+        assert!(path.exists());
     }
 
     #[test]

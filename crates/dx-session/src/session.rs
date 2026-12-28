@@ -2049,7 +2049,8 @@ pub(crate) fn continuation_time(
     let (loaded, _) = load::inspect_trailing(&mut file, &path, project_root).ok()?;
     check_session_id(&loaded, id).ok()?;
 
-    has_prompt(&loaded.conversation).then_some(loaded.last_message_at.max(loaded.header.created_at))
+    has_prompt(&loaded.conversation)
+        .then(|| activity_time(&path, loaded.last_message_at, loaded.header.created_at))
 }
 
 fn check_session_id(loaded: &LoadedSession, id: &SessionId) -> Result<(), SessionError> {
@@ -2140,16 +2141,10 @@ fn summary_for(paths: &StatePaths, id: &SessionId) -> Option<SessionListing> {
     let stored_root = PathBuf::from(scan.project_root);
     let project_root = std::fs::canonicalize(&stored_root).unwrap_or(stored_root);
 
-    let last_message_at = if scan.last_message_at > 0 {
-        scan.last_message_at
-    } else {
-        file_modified_at(&path)
-    };
-
     Some(SessionListing {
         id: id.clone(),
         created_at: scan.created_at,
-        last_message_at: last_message_at.max(scan.created_at),
+        last_message_at: activity_time(&path, scan.last_message_at, scan.created_at),
         project_root,
         title,
     })
@@ -2305,13 +2300,19 @@ fn observe_record(
     Some(())
 }
 
-fn file_modified_at(path: &Path) -> u64 {
+/// Modification time is a legacy ordering hint, never evidence for deletion.
+fn activity_time(path: &Path, last_message_at: u64, created_at: u64) -> u64 {
+    if last_message_at > 0 {
+        return last_message_at.max(created_at);
+    }
+
     std::fs::symlink_metadata(path)
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default()
+        .max(created_at)
 }
 
 /// The first non-blank line of `text`, whitespace collapsed, elided to a title.
