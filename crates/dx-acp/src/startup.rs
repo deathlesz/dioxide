@@ -57,11 +57,18 @@ pub(crate) async fn open_runtime(
     let root = root::discover(cwd)
         .map_err(|error| invalid_params(format!("cannot resolve project root: {error}")))?;
 
-    let config = ConfigPaths::discover(
-        &root.path,
-        server.options.config.clone(),
-        &EnvSource::Process,
+    #[cfg(not(test))]
+    let env = EnvSource::Process;
+    #[cfg(test)]
+    let env = EnvSource::Map(
+        [
+            ("XDG_CONFIG_DIRS".into(), cwd.display().to_string()),
+            ("HOME".into(), cwd.display().to_string()),
+        ]
+        .into(),
     );
+
+    let config = ConfigPaths::discover(&root.path, server.options.config.clone(), &env);
     let snapshot = ProjectConfigSnapshot::load(&config.project)
         .map_err(|error| invalid_params(format!("cannot read project configuration: {error}")))?;
 
@@ -88,7 +95,7 @@ pub(crate) async fn open_runtime(
         cwd.to_path_buf(),
         &config,
         &overrides,
-        &EnvSource::Process,
+        &env,
         false,
         (&snapshot, project),
     )
@@ -151,12 +158,8 @@ pub(crate) async fn open_runtime(
         litellm: litellm.key_source,
     };
 
-    let instructions = instructions::load(
-        &settings.root.path,
-        &settings.launch_dir,
-        &EnvSource::Process,
-    )
-    .map_err(|error| internal_error(format!("cannot load instructions: {error}")))?;
+    let instructions = instructions::load(&settings.root.path, &settings.launch_dir, &env)
+        .map_err(|error| internal_error(format!("cannot load instructions: {error}")))?;
 
     let max_image_encoded_bytes = settings.max_image_encoded_bytes;
     let explicit_model = server.options.model.is_some() || settings.model.is_some();

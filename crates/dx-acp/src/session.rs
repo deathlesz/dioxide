@@ -596,18 +596,26 @@ pub(crate) fn start_session(inputs: OpenSessionInputs) -> StartedSession {
     }
 }
 
-pub(crate) async fn close_session(session: Arc<SessionState>) {
+pub(crate) async fn close_session(session: &SessionState) -> Result<(), Error> {
     let drained = session.begin_cancel(true);
     for job in drained {
         job.responder.respond_cancelled();
     }
 
     let _ = session.handle.cancel().await;
-    let _ = session.handle.shutdown().await;
+    let mut result = session
+        .handle
+        .shutdown()
+        .await
+        .map_err(|error| map_session_error(session.version, Some(&session.id), error));
 
     for task in session.take_tasks() {
-        let _ = task.await;
+        if task.await.is_err() && result.is_ok() {
+            result = Err(internal_error("session task failed during shutdown"));
+        }
     }
+
+    result
 }
 
 pub(crate) fn session_id_or_error(raw: &str) -> Result<SessionId, Error> {
@@ -654,9 +662,10 @@ pub(crate) fn require_session(
         .ok_or_else(|| session_not_found(version, session_id))
 }
 
-pub(crate) async fn close_session_by_id(server: &Arc<Server>, session_id: &str) {
-    if let Some(session) = server.remove_session(session_id) {
-        close_session(session).await;
+pub(crate) async fn close_session_by_id(server: &Server, session_id: &str) -> Result<(), Error> {
+    match server.remove_session(session_id) {
+        Some(session) => close_session(&session).await,
+        None => Ok(()),
     }
 }
 

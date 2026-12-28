@@ -99,11 +99,21 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn printed_warnings(&self) -> HashSet<String> {
+        self.printed_warnings.lock().expect("warning lock").clone()
+    }
+
     pub(crate) async fn shutdown_all(&self) {
         let sessions = self.all_sessions();
 
         for session in sessions {
-            close_session(session).await;
+            if close_session(&session).await.is_err() {
+                self.print_warnings(&[format!(
+                    "failed to close session {}; changes may not have been saved",
+                    session.id
+                )]);
+            }
         }
     }
 }

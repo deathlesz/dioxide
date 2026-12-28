@@ -684,8 +684,8 @@ impl SessionHandle {
         .await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn fail_next_journal_write(&self) -> Result<(), SessionError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn fail_next_journal_write(&self) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::FailNextJournalWrite { reply })
             .await
     }

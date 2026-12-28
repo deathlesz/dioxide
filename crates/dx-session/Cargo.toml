@@ -10,6 +10,9 @@ authors.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 dx-core.workspace = true
 dx-openrouter.workspace = true

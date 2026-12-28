@@ -315,7 +315,7 @@ pub(super) enum ActorCommand {
         epoch: u64,
         result: Result<(), String>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     FailNextJournalWrite {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
@@ -5568,7 +5568,7 @@ impl ActorState {
                     .await;
                 reply(response, result);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             ActorCommand::FailNextJournalWrite { reply: response } => {
                 if let Some(journal) = &self.session.journal {
                     journal.fail_next_write_for_test();
@@ -8904,7 +8904,7 @@ impl ActiveTurns<'_> {
                 let result = self.mcp_action(epoch, server, generation, action);
                 reply(response, result);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             ActorCommand::FailNextJournalWrite { reply: response } => {
                 if let Some(journal) = &self.session.journal {
                     journal.fail_next_write_for_test();

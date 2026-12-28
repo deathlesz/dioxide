@@ -51,6 +51,7 @@ mod tests {
     use super::*;
 
     struct Peer {
+        server: Arc<server::Server>,
         writer: Option<DuplexStream>,
         reader: BufReader<DuplexStream>,
         task: tokio::task::JoinHandle<()>,
@@ -59,7 +60,7 @@ mod tests {
     impl Peer {
         fn connect(options: AcpOptions) -> Self {
             let server = Arc::new(server::Server::new(options));
-            let agent = protocol::router(server);
+            let agent = protocol::router(server.clone());
             let (writer, sdk_reader) = tokio::io::duplex(64 * 1024);
             let (sdk_writer, reader) = tokio::io::duplex(64 * 1024);
             let transport = ByteStreams::new(sdk_writer.compat_write(), sdk_reader.compat());
@@ -68,6 +69,7 @@ mod tests {
             });
 
             Self {
+                server,
                 writer: Some(writer),
                 reader: BufReader::new(reader),
                 task,
@@ -93,6 +95,17 @@ mod tests {
             serde_json::from_str(line.trim()).expect("valid JSON frame")
         }
 
+        async fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+            self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))
+                .await;
+            loop {
+                let frame = self.receive().await;
+                if frame["id"] == id {
+                    return frame;
+                }
+            }
+        }
+
         async fn finish(mut self) {
             self.writer.take();
             let result = tokio::time::timeout(Duration::from_secs(5), self.task)
@@ -115,6 +128,101 @@ mod tests {
             mode: None,
             trust_project: false,
         }
+    }
+
+    async fn initialized_peer(dir: &tempfile::TempDir, version: u8) -> Peer {
+        let mut peer = Peer::connect(options(dir));
+        let init = if version == 1 {
+            json!({"protocolVersion":1, "clientCapabilities":{}})
+        } else {
+            json!({"protocolVersion":2, "info":{"name":"test","version":"1"}, "capabilities":{}})
+        };
+        let response = peer.request(1, "initialize", init).await;
+        assert_eq!(response["result"]["protocolVersion"], version, "{response}");
+        peer
+    }
+
+    async fn open_session(
+        peer: &mut Peer,
+        id: u64,
+        cwd: &std::path::Path,
+    ) -> (String, std::fs::File) {
+        let response = peer
+            .request(id, "session/new", json!({"cwd":cwd, "mcpServers":[]}))
+            .await;
+        let sid = response["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        let lock =
+            std::fs::File::open(peer.server.options.paths.session_dir(sid).join("lock")).unwrap();
+        assert!(matches!(
+            lock.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        (sid.to_owned(), lock)
+    }
+
+    async fn fail_journal(peer: &Peer, sid: &str) {
+        let session = peer.server.get_session(sid).unwrap();
+        session.handle.fail_next_journal_write().await.unwrap();
+        session.handle.queue("will fail".into()).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn close_reports_journal_failure_and_releases_lock() {
+        for version in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut peer = initialized_peer(&dir, version).await;
+            let (sid, lock) = open_session(&mut peer, 2, dir.path()).await;
+            fail_journal(&peer, &sid).await;
+
+            let params = json!({"sessionId":sid});
+            let error = peer.request(3, "session/close", params.clone()).await;
+            assert_eq!(error["error"]["code"], -32603, "{error}");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("injected journal write failure")
+            );
+            lock.try_lock().expect("explicit close releases lock");
+
+            let retry = peer.request(4, "session/close", params).await;
+            assert!(retry["result"].is_object(), "{retry}");
+            peer.finish().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_reports_journal_failure_and_releases_all_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = initialized_peer(&dir, 1).await;
+        let server = peer.server.clone();
+        let (sid, failed) = open_session(&mut peer, 2, dir.path()).await;
+        let (task_sid, task_lock) = open_session(&mut peer, 3, dir.path()).await;
+        let (_, healthy) = open_session(&mut peer, 4, dir.path()).await;
+        fail_journal(&peer, &sid).await;
+
+        let task = tokio::spawn(std::future::pending());
+        task.abort();
+        server.get_session(&task_sid).unwrap().push_task(task);
+
+        peer.finish().await;
+        failed.try_lock().expect("failed session lock released");
+        task_lock
+            .try_lock()
+            .expect("aborted task session lock released");
+        healthy.try_lock().expect("healthy session lock released");
+
+        let warnings = server.printed_warnings();
+        for id in [sid, task_sid] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!("failed to close session {id}")))
+            );
+        }
+        assert!(warnings.iter().all(|warning| !warning.contains("injected")));
     }
 
     #[tokio::test(flavor = "current_thread")]

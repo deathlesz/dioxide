@@ -305,8 +305,10 @@ async fn handle_close_session(
     request: schema::CloseSessionRequest,
     responder: Responder<schema::CloseSessionResponse>,
 ) -> Result<(), Error> {
-    close_session_by_id(&server, &request.session_id.to_string()).await;
-    responder.respond(schema::CloseSessionResponse::new())
+    match close_session_by_id(&server, &request.session_id.to_string()).await {
+        Ok(()) => responder.respond(schema::CloseSessionResponse::new()),
+        Err(error) => responder.respond_with_error(error),
+    }
 }
 
 async fn handle_prompt(

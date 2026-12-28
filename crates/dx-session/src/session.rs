@@ -681,7 +681,7 @@ struct JournalWriter {
     /// Barriers paid, for the one test that holds the batching contract.
     #[cfg(test)]
     barriers: AtomicU64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fail_next_write: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_next_write_containing: Mutex<Option<String>>,
@@ -821,7 +821,7 @@ impl JournalWriter {
             wait_entered: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             barriers: AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fail_next_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_write_containing: Mutex::new(None),
@@ -1285,7 +1285,7 @@ impl SessionJournal {
         .map_err(|error| SessionError::Io(std::io::Error::other(error)))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn fail_next_write_for_test(&self) {
         self.writer.fail_next_write.store(true, Ordering::Relaxed);
     }
@@ -1541,7 +1541,7 @@ impl SessionJournal {
                             return Err(std::io::Error::other("injected journal write failure"));
                         }
 
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-support"))]
                         if resources
                             .writer
                             .fail_next_write
