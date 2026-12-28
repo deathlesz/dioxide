@@ -304,11 +304,12 @@ fn delete_if(
     eligible: impl FnOnce() -> Result<bool, SessionError>,
 ) -> Result<bool, SessionError> {
     let dir = session::checked_session_dir(paths, id)?;
-    let lock = private_state::try_lock_exclusive(&dir.join("lock")).map_err(|error| {
+    let lock_path = dir.join("lock");
+    let lock = private_state::try_lock_exclusive(&lock_path).map_err(|error| {
         if error.kind() == ErrorKind::WouldBlock {
             SessionError::Active(id.to_string())
         } else {
-            SessionError::Io(error)
+            SessionError::open_storage(&lock_path, error)
         }
     })?;
 

@@ -1030,3 +1030,48 @@ fn sessions_reject_a_backup_with_another_sessions_header() {
     assert!(stderr.contains("session id"), "{stderr}");
     assert_eq!(std::fs::read(journal).unwrap(), bytes);
 }
+
+#[test]
+fn sessions_resume_refuses_symlinked_journal_and_lock_without_touching_targets() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for leaf in ["lock", "journal.jsonl"] {
+        let fixture = Fixture::new();
+        fixture.write_session("linked", 10, &[("user", "saved prompt")]);
+        let dir = fixture.session_dir("linked");
+        let target = fixture.home.path().join("target");
+        let mut bytes = std::fs::read(dir.join("journal.jsonl")).unwrap();
+        bytes.pop();
+        std::fs::write(&target, &bytes).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if leaf == "journal.jsonl" {
+            std::fs::remove_file(dir.join(leaf)).unwrap();
+        }
+        symlink(&target, dir.join(leaf)).unwrap();
+
+        let refused = fixture
+            .command()
+            .args(["--resume", "linked", "run", "hello"])
+            .assert()
+            .failure()
+            .stdout("");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        let stderr = stdout(&refused.get_output().stderr);
+        assert!(stderr.contains("unsafe session storage"), "{stderr}");
+        fixture
+            .command()
+            .args(["sessions", "delete", "linked", "--yes"])
+            .assert()
+            .failure();
+        assert!(dir.exists());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(std::fs::read(target).unwrap(), bytes);
+    }
+}

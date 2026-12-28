@@ -10,7 +10,8 @@
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,7 +36,8 @@ use dx_core::tool::{ToolCall, ToolResult};
 use dx_core::usage::Decimal;
 use serde::{Deserialize, Serialize};
 
-use crate::state::{StatePaths, ensure_private_dir, ensure_private_file, open_private_append};
+use crate::private_state;
+use crate::state::{StatePaths, ensure_private_dir, open_private_append};
 use crate::usage::UsageLedger;
 
 pub(crate) mod journal_read;
@@ -587,6 +589,21 @@ pub enum SessionError {
     Failed(String),
 }
 
+impl SessionError {
+    pub(crate) fn open_storage(path: &Path, error: std::io::Error) -> Self {
+        if error.raw_os_error() == Some(nix::libc::ELOOP)
+            || matches!(
+                error.kind(),
+                ErrorKind::InvalidData | ErrorKind::IsADirectory
+            )
+        {
+            Self::Unsafe(format!("{} is not a regular file", path.display()))
+        } else {
+            Self::Io(error)
+        }
+    }
+}
+
 impl From<SessionError> for JournalError {
     fn from(error: SessionError) -> Self {
         JournalError::new(error.to_string())
@@ -1004,7 +1021,6 @@ pub struct JournalCandidate {
     file: File,
     _lock: nix::fcntl::Flock<File>,
     repair: load::TrailingRepair,
-    journal_path: PathBuf,
     loaded: LoadedSession,
 }
 
@@ -1031,7 +1047,8 @@ impl JournalCandidate {
 
     fn accept_blocking(mut self) -> Result<(SessionJournal, LoadedSession), SessionError> {
         load::apply_trailing_repair(&mut self.file, self.repair)?;
-        ensure_private_file(&self.journal_path)?;
+        self.file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
 
         let Self {
             paths,
@@ -1040,7 +1057,6 @@ impl JournalCandidate {
             file,
             _lock,
             repair: _,
-            journal_path: _,
             loaded,
         } = self;
         let journal = SessionJournal {
@@ -1198,32 +1214,18 @@ impl SessionJournal {
         project_root: &Path,
         ledger: Arc<UsageLedger>,
     ) -> Result<JournalCandidate, SessionError> {
-        let dir = paths.session_dir(id.as_str());
-        let metadata = std::fs::symlink_metadata(&dir).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                SessionError::NotFound(id.0.clone())
-            } else {
-                SessionError::Io(error)
-            }
-        })?;
-
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(SessionError::InvalidId(id.0.clone()));
-        }
-
+        checked_session_dir(paths, id)?;
         let lock = lock_writer(paths, id.as_str())?;
         let path = paths.journal_path(id.as_str());
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    SessionError::Empty
-                } else {
-                    error.into()
-                }
-            })?;
+        let mut file =
+            private_state::open_regular(&path, OpenOptions::new().read(true).append(true))
+                .map_err(|error| {
+                    if error.kind() == ErrorKind::NotFound {
+                        SessionError::Empty
+                    } else {
+                        SessionError::open_storage(&path, error)
+                    }
+                })?;
 
         let (loaded, repair) = load::inspect_trailing(&mut file, &path, project_root)?;
         check_session_id(&loaded, id)?;
@@ -1235,7 +1237,6 @@ impl SessionJournal {
             file,
             _lock: lock,
             repair,
-            journal_path: path,
             loaded,
         })
     }
@@ -1823,8 +1824,14 @@ impl SessionJournal {
 }
 
 fn lock_writer(paths: &StatePaths, id: &str) -> Result<nix::fcntl::Flock<File>, SessionError> {
-    crate::private_state::try_lock_exclusive(&paths.session_dir(id).join("lock"))
-        .map_err(|error| SessionError::InUse(format!("{id}: {error}")))
+    let path = paths.session_dir(id).join("lock");
+    private_state::try_lock_exclusive(&path).map_err(|error| {
+        if error.kind() == ErrorKind::WouldBlock {
+            SessionError::InUse(format!("{id}: {error}"))
+        } else {
+            SessionError::open_storage(&path, error)
+        }
+    })
 }
 
 /// Claim the session directory and open its journal under the writer lock.
@@ -1997,21 +2004,8 @@ pub(crate) fn checked_journal_path(
 /// Open a journal read-only without following a final symlink and confirm it
 /// is still a regular file after opening.
 pub(crate) fn open_regular_nofollow(path: &Path) -> Result<File, SessionError> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
-        .open(path)?;
-
-    if !file.metadata()?.is_file() {
-        return Err(SessionError::Unsafe(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
-    }
-
-    Ok(file)
+    private_state::open_regular(path, OpenOptions::new().read(true))
+        .map_err(|error| SessionError::open_storage(path, error))
 }
 
 /// Read a session without taking the writer lock, for listing and ledger
@@ -2987,6 +2981,57 @@ mod tests {
             std::fs::metadata(&path).unwrap().len(),
             super::MAX_JOURNAL_BYTES + 1,
             "a refused journal must not be modified"
+        );
+    }
+
+    #[test]
+    fn a_fifo_replacing_a_checked_journal_is_refused_without_waiting() {
+        let (_dir, _, state, _) = fixture();
+        let id = super::new_session_id();
+        std::fs::create_dir_all(state.session_dir(id.as_str())).unwrap();
+        std::fs::write(state.journal_path(id.as_str()), b"").unwrap();
+        let path = super::checked_journal_path(&state, &id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(super::open_regular_nofollow(&path)).unwrap());
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(matches!(result, Err(SessionError::Unsafe(_))));
+    }
+
+    #[tokio::test]
+    async fn accepting_a_candidate_does_not_chmod_a_replacement_symlink_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (dir, project, state, ledger) = fixture();
+        let journal = SessionJournal::create(
+            &state,
+            &project,
+            None,
+            Mode::Coding,
+            ReasoningEffort::Default,
+            Arc::clone(&ledger),
+        )
+        .await
+        .unwrap();
+        let id = journal.id().clone();
+        drop(journal);
+        let candidate = SessionJournal::open_candidate(&state, &id, &project, ledger)
+            .await
+            .unwrap();
+
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"unrelated").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = state.journal_path(id.as_str());
+        std::fs::remove_file(&path).unwrap();
+        symlink(&target, path).unwrap();
+
+        candidate.accept().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o644
         );
     }
 

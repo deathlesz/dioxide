@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use nix::fcntl::{Flock, FlockArg};
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use tempfile::NamedTempFile;
 
 use crate::state::ensure_private_dir;
@@ -21,15 +21,33 @@ pub fn try_lock_exclusive(lock_path: &Path) -> io::Result<Flock<File>> {
     lock(lock_path, FlockArg::LockExclusiveNonblock)
 }
 
+/// A FIFO can replace a checked path before open; never wait for its peer.
+pub fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    let file = options
+        .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+        .open(path)?;
+
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+
+    Ok(file)
+}
+
 fn lock(lock_path: &Path, mode: FlockArg) -> io::Result<Flock<File>> {
     private_parent(lock_path)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path)?;
+    let file = open_regular(
+        lock_path,
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600),
+    )?;
     file.set_permissions(Permissions::from_mode(0o600))?;
 
     Flock::lock(file, mode).map_err(|(_, error)| error.into())

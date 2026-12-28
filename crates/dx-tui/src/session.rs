@@ -1961,6 +1961,7 @@ mod tests {
     }
 
     enum Case {
+        UnsafeResume,
         Clipboard { resume: bool },
         Admission { saturated: bool, skill: bool },
     }
@@ -2047,6 +2048,41 @@ mod tests {
         ));
         let first = next_session(&mut bridge).await;
         match case {
+            Case::UnsafeResume => {
+                use std::os::unix::fs::{PermissionsExt, symlink};
+
+                for leaf in ["journal.jsonl", "lock"] {
+                    let path = paths.session_dir(target.as_str()).join(leaf);
+                    let victim = temp.path().join(leaf);
+                    std::fs::rename(&path, &victim).unwrap();
+                    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    let before = std::fs::read(&victim).unwrap();
+                    symlink(&victim, &path).unwrap();
+                    bridge
+                        .command_tx
+                        .send(TuiCommand::ResumeSession(target.to_string()))
+                        .unwrap();
+                    loop {
+                        match bridge.event_rx.recv().await.unwrap() {
+                            UiEvent::Agent(AgentEvent::Error { message }) => {
+                                assert!(message.contains("unsafe session storage"), "{message}");
+                                break;
+                            }
+                            UiEvent::Control(UiControl::SessionChanged { .. }) => {
+                                panic!("switched through symlinked {leaf}")
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert_eq!(std::fs::read(&victim).unwrap(), before);
+                    assert_eq!(
+                        std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                        0o644
+                    );
+                    std::fs::rename(victim, path).unwrap();
+                }
+            }
             Case::Clipboard { resume } => {
                 bridge.command_tx.send(TuiCommand::PasteClipboard).unwrap();
                 source.entered.acquire().await.unwrap().forget();
@@ -2954,6 +2990,13 @@ mod tests {
             .expect("adapter task joined");
         result.expect("adapter shutdown succeeds");
         handle.shutdown().await.expect("handle shutdown");
+    }
+
+    #[tokio::test]
+    async fn session_switch_refuses_symlinked_journal_and_lock() {
+        tokio::time::timeout(Duration::from_secs(30), adapter_case(Case::UnsafeResume))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
