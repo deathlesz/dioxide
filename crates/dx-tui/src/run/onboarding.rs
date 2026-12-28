@@ -195,7 +195,7 @@ mod tests {
                 "{label}: onboarding closed before sign-in finished"
             );
 
-            match route_id {
+            let generation = match route_id {
                 route::CHATGPT => {
                     let generation = match received.try_recv() {
                         Ok(TuiCommand::ChatGptLogin { generation }) => generation,
@@ -204,7 +204,7 @@ mod tests {
                     let modal = state.login.modal.as_ref().expect("ChatGPT form");
                     assert_eq!(modal.attempt_generation, generation);
                     assert!(modal.api_key_provider.is_none());
-                    state.complete_login();
+                    generation
                 }
                 route::OPENROUTER | route::OPENCODE_GO => {
                     assert!(
@@ -220,9 +220,14 @@ mod tests {
                     );
                     press(&mut state, &commands, KeyCode::Enter);
                     match received.try_recv() {
-                        Ok(TuiCommand::SaveApiKey { provider, key }) => {
+                        Ok(TuiCommand::SaveApiKey {
+                            provider,
+                            key,
+                            generation,
+                        }) => {
                             assert_eq!(provider, route_id);
                             assert_eq!(key.expose(), "sk-test-secret");
+                            generation
                         }
                         other => panic!("{label}: expected SaveApiKey, got {other:?}"),
                     }
@@ -253,23 +258,38 @@ mod tests {
                     type_text(&mut state, &commands, "litellm-secret");
                     press(&mut state, &commands, KeyCode::Enter);
                     match received.try_recv() {
-                        Ok(TuiCommand::SaveLitellm { url, key }) => {
+                        Ok(TuiCommand::SaveLitellm {
+                            url,
+                            key,
+                            generation,
+                        }) => {
                             assert_eq!(url.as_deref(), Some("http://gateway.example:4000/v1"));
                             assert_eq!(key.expose(), "litellm-secret");
+                            generation
                         }
                         other => panic!("LiteLLM: expected SaveLitellm, got {other:?}"),
                     }
                 }
                 other => panic!("unexpected provider {other}"),
-            }
+            };
 
             assert_eq!(
                 state.onboarding.as_ref().map(|onboarding| onboarding.step),
                 Some(OnboardingStep::Provider),
                 "{label}: unchanged auth still advances onboarding"
             );
+            if route_id == route::CHATGPT {
+                state.apply_chatgpt_login(crate::bridge::ChatGptLoginSnapshot {
+                    attempt: crate::bridge::ChatGptLoginAttempt {
+                        epoch: state.session_epoch(),
+                        generation,
+                    },
+                    update: crate::bridge::ChatGptLoginUpdate::Result { saved: true },
+                });
+            } else {
+                state.apply_event(UiControl::CredentialSaved { generation });
+            }
             state.set_auth(auth_for(route_id));
-            state.onboarding_authenticated();
             assert_eq!(
                 state.onboarding.as_ref().map(|onboarding| onboarding.step),
                 Some(OnboardingStep::Models),
@@ -339,7 +359,7 @@ mod tests {
 
         state.begin_onboarding();
         state.set_auth(auth_for(route::OPENROUTER));
-        state.onboarding_authenticated();
+        state.onboarding_continue();
         state.apply_catalog(CatalogSnapshot::Loaded {
             models: vec![ModelRow {
                 id: "vendor/test-model".to_owned(),
@@ -451,6 +471,26 @@ mod tests {
             "provider sign-in was no longer reachable after an authenticated reopen"
         );
         assert!(received.try_recv().is_err());
+
+        type_text(&mut choice, &commands, "replacement");
+        press(&mut choice, &commands, KeyCode::Enter);
+        let TuiCommand::SaveApiKey { generation, .. } = received.try_recv().unwrap() else {
+            panic!("expected replacement key save");
+        };
+        assert!(!choice.set_auth(auth_for(route::OPENROUTER)));
+        choice.apply_event(UiControl::CredentialSaved {
+            generation: generation + 1,
+        });
+        assert_eq!(
+            choice.onboarding.as_ref().unwrap().step,
+            OnboardingStep::Provider
+        );
+        choice.apply_event(UiControl::CredentialSaved { generation });
+        assert_eq!(
+            choice.onboarding.as_ref().unwrap().step,
+            OnboardingStep::Models
+        );
+        assert!(choice.login.modal.is_none());
     }
 
     fn draw_screen(state: &mut crate::state::AppState, width: u16, height: u16) -> String {
@@ -497,7 +537,7 @@ mod tests {
             "an authenticated reopen should keep the provider step"
         );
 
-        assert!(!state.apply_auth_snapshot(auth_for(route::OPENROUTER)));
+        assert!(!state.set_auth(auth_for(route::OPENROUTER)));
         assert_eq!(
             state.onboarding.as_ref().map(|onboarding| onboarding.step),
             Some(OnboardingStep::Provider),
@@ -506,11 +546,11 @@ mod tests {
 
         let mut connected = auth_for(route::OPENROUTER);
         connected.chatgpt = crate::bridge::AuthKind::Stored;
-        assert!(state.apply_auth_snapshot(connected));
+        assert!(state.set_auth(connected));
         assert_eq!(
             state.onboarding.as_ref().map(|onboarding| onboarding.step),
-            Some(OnboardingStep::Models),
-            "a new credential did not advance onboarding"
+            Some(OnboardingStep::Provider),
+            "an unrelated credential advanced onboarding"
         );
     }
 
@@ -588,7 +628,7 @@ mod tests {
             let mut failed = crate::run::test_support::state();
             failed.begin_onboarding();
             failed.set_auth(auth_for(route::OPENROUTER));
-            failed.onboarding_authenticated();
+            failed.onboarding_continue();
             failed.apply_catalog(CatalogSnapshot::Failed {
                 message: "provider offline while reading a long model catalog ".repeat(12),
             });
@@ -656,7 +696,7 @@ mod tests {
         let mut failed = state();
         failed.begin_onboarding();
         failed.set_auth(auth_for(route::OPENROUTER));
-        failed.onboarding_authenticated();
+        failed.onboarding_continue();
         failed.apply_catalog(CatalogSnapshot::Failed {
             message: "offline".to_owned(),
         });

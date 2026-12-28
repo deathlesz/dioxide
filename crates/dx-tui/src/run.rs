@@ -556,7 +556,7 @@ async fn run_interface<S: Screen>(
             () = watch_changed(&mut bridge.auth_rx) => {
                 let snapshot = bridge.auth_rx.borrow_and_update().clone();
 
-                state.apply_auth_snapshot(snapshot);
+                state.set_auth(snapshot);
                 dirty = true;
             }
             () = watch_changed(&mut bridge.limits_rx) => {
@@ -2159,7 +2159,7 @@ mod tests {
                 generation_a,
                 ChatGptLoginUpdate::Link(dx_core::Secret::new(url_a)),
             ),
-            login_update(generation_a, ChatGptLoginUpdate::Result),
+            login_update(generation_a, ChatGptLoginUpdate::Result { saved: true }),
         ];
         for update in stale_updates {
             run.endpoints.chatgpt_login_tx.send(Some(update)).unwrap();

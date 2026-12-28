@@ -235,8 +235,12 @@ pub(super) fn handle_login_key(
     if api_key_provider {
         match key.code {
             KeyCode::Enter => {
-                if let Some((provider, key)) = state.take_api_key_login() {
-                    match commands.send(TuiCommand::SaveApiKey { provider, key }) {
+                if let Some((generation, provider, key)) = state.take_api_key_login() {
+                    match commands.send(TuiCommand::SaveApiKey {
+                        generation,
+                        provider,
+                        key,
+                    }) {
                         Ok(()) => state.complete_login(),
                         Err(error) => restore_login_secret(state, error.into_inner()),
                     }
@@ -372,8 +376,12 @@ fn handle_litellm_login_key(
         }
         crate::state::LitellmLoginStage::Key => {
             if key.code == KeyCode::Enter {
-                if let Some((url, key)) = state.take_litellm_login() {
-                    match commands.send(TuiCommand::SaveLitellm { url, key }) {
+                if let Some((generation, url, key)) = state.take_litellm_login() {
+                    match commands.send(TuiCommand::SaveLitellm {
+                        generation,
+                        url,
+                        key,
+                    }) {
                         Ok(()) => state.complete_login(),
                         Err(error) => restore_login_secret(state, error.into_inner()),
                     }
@@ -1195,7 +1203,7 @@ mod tests {
         assert!(!format!("{command:?}").contains(secret));
         assert!(matches!(
             command,
-            TuiCommand::SaveLitellm { url: Some(url), key }
+            TuiCommand::SaveLitellm { url: Some(url), key, .. }
                 if url == "http://gateway.example:4000/proxy/v1" && key.expose() == secret
         ));
         assert!(state.login.modal.is_none());
@@ -1243,7 +1251,7 @@ mod tests {
         press(&mut state, &commands, KeyCode::Enter);
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::SaveLitellm { url: None, key }) if key.expose() == "sk-key"
+            Ok(TuiCommand::SaveLitellm { url: None, key, .. }) if key.expose() == "sk-key"
         ));
 
         // Esc cancels from either step without saving.
@@ -1290,7 +1298,7 @@ mod tests {
             let command = received.try_recv().unwrap();
             assert!(!format!("{command:?}").contains(secret));
             assert!(
-                matches!(command, TuiCommand::SaveApiKey { provider: route, key }
+                matches!(command, TuiCommand::SaveApiKey { provider: route, key, .. }
             if route == provider && key.expose() == secret)
             );
             assert!(state.login.modal.is_none());
@@ -1801,7 +1809,7 @@ mod tests {
         );
         assert!(sent.iter().any(|c| matches!(
             c,
-            TuiCommand::SaveApiKey { provider, key }
+            TuiCommand::SaveApiKey { provider, key, .. }
                 if *provider == "openrouter" && key.expose() == secret
         )));
         assert!(!format!("{sent:?}").contains(secret));
@@ -1839,7 +1847,7 @@ mod tests {
         );
         assert!(sent.iter().any(|c| matches!(
             c,
-            TuiCommand::SaveLitellm { url, key } if url.is_none() && key.expose() == secret
+            TuiCommand::SaveLitellm { url, key, .. } if url.is_none() && key.expose() == secret
         )));
         assert!(!format!("{sent:?}").contains(secret));
         assert!(state.login.modal.is_none());
@@ -2041,7 +2049,7 @@ mod tests {
                 epoch: 1,
                 generation: first_generation,
             },
-            update: ChatGptLoginUpdate::Result,
+            update: ChatGptLoginUpdate::Result { saved: true },
         });
         assert!(!stale_result.changed);
         assert!(state.login.modal.is_some());
@@ -2116,7 +2124,7 @@ mod tests {
         assert!(!format!("{command:?}").contains("sk-litellm-secret"));
         assert!(matches!(
             command,
-            TuiCommand::SaveLitellm { url, key }
+            TuiCommand::SaveLitellm { url, key, .. }
                 if url.as_deref() == Some("http://gateway.example:4000/proxy/v1")
                     && key.expose() == "sk-litellm-secret"
         ));
@@ -2181,7 +2189,7 @@ mod tests {
         let command = received.try_recv().expect("api key submits");
         assert!(matches!(
             command,
-            TuiCommand::SaveApiKey { provider: "openrouter", key }
+            TuiCommand::SaveApiKey { provider: "openrouter", key, .. }
                 if key.expose() == "sk-or-secret"
         ));
         assert!(state.login.modal.is_none());

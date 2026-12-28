@@ -376,6 +376,12 @@ impl SessionHandle {
     }
 
     pub async fn set_model(&self, pin: ModelPin) -> Result<(), SessionError> {
+        self.set_model_with_persistence(pin).await.map(|_| ())
+    }
+
+    /// Returns true only if the selection was persisted as the default.
+    /// A deferred selection or a disabled or failed write returns false.
+    pub async fn set_model_with_persistence(&self, pin: ModelPin) -> Result<bool, SessionError> {
         self.request(|reply| ActorCommand::SetModel { pin, reply })
             .await
     }

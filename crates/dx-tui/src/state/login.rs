@@ -30,7 +30,7 @@ pub enum LoginOrigin {
 #[derive(Clone, PartialEq, Eq)]
 pub struct LoginModal {
     pub origin: LoginOrigin,
-    /// Monotonic identity of a ChatGPT attempt; `0` for synchronous forms.
+    /// Monotonic identity of this sign-in attempt.
     pub attempt_generation: u64,
     pub buffer: dx_core::Secret,
     pub authorization_url: Option<dx_core::Secret>,
@@ -171,22 +171,6 @@ impl AppState {
         changed
     }
 
-    /// Apply a runtime auth publication and advance onboarding only when the
-    /// credential snapshot actually changed.
-    ///
-    /// Catalog settlement republishes the same snapshot; treating that as new
-    /// credentials would advance a reopened onboarding over the provider step
-    /// without the user choosing anything.
-    pub fn apply_auth_snapshot(&mut self, auth: AuthSnapshot) -> bool {
-        let changed = self.set_auth(auth);
-
-        if changed {
-            self.onboarding_authenticated();
-        }
-
-        changed
-    }
-
     /// Open the provider picker, as bare `/login` does.
     pub fn open_login_picker(&mut self) {
         self.login.picker = Some(ProviderPicker::default());
@@ -211,14 +195,13 @@ impl AppState {
             origin,
             ..Default::default()
         };
-        let generation = if provider == dx_core::route::CHATGPT {
-            self.login.next_attempt_generation =
-                self.login.next_attempt_generation.wrapping_add(1).max(1);
-            modal.attempt_generation = self.login.next_attempt_generation;
-            Some(modal.attempt_generation)
-        } else {
-            None
-        };
+        self.login.next_attempt_generation =
+            self.login.next_attempt_generation.wrapping_add(1).max(1);
+        modal.attempt_generation = self.login.next_attempt_generation;
+        if let Some(setup) = self.onboarding.as_mut() {
+            setup.login_generation = Some(modal.attempt_generation);
+        }
+        let generation = (provider == dx_core::route::CHATGPT).then_some(modal.attempt_generation);
         if provider == dx_core::route::LITELLM {
             modal.api_key_provider = Some(provider);
             modal.litellm_stage = Some(LitellmLoginStage::Url);
@@ -263,7 +246,7 @@ impl AppState {
     }
 
     /// Take a validated API-key submission without closing the form.
-    pub fn take_api_key_login(&mut self) -> Option<(&'static str, dx_core::Secret)> {
+    pub fn take_api_key_login(&mut self) -> Option<(u64, &'static str, dx_core::Secret)> {
         let modal = self.login.modal.as_ref()?;
         if modal.litellm_stage.is_some() || modal.api_key_provider.is_none() {
             return None;
@@ -275,11 +258,11 @@ impl AppState {
         let modal = self.login.modal.as_mut()?;
         let key = std::mem::take(&mut modal.buffer);
 
-        Some((provider, key))
+        Some((modal.attempt_generation, provider, key))
     }
 
     /// Take a validated LiteLLM key submission without closing the form.
-    pub fn take_litellm_login(&mut self) -> Option<(Option<String>, dx_core::Secret)> {
+    pub fn take_litellm_login(&mut self) -> Option<(u64, Option<String>, dx_core::Secret)> {
         let modal = self.login.modal.as_ref()?;
         if modal.litellm_stage != Some(LitellmLoginStage::Key) {
             return None;
@@ -291,7 +274,7 @@ impl AppState {
         let key = std::mem::take(&mut modal.buffer);
         let url = modal.litellm_url.clone();
 
-        Some((url, key))
+        Some((modal.attempt_generation, url, key))
     }
 
     /// Take a ChatGPT callback submission without closing the waiting form.
@@ -370,8 +353,11 @@ impl AppState {
                     open_browser: None,
                 }
             }
-            ChatGptLoginUpdate::Result => {
+            ChatGptLoginUpdate::Result { saved } => {
                 self.complete_login();
+                if saved {
+                    self.onboarding_authenticated(snapshot.attempt.generation);
+                }
 
                 LoginApply {
                     changed: true,
@@ -384,6 +370,9 @@ impl AppState {
     /// Session change drops local sign-in state; the next attempt gets a new
     /// generation so no old publication can match it.
     pub(crate) fn reset_login_session(&mut self) {
+        if let Some(setup) = self.onboarding.as_mut() {
+            setup.login_generation = None;
+        }
         if let Some(mut modal) = self.login.modal.take() {
             modal.discard_secrets();
         }

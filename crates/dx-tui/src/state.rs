@@ -1390,6 +1390,7 @@ impl AppState {
                     integration_branch,
                 );
             }
+            UiControl::CredentialSaved { generation } => self.onboarding_authenticated(generation),
             UiControl::OnboardingModelSelected { selected, message } => {
                 self.apply_onboarding_model_result(selected, message);
             }

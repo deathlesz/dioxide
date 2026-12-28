@@ -127,7 +127,7 @@ pub(super) enum ActorCommand {
     },
     SetModel {
         pin: ModelPin,
-        reply: oneshot::Sender<Result<(), SessionError>>,
+        reply: oneshot::Sender<Result<bool, SessionError>>,
     },
     Dequeue {
         reply: oneshot::Sender<Result<(), SessionError>>,
@@ -3481,7 +3481,9 @@ impl ActorState {
         key: Secret,
     ) -> Result<(), SessionError> {
         let Some(route) = Route::from_id(provider).filter(|route| route.stores_api_key()) else {
-            return Ok(());
+            return Err(SessionError::InvalidInput(
+                "unsupported API-key provider".into(),
+            ));
         };
         if route == Route::Litellm {
             return self.save_litellm_command(None, key).await;
@@ -3700,7 +3702,7 @@ impl ActorState {
             Err(error) => {
                 if self.login_attempt == Some(attempt) {
                     self.login_attempt = None;
-                    self.publish_login(attempt, ChatGptLoginUpdate::Result);
+                    self.publish_login(attempt, ChatGptLoginUpdate::Result { saved: false });
                 }
 
                 return Err(SessionError::InvalidInput(error.to_string()));
@@ -3749,7 +3751,12 @@ impl ActorState {
         self.login_paste = None;
         self.login_cancel = None;
         self.login_result = None;
-        self.publish_login(attempt, ChatGptLoginUpdate::Result);
+        self.publish_login(
+            attempt,
+            ChatGptLoginUpdate::Result {
+                saved: outcome.is_ok(),
+            },
+        );
 
         if self.pending_publications.has_space(4) {
             self.finish_login(attempt, outcome).await;
@@ -6212,7 +6219,7 @@ impl ActorState {
         Ok(())
     }
 
-    async fn set_model(&mut self, pin: ModelPin) -> Result<(), SessionError> {
+    async fn set_model(&mut self, pin: ModelPin) -> Result<bool, SessionError> {
         let selection = self
             .session
             .preview_model_pin(&pin)
@@ -6236,7 +6243,7 @@ impl ActorState {
         }
 
         let warning = self.session.install_model_selection(selection);
-        self.remember_selected_model(&pin).await;
+        let remembered = self.remember_selected_model(&pin).await;
 
         if let Some(message) = warning {
             self.enqueue_warning(message);
@@ -6251,7 +6258,7 @@ impl ActorState {
         });
         self.publish_watches_now();
 
-        Ok(())
+        Ok(remembered)
     }
 
     /// Persist the applied selection as the TUI's remembered model, reporting
@@ -6260,9 +6267,9 @@ impl ActorState {
     /// The write is awaited so selections are ordered and a fast shutdown
     /// cannot drop the last one. A failure reaches the user the same way a
     /// startup resume's failure does, instead of only the log file.
-    async fn remember_selected_model(&mut self, pin: &ModelPin) {
+    async fn remember_selected_model(&mut self, pin: &ModelPin) -> bool {
         if !self.remember_model {
-            return;
+            return false;
         }
 
         let paths = self.paths.clone();
@@ -6273,7 +6280,10 @@ impl ActorState {
             if self.pending_publications.has_space(1) {
                 self.enqueue_warning(message);
             }
+            return false;
         }
+
+        true
     }
 
     async fn resume_session(&mut self, id: SessionId) -> Result<(), SessionError> {
@@ -6941,7 +6951,7 @@ impl ActorState {
         if let Some(pin) = self.boundary.model.take() {
             self.warming.reset().await;
             match self.set_model(pin).await {
-                Ok(()) => self
+                Ok(_) => self
                     .limits
                     .invalidate(MODEL_CHANGED_REASON, self.session.selected_route()),
                 Err(error) if self.pending_publications.has_space(1) => {
@@ -8264,6 +8274,8 @@ impl ActiveTurns<'_> {
                         "model `{label}` will be applied at the next turn boundary"
                     ));
                     self.boundary.model = Some(pin);
+
+                    false
                 });
                 reply(response, result);
             }
@@ -8664,8 +8676,13 @@ impl ActiveTurns<'_> {
             }
             | ActorCommand::SaveLitellm {
                 reply: response, ..
-            }
-            | ActorCommand::ChatGptLogin {
+            } => reply(
+                response,
+                Err(SessionError::Busy(
+                    "finish the current turn before logging in/out".to_owned(),
+                )),
+            ),
+            ActorCommand::ChatGptLogin {
                 reply: response, ..
             }
             | ActorCommand::Logout {

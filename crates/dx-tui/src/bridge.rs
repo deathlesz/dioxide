@@ -50,6 +50,7 @@ pub enum TuiCommand {
     /// into the composer.
     Dequeue,
     SaveApiKey {
+        generation: u64,
         provider: &'static str,
         key: Secret,
     },
@@ -57,6 +58,7 @@ pub enum TuiCommand {
     ///
     /// A `None` URL keeps the gateway URL already saved.
     SaveLitellm {
+        generation: u64,
         url: Option<String>,
         key: Secret,
     },
@@ -758,9 +760,13 @@ pub enum UiControl {
         scope: dx_core::metrics::UsageScope,
         result: Result<Box<dx_core::metrics::UsageSnapshotV1>, String>,
     },
+    /// The runtime saved the credentials submitted by this login attempt.
+    CredentialSaved {
+        generation: u64,
+    },
     /// The outcome of applying the model chosen in guided setup.
     ///
-    /// `selected` reports whether the runtime accepted the default; `message`
+    /// `selected` reports whether the runtime persisted the default; `message`
     /// carries a failure reason, or a persistence warning when the selection
     /// succeeded but completion could not be saved.
     OnboardingModelSelected {

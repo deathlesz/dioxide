@@ -71,6 +71,7 @@ pub enum OnboardingChoice {
 #[derive(Debug, Clone)]
 pub struct Onboarding {
     pub step: OnboardingStep,
+    pub(super) login_generation: Option<u64>,
     /// Highlighted row in the provider step.
     pub selected: usize,
     /// Whether an existing credential enables the continue row.
@@ -90,6 +91,7 @@ impl Onboarding {
     pub fn new(authenticated: bool) -> Self {
         Self {
             step: OnboardingStep::Provider,
+            login_generation: None,
             selected: 0,
             offer_continue: authenticated,
         }
@@ -162,18 +164,13 @@ impl AppState {
         self.set_status("set up dx".to_owned());
     }
 
-    /// Advance from provider sign-in to model discovery once credentials exist.
-    pub fn onboarding_authenticated(&mut self) {
-        let waiting_for_auth = self
-            .onboarding
-            .as_ref()
-            .is_some_and(|onboarding| onboarding.step == OnboardingStep::Provider);
-
-        if !waiting_for_auth || !self.login.auth.any_connected() {
-            return;
+    /// The save can precede its auth watch update, or leave it unchanged.
+    pub(crate) fn onboarding_authenticated(&mut self, generation: u64) {
+        if self.onboarding.as_ref().is_some_and(|setup| {
+            setup.step == OnboardingStep::Provider && setup.login_generation == Some(generation)
+        }) {
+            self.enter_onboarding_models();
         }
-
-        self.enter_onboarding_models();
     }
 
     /// Continue from an authenticated reopen directly to model discovery.

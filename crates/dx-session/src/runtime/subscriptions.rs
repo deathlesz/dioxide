@@ -318,8 +318,8 @@ pub enum ChatGptLoginUpdate {
     Link(dx_core::Secret),
     /// The attempt was cancelled before it could complete.
     Cancelled,
-    /// The attempt completed, whether it succeeded or reported a real error.
-    Result,
+    /// The attempt completed; only a successful credential save advances setup.
+    Result { saved: bool },
 }
 
 /// A ChatGPT login publication carrying its session epoch and attempt.

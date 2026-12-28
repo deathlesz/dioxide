@@ -1146,6 +1146,7 @@ fn swarm_control(view: &SwarmView) -> UiControl {
 
 enum CommandOutcome {
     None,
+    CredentialSaved(u64),
     Compaction(Result<(), dx_session::runtime::SessionError>),
     Warning(String),
     Rejected {
@@ -1245,12 +1246,16 @@ fn dispatch(
             TuiCommand::Steer(text) => outcome_unit(handle.steer(text).await),
             TuiCommand::Queue(text) => outcome_unit(handle.queue(text).await),
             TuiCommand::Dequeue => outcome_unit(handle.dequeue().await),
-            TuiCommand::SaveApiKey { provider, key } => {
-                outcome_unit(handle.save_api_key(provider, key).await)
-            }
-            TuiCommand::SaveLitellm { url, key } => {
-                outcome_unit(handle.save_litellm(url, key).await)
-            }
+            TuiCommand::SaveApiKey {
+                generation,
+                provider,
+                key,
+            } => credential_outcome(generation, handle.save_api_key(provider, key).await),
+            TuiCommand::SaveLitellm {
+                generation,
+                url,
+                key,
+            } => credential_outcome(generation, handle.save_litellm(url, key).await),
             TuiCommand::ChatGptLogin { generation } => {
                 outcome_unit(handle.chatgpt_login(generation).await)
             }
@@ -1276,8 +1281,12 @@ fn dispatch(
             }
             TuiCommand::FinishOnboardingModel(row) => {
                 match ModelPin::saved(row.provider.as_deref(), Some(&row.id)) {
-                    Ok(pin) => match handle.set_model(pin).await {
-                        Ok(()) => {
+                    Ok(pin) => match handle.set_model_with_persistence(pin).await {
+                        Ok(false) => CommandOutcome::OnboardingModelSelected {
+                            selected: false,
+                            message: Some("default model was not saved".to_owned()),
+                        },
+                        Ok(true) => {
                             let warning = handle
                                 .record_onboarding(
                                     dx_session::onboarding::OnboardingStatus::Completed,
@@ -1515,6 +1524,16 @@ fn outcome_admission(
     }
 }
 
+fn credential_outcome(
+    generation: u64,
+    result: Result<(), dx_session::runtime::SessionError>,
+) -> CommandOutcome {
+    match result {
+        Ok(()) => CommandOutcome::CredentialSaved(generation),
+        Err(error) => CommandOutcome::Warning(session_error_message(&error)),
+    }
+}
+
 fn outcome_unit(result: Result<(), dx_session::runtime::SessionError>) -> CommandOutcome {
     match result {
         Ok(()) => CommandOutcome::None,
@@ -1568,6 +1587,14 @@ async fn apply_outcome(outcome: CommandOutcome, context: OutcomeContext<'_>) {
 
     match outcome {
         CommandOutcome::None => {}
+        CommandOutcome::CredentialSaved(generation) => {
+            send_display_event(
+                event_tx,
+                control,
+                UiControl::CredentialSaved { generation }.into(),
+            )
+            .await;
+        }
         CommandOutcome::OnboardingModelSelected { selected, message } => {
             send_display_event(
                 event_tx,
@@ -2376,6 +2403,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn onboarding_does_not_count_busy_commands_as_saves() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let mut harness = adapter_harness(
+            vec![test_text_reply("done").with_gate(Arc::clone(&gate))],
+            None,
+        )
+        .await;
+        wait_catalog_settled(&mut harness.bridge.catalog_rx).await;
+        let _ticket = harness
+            .handle
+            .submit(dx_session::runtime::Prompt::new("busy"))
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            harness._server.wait_for_requests(2),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            harness
+                .handle
+                .save_litellm(None, dx_core::Secret::new("replacement"))
+                .await,
+            Err(dx_session::runtime::SessionError::Busy(_))
+        ));
+        let pin = dx_session::ModelPin::parse("litellm:vendor/model-a").unwrap();
+        assert!(
+            !harness
+                .handle
+                .set_model_with_persistence(pin)
+                .await
+                .unwrap()
+        );
+        gate.notify_one();
+    }
+
+    #[tokio::test]
+    async fn onboarding_acknowledges_only_the_successful_credential_save() {
+        let mut harness = adapter_harness(vec![Reply::json(r#"{"data":[]}"#)], None).await;
+        for (generation, key) in [(1, ""), (2, "replacement")] {
+            harness
+                .bridge
+                .command_tx
+                .send(TuiCommand::SaveLitellm {
+                    generation,
+                    url: None,
+                    key: dx_core::Secret::new(key),
+                })
+                .unwrap();
+        }
+
+        let saved = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let UiEvent::Control(UiControl::CredentialSaved { generation }) =
+                    harness.bridge.event_rx.recv().await.unwrap()
+                {
+                    return generation;
+                }
+            }
+        })
+        .await
+        .expect("successful save acknowledged");
+        assert_eq!(saved, 2);
+    }
+
+    #[tokio::test]
     async fn finish_onboarding_model_records_completion_only_after_success() {
         let mut harness = adapter_harness(vec![], None).await;
         let file = harness.paths.root.join("onboarding.json");
@@ -2402,16 +2497,31 @@ mod tests {
             "a failed model selection recorded onboarding completion"
         );
 
+        let last_model = harness.paths.root.join("last_model.json");
+        std::fs::create_dir(&last_model).unwrap();
+        let model = crate::bridge::ModelRow {
+            id: "vendor/model-a".to_owned(),
+            name: None,
+            provider: Some("litellm".to_owned()),
+        };
         harness
             .bridge
             .command_tx
-            .send(TuiCommand::FinishOnboardingModel(crate::bridge::ModelRow {
-                id: "vendor/model-a".to_owned(),
-                name: None,
-                provider: Some("litellm".to_owned()),
-            }))
+            .send(TuiCommand::FinishOnboardingModel(model.clone()))
             .unwrap();
         let (selected, message) = wait_onboarding_outcome(&mut harness.bridge).await;
+        assert!(!selected, "an unpersisted default completed setup");
+        assert!(message.is_some());
+        assert!(!file.exists());
+
+        std::fs::remove_dir(&last_model).unwrap();
+        harness
+            .bridge
+            .command_tx
+            .send(TuiCommand::FinishOnboardingModel(model))
+            .unwrap();
+        let (selected, message) = wait_onboarding_outcome(&mut harness.bridge).await;
+        assert!(last_model.is_file());
         assert!(selected, "a valid selection failed: {message:?}");
         assert!(message.is_none(), "{message:?}");
         let document = std::fs::read_to_string(&file).expect("completion is recorded");
