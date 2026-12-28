@@ -414,6 +414,59 @@ fn config_set_adds_a_missing_section_and_unset_is_idempotent() {
 }
 
 #[test]
+fn config_diagnostics_keep_untrusted_controls_off_the_terminal() {
+    let fixture = ConfigFixture::new();
+    for key in ["agent.reasoning_effort", "swarm.budget_usd"] {
+        fixture.write_file(
+            &fixture.project_config(),
+            &format!(r#"{key} = "canary\u001b[2J\r\nforged""#),
+        );
+
+        for command in ["show", "validate"] {
+            let output = fixture.run(&["config", command]);
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            let error = stderr(&output);
+            let line = error.strip_suffix('\n').expect("final line ending");
+            assert!(!line.contains(char::is_control), "{line:?}");
+            assert!(line.contains(key) && line.contains("expected"));
+            assert!(!line.contains("canary"));
+        }
+    }
+}
+
+#[test]
+fn config_diagnostics_escape_paths_and_startup_warnings() {
+    let fixture = ConfigFixture::new();
+    let path = fixture.home.path().join("bad\x1b[2J\r\nfile.toml");
+    fixture.write_file(&path, "[broken");
+
+    for args in [
+        ["config", "show"],
+        ["config", "validate"],
+        ["skills", "list"],
+    ] {
+        let output = fixture
+            .command()
+            .args(args)
+            .arg("--config")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = stderr(&output);
+        assert!(error.contains(r"bad\x1B[2J\x0D\x0Afile.toml"), "{error:?}");
+        assert!(!error.strip_suffix('\n').unwrap().contains(char::is_control));
+    }
+
+    fixture.write_file(&fixture.project_config(), r#"["key\u001b[2J\r\nforged"]"#);
+    let output = fixture.run(&["skills", "list", "--json"]);
+    assert_success(&output);
+    assert!(stderr(&output).contains(r"key\x1B[2J\x0D\x0Aforged"));
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("valid JSON");
+}
+
+#[test]
 fn config_validate_accepts_valid_files_and_rejects_invalid_ones() {
     let fixture = ConfigFixture::new();
     fixture.write_file(

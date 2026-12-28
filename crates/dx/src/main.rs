@@ -45,7 +45,7 @@ fn main() -> std::process::ExitCode {
     let paths = match StatePaths::discover(&EnvSource::Process) {
         Ok(paths) => paths,
         Err(error) => {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
 
             return std::process::ExitCode::from(exit::FAILURE as u8);
         }
@@ -207,12 +207,12 @@ fn worker_status_label() -> String {
     use dx_session::CodemodePreflightError;
 
     match dx_session::codemode_worker_status() {
-        Ok(path) => format!("available ({})", worker_label_path(&path)),
+        Ok(path) => format!("available ({})", terminal_safe_path(&path)),
         Err(CodemodePreflightError::WorkerMissing { path }) => {
-            format!("missing ({})", worker_label_path(&path))
+            format!("missing ({})", terminal_safe_path(&path))
         }
         Err(CodemodePreflightError::WorkerInvalid { path, reason }) => {
-            format!("unusable ({}: {reason})", worker_label_path(&path))
+            format!("unusable ({}: {reason})", terminal_safe_path(&path))
         }
         Err(CodemodePreflightError::Launch { detail }) => {
             format!("unavailable ({detail})")
@@ -221,7 +221,11 @@ fn worker_status_label() -> String {
     }
 }
 
-fn worker_label_path(path: &std::path::Path) -> String {
+fn print_diagnostic(message: impl std::fmt::Display) {
+    eprintln!("dx: {}", terminal_safe_line(&message.to_string()));
+}
+
+fn terminal_safe_path(path: &std::path::Path) -> String {
     terminal_safe_line(&path.display().to_string())
 }
 
@@ -539,7 +543,7 @@ impl Startup {
         let config = ConfigPaths::discover(&root.path, cli.config.clone(), &EnvSource::Process);
 
         let snapshot = ProjectConfigSnapshot::load(&config.project).map_err(|error| {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
             exit::USAGE
         })?;
 
@@ -568,12 +572,12 @@ impl Startup {
             (&self.snapshot, project),
         )
         .map_err(|error| {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
             exit::USAGE
         })?;
 
         for warning in &settings.warnings {
-            eprintln!("dx: warning: {warning}");
+            eprintln!("dx: warning: {}", terminal_safe_line(warning));
         }
 
         tracing::debug!(target: "dx::config", sources = settings.config_sources.len(), "loaded configuration");
@@ -588,7 +592,7 @@ fn discover_root() -> Result<(PathBuf, root::RootInfo), i32> {
         exit::FAILURE
     })?;
     let root = root::discover(&launch_dir).map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
         exit::FAILURE
     })?;
 
@@ -619,14 +623,14 @@ fn startup_instructions(settings: &Settings) -> Result<instructions::Instruction
         &EnvSource::Process,
     )
     .map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
 
         exit::FAILURE
     })?;
 
     for warning in &snapshot.warnings {
         tracing::warn!(target: "dx::instructions", "instruction loading warning");
-        eprintln!("dx: warning: {warning}");
+        eprintln!("dx: warning: {}", terminal_safe_line(warning));
     }
 
     Ok(snapshot)
@@ -643,7 +647,9 @@ fn stored_trust(startup: &Startup, paths: &StatePaths) -> ProjectTrust {
         Ok(trust::TrustState::Trusted) => ProjectTrust::Trusted,
         Ok(_) => ProjectTrust::Restricted,
         Err(error) => {
-            eprintln!("dx: warning: {error}; project configuration is restricted");
+            print_diagnostic(format_args!(
+                "warning: {error}; project configuration is restricted"
+            ));
 
             ProjectTrust::Restricted
         }
@@ -669,7 +675,7 @@ fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources
 fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<AppliedAuth, i32> {
     let resolve = |provider, env| {
         auth::resolve(paths, provider, env).map_err(|error| {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
             exit::FAILURE
         })
     };
@@ -699,7 +705,7 @@ fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<Ap
         &settings.litellm_base_url_config,
     )
     .map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
         exit::FAILURE
     })?;
     let litellm_url_source = if litellm.url_from_env {
@@ -711,7 +717,7 @@ fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<Ap
     };
     let auth_path = auth::path(paths);
     let connected = auth::chatgpt_connected(&auth_path).map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
         exit::FAILURE
     })?;
     settings.chatgpt_auth_path = connected.then_some(auth_path);
@@ -836,7 +842,7 @@ async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     };
 
     for warning in handle.warnings() {
-        eprintln!("dx: warning: {warning}");
+        eprintln!("dx: warning: {}", terminal_safe_line(warning));
     }
 
     if !dx_session::sandbox_available() {
@@ -1553,7 +1559,9 @@ async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<
     let recorded = match trust::state(paths, &startup.root.path, hash) {
         Ok(state) => state,
         Err(error) => {
-            eprintln!("dx: warning: {error}; project configuration is restricted");
+            print_diagnostic(format_args!(
+                "warning: {error}; project configuration is restricted"
+            ));
 
             trust::TrustState::Absent
         }
@@ -1601,7 +1609,9 @@ async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<
             });
 
             if let Err(error) = saved {
-                eprintln!("dx: warning: cannot record the trust decision: {error}");
+                print_diagnostic(format_args!(
+                    "warning: cannot record the trust decision: {error}"
+                ));
             }
 
             startup.resolve(overrides, false, ProjectTrust::Trusted)
@@ -1636,12 +1646,12 @@ fn trust_request(
         format!(
             "Trust this project?\nThe configuration of {} has changed since you trusted it, and \
              it now wants to:",
-            startup.root.path.display()
+            terminal_safe_path(&startup.root.path)
         )
     } else {
         format!(
             "Trust this project?\n{} wants to:",
-            startup.root.path.display()
+            terminal_safe_path(&startup.root.path)
         )
     };
 

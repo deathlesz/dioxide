@@ -14,7 +14,7 @@ use dx_session::state::StatePaths;
 use dx_session::trust::{self, ProjectTrust, TrustState};
 
 use crate::cli::{Cli, ConfigArgs, ConfigCommand, ConfigSetArgs, ConfigUnsetArgs};
-use crate::exit;
+use crate::{exit, print_diagnostic, terminal_safe_path};
 
 pub use dx_session::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings, resolve,
@@ -129,7 +129,7 @@ fn inspect(cli: &Cli, paths: &StatePaths) -> Result<(Settings, ConfigReport, Str
     let (launch_dir, root) = crate::discover_root()?;
     let config = ConfigPaths::discover(&root.path, cli.config.clone(), &EnvSource::Process);
     let snapshot = ProjectConfigSnapshot::load(&config.project).map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
 
         exit::FAILURE
     })?;
@@ -149,7 +149,7 @@ fn inspect(cli: &Cli, paths: &StatePaths) -> Result<(Settings, ConfigReport, Str
         (&snapshot, project),
     )
     .map_err(|error| {
-        eprintln!("dx: {error}");
+        print_diagnostic(error);
 
         exit::FAILURE
     })?;
@@ -265,7 +265,7 @@ fn path() -> i32 {
         Err(code) => return code,
     };
 
-    crate::finish_stdout(&format!("{}\n", path.display()))
+    crate::finish_stdout(&format!("{}\n", terminal_safe_path(&path)))
 }
 
 fn set(args: &ConfigSetArgs) -> i32 {
@@ -276,17 +276,21 @@ fn set(args: &ConfigSetArgs) -> i32 {
 
     match set_user_config(&path, &args.key, &args.value) {
         Ok(true) => {
-            println!("set {} in {}", args.key, path.display());
+            println!("set {} in {}", args.key, terminal_safe_path(&path));
 
             exit::SUCCESS
         }
         Ok(false) => {
-            println!("{} already has that value in {}", args.key, path.display());
+            println!(
+                "{} already has that value in {}",
+                args.key,
+                terminal_safe_path(&path)
+            );
 
             exit::SUCCESS
         }
         Err(error) => {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
 
             exit::FAILURE
         }
@@ -301,17 +305,17 @@ fn unset(args: &ConfigUnsetArgs) -> i32 {
 
     match unset_user_config(&path, &args.key) {
         Ok(true) => {
-            println!("removed {} from {}", args.key, path.display());
+            println!("removed {} from {}", args.key, terminal_safe_path(&path));
 
             exit::SUCCESS
         }
         Ok(false) => {
-            println!("{} is not set in {}", args.key, path.display());
+            println!("{} is not set in {}", args.key, terminal_safe_path(&path));
 
             exit::SUCCESS
         }
         Err(error) => {
-            eprintln!("dx: {error}");
+            print_diagnostic(error);
 
             exit::FAILURE
         }
@@ -327,7 +331,7 @@ fn init() -> i32 {
     if let Some(parent) = path.parent()
         && let Err(error) = dx_session::state::ensure_private_dir(parent)
     {
-        eprintln!("dx: cannot create {}: {error}", parent.display());
+        print_diagnostic(format_args!("cannot create {}: {error}", parent.display()));
 
         return exit::FAILURE;
     }
@@ -342,25 +346,25 @@ fn init() -> i32 {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             eprintln!(
                 "dx: {} already exists; edit it with `dx config edit`",
-                path.display()
+                terminal_safe_path(&path)
             );
 
             return exit::FAILURE;
         }
         Err(error) => {
-            eprintln!("dx: cannot create {}: {error}", path.display());
+            print_diagnostic(format_args!("cannot create {}: {error}", path.display()));
 
             return exit::FAILURE;
         }
     };
 
     if let Err(error) = std::io::Write::write_all(&mut file, INIT_TEMPLATE.as_bytes()) {
-        eprintln!("dx: cannot write {}: {error}", path.display());
+        print_diagnostic(format_args!("cannot write {}: {error}", path.display()));
 
         return exit::FAILURE;
     }
 
-    println!("created {}", path.display());
+    println!("created {}", terminal_safe_path(&path));
     exit::SUCCESS
 }
 
@@ -394,7 +398,7 @@ fn edit() -> i32 {
     if let Some(parent) = path.parent()
         && let Err(error) = dx_session::state::ensure_private_dir(parent)
     {
-        eprintln!("dx: cannot create {}: {error}", parent.display());
+        print_diagnostic(format_args!("cannot create {}: {error}", parent.display()));
 
         return exit::FAILURE;
     }
@@ -407,7 +411,7 @@ fn edit() -> i32 {
             .open(&path)
         && error.kind() != std::io::ErrorKind::AlreadyExists
     {
-        eprintln!("dx: cannot create {}: {error}", path.display());
+        print_diagnostic(format_args!("cannot create {}: {error}", path.display()));
 
         return exit::FAILURE;
     }
@@ -423,7 +427,7 @@ fn edit() -> i32 {
             exit::FAILURE
         }
         Err(error) => {
-            eprintln!("dx: cannot run editor `{program}`: {error}");
+            print_diagnostic(format_args!("cannot run editor `{program}`: {error}"));
 
             exit::FAILURE
         }

@@ -449,7 +449,7 @@ impl FileConfig {
 
         if let Some(raw) = non_empty(env.get("DX_MODE")) {
             self.agent.mode = Some(Mode::parse(&raw).ok_or_else(|| {
-                ConfigError::Invalid(format!("invalid mode `{raw}`: expected `plan` or `coding`"))
+                ConfigError::Invalid("DX_MODE: expected `plan` or `coding`".to_owned())
             })?);
         }
 
@@ -967,11 +967,16 @@ fn resolve_agents(
 fn resolve_swarm(section: SwarmSection) -> Result<SwarmSettings, ConfigError> {
     let budget = match section.budget_usd.as_deref().map(str::trim) {
         None | Some("") => default_swarm_budget(),
-        Some(raw) => dx_core::swarm::parse_usd(raw)
-            .map_err(|error| ConfigError::Invalid(format!("swarm.budget_usd: {error}")))?,
+        Some(raw) => parse_swarm_budget(raw)?,
     };
 
     Ok(SwarmSettings { budget })
+}
+
+fn parse_swarm_budget(value: &str) -> Result<dx_core::usage::Decimal, ConfigError> {
+    dx_core::swarm::parse_usd(value).map_err(|_| {
+        ConfigError::Invalid("`swarm.budget_usd`: expected a positive dollar amount".to_owned())
+    })
 }
 
 /// The built-in swarm budget.
@@ -2103,10 +2108,11 @@ fn resolve_inner<const REPORT: bool>(
 
     let reasoning_effort = match merged.agent.reasoning_effort.as_deref() {
         Some(raw) => ReasoningEffort::parse(raw).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "invalid reasoning effort `{raw}`: expected `default`, `off`, `minimal`, `low`, `medium`, \
+            ConfigError::Invalid(
+                "`agent.reasoning_effort`: expected `default`, `off`, `minimal`, `low`, `medium`, \
                  `high`, `xhigh`, or `max`"
-            ))
+                    .to_owned(),
+            )
         })?,
         None => ReasoningEffort::Default,
     };
@@ -2901,9 +2907,7 @@ fn scalar_literal(key: &str, value: &str) -> Result<String, ConfigError> {
                         ))
                     })?,
                 "swarm.budget_usd" => {
-                    dx_core::swarm::parse_usd(value).map_err(|error| {
-                        ConfigError::Invalid(format!("`{key}`: {error}"))
-                    })?;
+                    parse_swarm_budget(value)?;
                     value.trim().to_owned()
                 }
                 "warming.interval" | "warming.duration" => {
@@ -3871,7 +3875,8 @@ mod tests {
         .expect_err("invalid effort");
         let message = error.to_string();
 
-        assert!(message.contains("extreme"), "{message}");
+        assert!(message.contains("agent.reasoning_effort"), "{message}");
+        assert!(!message.contains("extreme"), "{message}");
 
         for valid in ["default", "off", "low", "medium", "high"] {
             assert!(message.contains(valid), "{message}");
