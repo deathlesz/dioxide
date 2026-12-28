@@ -5,9 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use agent_client_protocol::Error;
-use dx_core::Secret;
 use dx_core::question::QuestionRouter;
-use dx_session::AuthSources;
 use dx_session::auth;
 use dx_session::config::{
     CliOverrides, ConfigPaths, EnvSource, ProjectConfigSnapshot, Settings,
@@ -119,44 +117,9 @@ pub(crate) async fn open_runtime(
         settings.mcp_servers.push(client_server);
     }
 
-    let auth_path = auth::path(&server.options.paths);
-    let openrouter = auth::resolve(
-        &server.options.paths,
-        auth::OPENROUTER,
-        settings.openrouter_api_key.as_ref().map(Secret::expose),
-    )
-    .map_err(|error| internal_error(format!("cannot apply credentials: {error}")))?;
-    let opencode_go = auth::resolve(
-        &server.options.paths,
-        auth::OPENCODE_GO,
-        settings.opencode_go_api_key.as_ref().map(Secret::expose),
-    )
-    .map_err(|error| internal_error(format!("cannot apply credentials: {error}")))?;
-    let litellm = auth::resolve_litellm_credentials(
-        &server.options.paths,
-        settings.litellm_api_key.as_ref().map(Secret::expose),
-        settings.litellm_base_url_env.as_deref(),
-        &settings.litellm_base_url_config,
-    )
-    .map_err(|error| internal_error(format!("cannot apply credentials: {error}")))?;
-    let chatgpt_connected = auth::chatgpt_connected(&auth_path)
-        .map_err(|error| internal_error(format!("cannot read credentials: {error}")))?;
-    settings.chatgpt_auth_path = chatgpt_connected.then_some(auth_path);
-    settings.openrouter_api_key = openrouter.key;
-    settings.opencode_go_api_key = opencode_go.key;
-    settings.litellm_api_key = litellm.key;
-    settings.litellm_base_url = litellm.url;
-
-    let auth_sources = AuthSources {
-        openrouter: openrouter.source,
-        opencode_go: opencode_go.source,
-        chatgpt: if chatgpt_connected {
-            auth::AuthSource::Stored
-        } else {
-            auth::AuthSource::Missing
-        },
-        litellm: litellm.key_source,
-    };
+    let auth_sources = auth::apply_auth(&mut settings, &server.options.paths)
+        .map_err(|error| internal_error(format!("cannot apply credentials: {error}")))?
+        .sources;
 
     let instructions = instructions::load(&settings.root.path, &settings.launch_dir, &env)
         .map_err(|error| internal_error(format!("cannot load instructions: {error}")))?;

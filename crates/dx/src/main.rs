@@ -690,89 +690,19 @@ fn stored_trust(startup: &Startup, paths: &StatePaths) -> ProjectTrust {
     }
 }
 
-struct AppliedAuth {
-    sources: AuthSources,
-    /// The credential-store or environment layer that selected the effective
-    /// LiteLLM URL, even when its value equals the configured/default URL.
-    litellm_url_source: Option<auth::AuthSource>,
-}
-
-/// Apply stored credentials to the resolved settings.
-///
-/// Each provider's environment variable always wins; `auth.json` only fills in
-/// when that variable is absent. A malformed file is a startup error, not a
-/// silent fallback, because the user asked for those keys to be used.
+/// Apply stored credentials to the resolved settings, reporting failures as a
+/// startup diagnostic.
 fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AuthSources, i32> {
     apply_auth_detailed(settings, paths).map(|applied| applied.sources)
 }
 
-fn apply_auth_detailed(settings: &mut Settings, paths: &StatePaths) -> Result<AppliedAuth, i32> {
-    let resolve = |provider, env| {
-        auth::resolve(paths, provider, env).map_err(|error| {
-            print_diagnostic(error);
-            exit::FAILURE
-        })
-    };
-    let openrouter = resolve(
-        auth::OPENROUTER,
-        settings
-            .openrouter_api_key
-            .as_ref()
-            .map(dx_core::Secret::expose),
-    )?;
-    let opencode = resolve(
-        auth::OPENCODE_GO,
-        settings
-            .opencode_go_api_key
-            .as_ref()
-            .map(dx_core::Secret::expose),
-    )?;
-    // Key and gateway come from one auth.json read so a concurrent login can
-    // never pair one revision's key with another revision's endpoint.
-    let litellm = auth::resolve_litellm_credentials(
-        paths,
-        settings
-            .litellm_api_key
-            .as_ref()
-            .map(dx_core::Secret::expose),
-        settings.litellm_base_url_env.as_deref(),
-        &settings.litellm_base_url_config,
-    )
-    .map_err(|error| {
+fn apply_auth_detailed(
+    settings: &mut Settings,
+    paths: &StatePaths,
+) -> Result<auth::AppliedAuth, i32> {
+    auth::apply_auth(settings, paths).map_err(|error| {
         print_diagnostic(error);
         exit::FAILURE
-    })?;
-    let litellm_url_source = if litellm.url_from_env {
-        Some(auth::AuthSource::Environment)
-    } else if litellm.stored_url.is_some() {
-        Some(auth::AuthSource::Stored)
-    } else {
-        None
-    };
-    let auth_path = auth::path(paths);
-    let connected = auth::chatgpt_connected(&auth_path).map_err(|error| {
-        print_diagnostic(error);
-        exit::FAILURE
-    })?;
-    settings.chatgpt_auth_path = connected.then_some(auth_path);
-
-    settings.openrouter_api_key = openrouter.key;
-    settings.opencode_go_api_key = opencode.key;
-    settings.litellm_api_key = litellm.key;
-    settings.litellm_base_url = litellm.url;
-
-    Ok(AppliedAuth {
-        sources: AuthSources {
-            openrouter: openrouter.source,
-            opencode_go: opencode.source,
-            chatgpt: if connected {
-                auth::AuthSource::Stored
-            } else {
-                auth::AuthSource::Missing
-            },
-            litellm: litellm.key_source,
-        },
-        litellm_url_source,
     })
 }
 

@@ -20,7 +20,7 @@ use dx_sandbox::Bubblewrap;
 use dx_session::model_select::ModelPin;
 use dx_session::providers::Route;
 use dx_session::text::terminal_safe_line;
-use dx_session::{CodemodePreflightError, codemode_preflight, remembered_model};
+use dx_session::{AuthSources, CodemodePreflightError, codemode_preflight, remembered_model};
 #[cfg(feature = "tui")]
 use dx_tui::images::ImageEnv;
 use serde::Serialize;
@@ -113,35 +113,12 @@ enum SandboxState {
     Ready,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CredentialSources {
-    openrouter: AuthSource,
-    opencode_go: AuthSource,
-    litellm: AuthSource,
-    chatgpt: AuthSource,
-}
-
-impl CredentialSources {
-    fn for_route(self, route: Route) -> AuthSource {
-        match route {
-            Route::OpenRouter => self.openrouter,
-            Route::OpencodeGo => self.opencode_go,
-            Route::ChatGpt => self.chatgpt,
-            Route::Litellm => self.litellm,
-        }
-    }
-
-    fn route_authenticated(self, route: Route) -> bool {
-        self.for_route(route) != AuthSource::Missing
-    }
-}
-
 /// The remembered TUI model, only when the run has no configured model and its
 /// route is authenticated (the TUI ignores an unauthenticated remembered route).
 fn remembered_fallback(
     paths: &StatePaths,
     settings: Option<&Settings>,
-    sources: Option<&CredentialSources>,
+    sources: Option<&AuthSources>,
 ) -> Option<ModelPin> {
     if settings?.model.is_some() {
         return None;
@@ -272,12 +249,12 @@ pub(crate) async fn run(cli: &Cli, args: &DoctorArgs, paths: &StatePaths) -> i32
 
 async fn diagnose(cli: &Cli, paths: &StatePaths) -> DoctorReport {
     let launch_dir = std::env::current_dir().ok();
-    let sources = resolve_credential_sources(paths);
-    let (config, trust_check, settings) =
+    let sources = auth::resolve_sources(paths, &EnvSource::Process);
+    let (config, trust_check, settings, remembered) =
         check_config_and_trust(cli, paths, launch_dir.as_deref(), sources.as_ref().ok());
     let (sandbox, sandbox_state) = check_sandbox(launch_dir.as_deref()).await;
     let codemode = check_codemode(sandbox_state, settings.as_ref()).await;
-    let credentials = check_credentials(paths, settings.as_ref(), sources);
+    let credentials = check_credentials(paths, settings.as_ref(), sources, remembered.as_ref());
     let terminal = check_terminal();
     let mcp = check_mcp(settings.as_ref()).await;
 
@@ -761,36 +738,11 @@ fn codemode_failure(error: CodemodePreflightError) -> Check {
     }
 }
 
-fn resolve_credential_sources(paths: &StatePaths) -> Result<CredentialSources, String> {
-    let auth_path = auth::path(paths);
-    let env = EnvSource::Process;
-    let openrouter_env = env.get("OPENROUTER_API_KEY");
-    let opencode_env = env.get("OPENCODE_GO_API_KEY");
-    let litellm_env = env.get("LITELLM_API_KEY");
-    let openrouter = auth::resolve(paths, auth::OPENROUTER, openrouter_env.as_deref())
-        .map_err(|error| error.to_string())?;
-    let opencode_go = auth::resolve(paths, auth::OPENCODE_GO, opencode_env.as_deref())
-        .map_err(|error| error.to_string())?;
-    let litellm = auth::resolve(paths, auth::LITELLM, litellm_env.as_deref())
-        .map_err(|error| error.to_string())?;
-    let chatgpt = if auth::chatgpt_connected(&auth_path).map_err(|error| error.to_string())? {
-        AuthSource::Stored
-    } else {
-        AuthSource::Missing
-    };
-
-    Ok(CredentialSources {
-        openrouter: openrouter.source,
-        opencode_go: opencode_go.source,
-        litellm: litellm.source,
-        chatgpt,
-    })
-}
-
 fn check_credentials(
     paths: &StatePaths,
     settings: Option<&Settings>,
-    resolved: Result<CredentialSources, String>,
+    resolved: Result<AuthSources, String>,
+    remembered: Option<&ModelPin>,
 ) -> Check {
     let auth_path = auth::path(paths);
     let sources = match resolved {
@@ -807,7 +759,7 @@ fn check_credentials(
             );
         }
     };
-    let CredentialSources {
+    let AuthSources {
         openrouter,
         opencode_go,
         litellm,
@@ -827,7 +779,7 @@ fn check_credentials(
         .and_then(|model| ModelPin::parse(model).ok());
     let (selected_route, selected_from) = match configured {
         Some(pin) => (Some(pin.route), Some("configured")),
-        None => match remembered_fallback(paths, settings, Some(&sources)) {
+        None => match remembered {
             Some(pin) => (Some(pin.route), Some("remembered_tui")),
             None => (None, None),
         },
@@ -1068,8 +1020,8 @@ fn check_config_and_trust(
     cli: &Cli,
     paths: &StatePaths,
     launch_dir: Option<&Path>,
-    sources: Option<&CredentialSources>,
-) -> (Check, Check, Option<Settings>) {
+    sources: Option<&AuthSources>,
+) -> (Check, Check, Option<Settings>, Option<ModelPin>) {
     let Some(launch_dir) = launch_dir else {
         return (
             Check::fail(
@@ -1084,6 +1036,7 @@ fn check_config_and_trust(
                 None,
                 json!({"state": "unavailable"}),
             ),
+            None,
             None,
         );
     };
@@ -1103,6 +1056,7 @@ fn check_config_and_trust(
                     None,
                     json!({"state": "unavailable"}),
                 ),
+                None,
                 None,
             );
         }
@@ -1161,7 +1115,7 @@ fn check_config_and_trust(
                 ),
             };
 
-            return (config, trust, None);
+            return (config, trust, None, None);
         }
     };
     let mut required_keys = snapshot.requires_trust();
@@ -1228,7 +1182,7 @@ fn check_config_and_trust(
         false,
         (&snapshot, effective_trust),
     );
-    let (config_check, settings) = match resolved {
+    let (config_check, settings, remembered) = match resolved {
         Err(error) => (
             Check::fail(
                 "config",
@@ -1242,15 +1196,18 @@ fn check_config_and_trust(
                 }),
             ),
             None,
+            None,
         ),
         Ok(settings) => {
-            let check = config_check_from_settings(&root, launch_dir, &settings, paths, sources);
+            let remembered = remembered_fallback(paths, Some(&settings), sources);
+            let check =
+                config_check_from_settings(&root, launch_dir, &settings, remembered.as_ref());
 
-            (check, Some(settings))
+            (check, Some(settings), remembered)
         }
     };
 
-    (config_check, trust_check, settings)
+    (config_check, trust_check, settings, remembered)
 }
 
 fn trust_check(
@@ -1359,8 +1316,7 @@ fn config_check_from_settings(
     root: &RootInfo,
     launch_dir: &Path,
     settings: &Settings,
-    paths: &StatePaths,
-    sources: Option<&CredentialSources>,
+    remembered: Option<&ModelPin>,
 ) -> Check {
     let layers: Vec<String> = settings
         .config_sources
@@ -1383,13 +1339,10 @@ fn config_check_from_settings(
     let route = pin.as_ref().map(|pin| pin.route.id());
     let route_label = pin.as_ref().map(|pin| pin.route.label());
     let model_id = pin.as_ref().map(|pin| single_line(&pin.model, 120));
-    let remembered = remembered_fallback(paths, Some(settings), sources);
-    let remembered_pin = remembered
-        .as_ref()
-        .map(|pin| single_line(&pin.to_string(), 120));
-    let remembered_model_id = remembered.as_ref().map(|pin| single_line(&pin.model, 120));
-    let remembered_route = remembered.as_ref().map(|pin| pin.route.id());
-    let remembered_route_label = remembered.as_ref().map(|pin| pin.route.label());
+    let remembered_pin = remembered.map(|pin| single_line(&pin.to_string(), 120));
+    let remembered_model_id = remembered.map(|pin| single_line(&pin.model, 120));
+    let remembered_route = remembered.map(|pin| pin.route.id());
+    let remembered_route_label = remembered.map(|pin| pin.route.label());
     let layer_summary = match layers.len() {
         0 => "no configuration files loaded".to_owned(),
         1 => "1 configuration layer loaded".to_owned(),

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use dx_core::Secret;
 use serde::{Deserialize, Serialize};
 
+use crate::AuthSources;
+use crate::config::{EnvSource, Settings};
 use crate::private_state;
 use crate::state::StatePaths;
 
@@ -854,6 +856,131 @@ pub fn chatgpt_connected(path: &Path) -> Result<bool, AuthError> {
         .is_some_and(|grant| grant.tokens.is_some()))
 }
 
+/// The credential sources in effect after applying auth, plus where the
+/// effective LiteLLM URL came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppliedAuth {
+    pub sources: AuthSources,
+    /// The credential-store or environment layer that selected the effective
+    /// LiteLLM URL, even when its value equals the configured/default URL.
+    pub litellm_url_source: Option<AuthSource>,
+}
+
+struct ResolvedAuth {
+    openrouter: Auth,
+    opencode_go: Auth,
+    litellm: LiteLlmCredentials,
+    chatgpt_connected: bool,
+}
+
+impl ResolvedAuth {
+    fn sources(&self) -> AuthSources {
+        AuthSources {
+            openrouter: self.openrouter.source,
+            opencode_go: self.opencode_go.source,
+            chatgpt: if self.chatgpt_connected {
+                AuthSource::Stored
+            } else {
+                AuthSource::Missing
+            },
+            litellm: self.litellm.key_source,
+        }
+    }
+
+    fn litellm_url_source(&self) -> Option<AuthSource> {
+        if self.litellm.url_from_env {
+            Some(AuthSource::Environment)
+        } else if self.litellm.stored_url.is_some() {
+            Some(AuthSource::Stored)
+        } else {
+            None
+        }
+    }
+}
+
+fn resolve_auth(
+    paths: &StatePaths,
+    openrouter_env: Option<&str>,
+    opencode_go_env: Option<&str>,
+    litellm_env_key: Option<&str>,
+    litellm_env_url: Option<&str>,
+    litellm_fallback_url: &str,
+) -> Result<ResolvedAuth, String> {
+    let openrouter =
+        resolve(paths, OPENROUTER, openrouter_env).map_err(|error| error.to_string())?;
+    let opencode_go =
+        resolve(paths, OPENCODE_GO, opencode_go_env).map_err(|error| error.to_string())?;
+    // Key and gateway come from one auth.json read so a concurrent login can
+    // never pair one revision's key with another revision's endpoint.
+    let litellm = resolve_litellm_credentials(
+        paths,
+        litellm_env_key,
+        litellm_env_url,
+        litellm_fallback_url,
+    )?;
+    let chatgpt_connected = chatgpt_connected(&path(paths)).map_err(|error| error.to_string())?;
+
+    Ok(ResolvedAuth {
+        openrouter,
+        opencode_go,
+        litellm,
+        chatgpt_connected,
+    })
+}
+
+/// Apply stored credentials to resolved settings without printing.
+///
+/// Each provider's environment variable (already read into `settings`) always
+/// wins; `auth.json` only fills in when that variable is absent. A malformed
+/// store or invalid saved LiteLLM URL is returned so each frontend maps it to
+/// its own error surface.
+pub fn apply_auth(settings: &mut Settings, paths: &StatePaths) -> Result<AppliedAuth, String> {
+    let resolved = resolve_auth(
+        paths,
+        settings.openrouter_api_key.as_ref().map(Secret::expose),
+        settings.opencode_go_api_key.as_ref().map(Secret::expose),
+        settings.litellm_api_key.as_ref().map(Secret::expose),
+        settings.litellm_base_url_env.as_deref(),
+        &settings.litellm_base_url_config,
+    )?;
+    let sources = resolved.sources();
+    let litellm_url_source = resolved.litellm_url_source();
+    let chatgpt_connected = resolved.chatgpt_connected;
+
+    settings.chatgpt_auth_path = chatgpt_connected.then(|| path(paths));
+    settings.openrouter_api_key = resolved.openrouter.key;
+    settings.opencode_go_api_key = resolved.opencode_go.key;
+    settings.litellm_api_key = resolved.litellm.key;
+    settings.litellm_base_url = resolved.litellm.url;
+
+    Ok(AppliedAuth {
+        sources,
+        litellm_url_source,
+    })
+}
+
+/// Resolve typed credential sources from one environment and the credentials
+/// store without applying them to settings.
+///
+/// Doctor uses this to keep diagnosing credentials when configuration cannot
+/// be resolved; routes and precedence stay shared with [`apply_auth`].
+pub fn resolve_sources(paths: &StatePaths, env: &EnvSource) -> Result<AuthSources, String> {
+    let openrouter_env = env.get("OPENROUTER_API_KEY");
+    let opencode_go_env = env.get("OPENCODE_GO_API_KEY");
+    let litellm_env_key = env.get("LITELLM_API_KEY");
+    let litellm_env_url = env.get("LITELLM_BASE_URL");
+    let resolved = resolve_auth(
+        paths,
+        openrouter_env.as_deref(),
+        opencode_go_env.as_deref(),
+        litellm_env_key.as_deref(),
+        litellm_env_url.as_deref(),
+        dx_litellm::DEFAULT_BASE_URL,
+    )?;
+
+    Ok(resolved.sources())
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -1467,6 +1594,184 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    fn test_env(dir: &tempfile::TempDir) -> std::collections::BTreeMap<String, String> {
+        let base = dir.path().display().to_string();
+
+        std::collections::BTreeMap::from([
+            ("HOME".to_owned(), base.clone()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                dir.path().join("config").display().to_string(),
+            ),
+            (
+                "XDG_CONFIG_DIRS".to_owned(),
+                dir.path().join("xdg").display().to_string(),
+            ),
+            ("XDG_STATE_HOME".to_owned(), base),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                dir.path().join("cache").display().to_string(),
+            ),
+        ])
+    }
+
+    fn settings_from_env(dir: &tempfile::TempDir, env: &EnvSource) -> crate::config::Settings {
+        let root = crate::root::RootInfo {
+            path: dir.path().to_path_buf(),
+            source: crate::root::RootSource::LaunchDir,
+        };
+        let config = crate::config::ConfigPaths::discover(&root.path, None, env);
+        let snapshot = crate::config::ProjectConfigSnapshot::load(&config.project).unwrap();
+
+        crate::config::resolve(
+            root.clone(),
+            root.path,
+            &config,
+            &crate::config::CliOverrides::default(),
+            env,
+            false,
+            (&snapshot, crate::trust::ProjectTrust::Trusted),
+        )
+        .expect("resolve settings")
+    }
+
+    #[test]
+    fn applying_auth_reports_sources_and_litellm_url_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        crate::state::ensure_private_dir(&paths.root).unwrap();
+        let document = serde_json::json!({
+            "version": 1,
+            "openrouter": {"api_key": "stored-or"},
+            "opencode_go": {"api_key": "stored-go"},
+            "litellm": {
+                "api_key": "stored-litellm",
+                "base_url": "https://gateway.example.com"
+            },
+            "chatgpt": {
+                "host_id": "urn:uuid:test",
+                "operation": "operation",
+                "grant": {
+                    "client_id": "client",
+                    "subject": "subject",
+                    "revision": "revision",
+                    "tokens": {
+                        "access_token": "access",
+                        "refresh_token": "refresh",
+                        "scopes": [],
+                        "expires_at": 1
+                    }
+                }
+            }
+        });
+        let auth_path = path(&paths);
+
+        std::fs::write(
+            &auth_path,
+            serde_json::to_vec(&document).expect("serialize auth"),
+        )
+        .unwrap();
+        let mut values = test_env(&dir);
+        values.insert("OPENROUTER_API_KEY".to_owned(), "env-or".to_owned());
+        let env = EnvSource::Map(values);
+        let mut settings = settings_from_env(&dir, &env);
+
+        let applied = super::apply_auth(&mut settings, &paths).expect("apply auth");
+        let expected = crate::AuthSources {
+            openrouter: AuthSource::Environment,
+            opencode_go: AuthSource::Stored,
+            chatgpt: AuthSource::Stored,
+            litellm: AuthSource::Stored,
+        };
+
+        assert_eq!(applied.sources, expected);
+        assert_eq!(applied.litellm_url_source, Some(AuthSource::Stored));
+        assert_eq!(
+            expected.for_route(crate::providers::Route::OpenRouter),
+            AuthSource::Environment
+        );
+        assert_eq!(
+            expected.for_route(crate::providers::Route::OpencodeGo),
+            AuthSource::Stored
+        );
+        assert_eq!(
+            expected.for_route(crate::providers::Route::ChatGpt),
+            AuthSource::Stored
+        );
+        assert_eq!(
+            expected.for_route(crate::providers::Route::Litellm),
+            AuthSource::Stored
+        );
+        assert_eq!(
+            settings
+                .openrouter_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("env-or")
+        );
+        assert_eq!(
+            settings
+                .opencode_go_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("stored-go")
+        );
+        assert_eq!(
+            settings
+                .litellm_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("stored-litellm")
+        );
+        assert_eq!(settings.litellm_base_url, "https://gateway.example.com/v1");
+        assert_eq!(
+            settings.chatgpt_auth_path.as_deref(),
+            Some(auth_path.as_path())
+        );
+        assert_eq!(
+            super::resolve_sources(&paths, &env).expect("resolve sources"),
+            expected
+        );
+    }
+
+    #[test]
+    fn applying_auth_reports_environment_and_missing_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(&dir);
+        let mut values = test_env(&dir);
+
+        values.insert("LITELLM_API_KEY".to_owned(), "env-litellm".to_owned());
+        values.insert(
+            "LITELLM_BASE_URL".to_owned(),
+            "https://env.example.com".to_owned(),
+        );
+        let env = EnvSource::Map(values);
+        let mut settings = settings_from_env(&dir, &env);
+        let applied = super::apply_auth(&mut settings, &paths).expect("apply auth");
+        let expected = crate::AuthSources {
+            openrouter: AuthSource::Missing,
+            opencode_go: AuthSource::Missing,
+            chatgpt: AuthSource::Missing,
+            litellm: AuthSource::Environment,
+        };
+
+        assert_eq!(applied.sources, expected);
+        assert_eq!(applied.litellm_url_source, Some(AuthSource::Environment));
+        assert_eq!(
+            settings
+                .litellm_api_key
+                .as_ref()
+                .map(dx_core::Secret::expose),
+            Some("env-litellm")
+        );
+        assert_eq!(settings.litellm_base_url, "https://env.example.com/v1");
+        assert!(settings.chatgpt_auth_path.is_none());
+        assert_eq!(
+            super::resolve_sources(&paths, &env).expect("resolve sources"),
+            expected
         );
     }
 }

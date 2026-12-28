@@ -846,6 +846,121 @@ fn malformed_auth_fails_without_echoing_or_modifying_the_file() {
 }
 
 #[test]
+fn broken_config_keeps_independent_credential_diagnostics() {
+    let fixture = DoctorFixture::new();
+
+    fixture.write_project_config("[provider\n");
+    let auth = json!({
+        "version": 1,
+        "opencode_go": {"api_key": STORED_GO_KEY},
+        "litellm": {
+            "api_key": STORED_LITELLM_KEY,
+            "base_url": "https://gateway.example.com/v1"
+        }
+    });
+
+    write_private_file(
+        &fixture.auth_file(),
+        &serde_json::to_string_pretty(&auth).expect("serialize auth"),
+    );
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command.env_remove("DX_MODEL");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(config["status"], json!("fail"), "{config}");
+    assert_eq!(check(&report, "trust")["status"], json!("skip"));
+    assert_eq!(check(&report, "mcp")["status"], json!("skip"));
+    assert_eq!(credentials["status"], json!("warn"), "{credentials}");
+    assert_eq!(
+        credentials["data"]["sources"]["openrouter"],
+        json!("environment")
+    );
+    assert_eq!(
+        credentials["data"]["sources"]["opencode_go"],
+        json!("stored")
+    );
+    assert_eq!(credentials["data"]["sources"]["litellm"], json!("stored"));
+    assert_eq!(credentials["data"]["sources"]["chatgpt"], json!("missing"));
+    assert_no_secret(&output, &[STORED_GO_KEY, STORED_LITELLM_KEY, BASELINE_KEY]);
+}
+
+#[test]
+fn invalid_saved_litellm_url_fails_credentials_without_echoing_secret() {
+    let fixture = DoctorFixture::new();
+    let url_secret = "SECRET-URL-CANARY-0123456789";
+    let auth = json!({
+        "version": 1,
+        "litellm": {
+            "api_key": STORED_LITELLM_KEY,
+            "base_url": format!("http://user:{url_secret}@bad url/v1")
+        }
+    });
+    let auth_path = fixture.auth_file();
+
+    write_private_file(
+        &auth_path,
+        &serde_json::to_string_pretty(&auth).expect("serialize auth"),
+    );
+    let before = std::fs::read(&auth_path).expect("read auth");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |_| {});
+    let report = parse_report(&output);
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(credentials["status"], json!("fail"), "{credentials}");
+    let detail = credentials["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("dx login litellm --url"), "{detail}");
+    assert_no_secret(&output, &[STORED_LITELLM_KEY, url_secret, BASELINE_KEY]);
+    assert_eq!(std::fs::read(&auth_path).expect("read auth"), before);
+}
+
+#[test]
+fn stored_litellm_remembered_fallback_is_reported_consistently() {
+    let fixture = DoctorFixture::new();
+    let auth = json!({
+        "version": 1,
+        "litellm": {
+            "api_key": STORED_LITELLM_KEY,
+            "base_url": "http://gateway.example.com:4000/v1"
+        }
+    });
+
+    write_private_file(
+        &fixture.auth_file(),
+        &serde_json::to_string_pretty(&auth).expect("serialize auth"),
+    );
+    remember_last_model(&fixture, "litellm:vendor/remembered-model");
+    let output = run_doctor(&fixture, &["doctor", "--json"], |command| {
+        command
+            .env_remove("DX_MODEL")
+            .env_remove("OPENROUTER_API_KEY");
+    });
+    let report = parse_report(&output);
+    let config = check(&report, "config");
+    let credentials = check(&report, "credentials");
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        config["data"]["remembered_model"],
+        json!("litellm:vendor/remembered-model")
+    );
+    assert_eq!(config["data"]["remembered_route"], json!("litellm"));
+    assert_eq!(credentials["status"], json!("pass"), "{credentials}");
+    assert_eq!(credentials["data"]["sources"]["litellm"], json!("stored"));
+    assert_eq!(credentials["data"]["selected_route"], json!("litellm"));
+    assert_eq!(
+        credentials["data"]["selected_from"],
+        json!("remembered_tui")
+    );
+    assert_no_secret(&output, &[STORED_LITELLM_KEY]);
+}
+
+#[test]
 fn config_reports_layers_and_model_absence() {
     let fixture = DoctorFixture::new();
 

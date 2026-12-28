@@ -706,7 +706,7 @@ pub struct Settings {
     /// The LiteLLM endpoint in force after `config::resolve`: the validated
     /// `LITELLM_BASE_URL` value, else the validated `provider.litellm_base_url`,
     /// else `dx_litellm::DEFAULT_BASE_URL`, always in canonical `<root>/v1`
-    /// form. `apply_auth` overrides it with a saved `auth.json` URL when
+    /// form. `auth::apply_auth` overrides it with a saved `auth.json` URL when
     /// `litellm_base_url_env` is `None`.
     pub litellm_base_url: String,
     /// The validated `provider.litellm_base_url` (or `dx_litellm::DEFAULT_BASE_URL`

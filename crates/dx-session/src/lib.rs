@@ -76,16 +76,19 @@ pub struct AuthSources {
 }
 
 impl AuthSources {
-    /// Whether one route's credential is configured in the resolved sources.
-    pub fn route_authenticated(&self, route: providers::Route) -> bool {
-        let source = match route {
+    /// The resolved credential source for one route.
+    pub fn for_route(&self, route: providers::Route) -> auth::AuthSource {
+        match route {
             providers::Route::OpenRouter => self.openrouter,
             providers::Route::OpencodeGo => self.opencode_go,
             providers::Route::ChatGpt => self.chatgpt,
             providers::Route::Litellm => self.litellm,
-        };
+        }
+    }
 
-        source != auth::AuthSource::Missing
+    /// Whether one route's credential is configured in the resolved sources.
+    pub fn route_authenticated(&self, route: providers::Route) -> bool {
+        self.for_route(route) != auth::AuthSource::Missing
     }
 
     /// Whether any route has an active credential.
