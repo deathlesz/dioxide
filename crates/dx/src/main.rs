@@ -729,9 +729,12 @@ async fn run_acp(cli: &Cli, paths: &StatePaths) -> i32 {
 #[cfg(feature = "tui")]
 async fn run_tui(cli: &Cli, paths: &StatePaths) -> i32 {
     if !std::io::stdout().is_terminal() {
-        eprintln!(
-            "dx: the full-screen interface needs a terminal; use `dx run` for headless execution"
-        );
+        let hint = if cfg!(feature = "headless") {
+            "; use `dx run` for headless execution"
+        } else {
+            ""
+        };
+        eprintln!("dx: the full-screen interface needs a terminal{hint}");
 
         return exit::FAILURE;
     }

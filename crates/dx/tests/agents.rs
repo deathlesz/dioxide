@@ -3264,6 +3264,7 @@ async fn a_taken_member_name_is_refused_before_anything_starts() {
 /// The labels are a hand-written table in the terminal frontend, so nothing
 /// else fails when a tool joins the registry without one. This checks the tool
 /// metadata the binary actually sends to a provider.
+#[cfg(feature = "tui")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_tool_offered_to_the_model_has_a_human_label() {
     let server = FakeServer::start(vec![Reply::sse(chunked(text_stream("done"), 4))]).await;

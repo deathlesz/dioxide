@@ -5,13 +5,27 @@ use std::path::PathBuf;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::aot::{Shell, generate};
 
+fn long_about() -> String {
+    let mut about = String::from("dx is a coding agent for the terminal.");
+
+    if cfg!(feature = "tui") {
+        about.push_str(" Run `dx` for the full-screen interface.");
+    }
+    if cfg!(feature = "headless") {
+        about.push_str(
+            " Use `dx run` for headless execution that streams text or versioned JSONL events.",
+        );
+    }
+
+    about
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "dx",
     disable_version_flag = true,
     about = "Breathe out code.",
-    long_about = "dx is a coding agent for the terminal. Run `dx` for the full-screen interface, \
-                  or `dx run` for headless execution that streams text or versioned JSONL events."
+    long_about = long_about()
 )]
 pub struct Cli {
     /// Print version information.
@@ -26,9 +40,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Log level for diagnostics (error, warn, info, debug, trace). The
-    /// full-screen interface writes them to `$XDG_STATE_HOME/dx/logs/dx.log`
-    /// so they cannot overwrite the dashboard; other commands use stderr.
+    /// Log level for diagnostics (error, warn, info, debug, trace).
+    #[cfg_attr(
+        feature = "tui",
+        doc = "The full-screen interface writes them to `$XDG_STATE_HOME/dx/logs/dx.log` so they cannot overwrite the dashboard; other commands use stderr."
+    )]
     #[arg(long, global = true, value_name = "LEVEL", env = "DX_LOG")]
     pub log: Option<String>,
 
@@ -372,18 +388,13 @@ fn scope_globals(command: clap::Command, path: &mut Vec<String>) -> clap::Comman
 /// the command with only each subcommand's applicable global options.
 fn completion_command() -> clap::Command {
     let base = Cli::command();
-    let globals: Vec<clap::Arg> = base
+    let (globals, local): (Vec<_>, Vec<_>) = base
         .get_arguments()
-        .filter(|arg| ALL_GLOBALS.contains(&arg.get_id().as_str()))
         .cloned()
-        .collect();
-    let root = base.mut_args(|arg| {
-        if ALL_GLOBALS.contains(&arg.get_id().as_str()) {
-            arg.global(false)
-        } else {
-            arg
-        }
-    });
+        .partition(clap::Arg::is_global_set);
+    let root = clap::Command::new("dx")
+        .args(local)
+        .subcommands(base.get_subcommands().cloned());
 
     attach_completion_globals(root, &mut Vec::new(), &globals)
 }
@@ -397,11 +408,9 @@ fn attach_completion_globals(
     let allowed = allowed_global_ids(&parts);
     let mut command = command;
 
-    if !path.is_empty() {
-        for arg in globals {
-            if allowed.contains(&arg.get_id().as_str()) {
-                command = command.arg(arg.clone().global(false));
-            }
+    for arg in globals {
+        if allowed.contains(&arg.get_id().as_str()) {
+            command = command.arg(arg.clone().global(false));
         }
     }
 
@@ -416,6 +425,7 @@ fn attach_completion_globals(
 
 fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
     match path {
+        [] if !cfg!(any(feature = "tui", feature = "headless")) => CONFIG_LOG_MODE_MODEL_TRUST,
         [] | ["run"] => ALL_GLOBALS,
         ["models"] | ["login"] | ["skills", ..] => CONFIG_LOG_TRUST,
         ["logout", ..] => LOG_GLOBAL,
@@ -893,7 +903,7 @@ mod tests {
 mod phase_two_tests {
     use clap::Parser;
 
-    use super::{Cli, Command, ModeArg};
+    use super::{Cli, Command};
 
     #[cfg(feature = "headless")]
     #[test]
@@ -910,7 +920,7 @@ mod phase_two_tests {
         .expect("parses");
 
         assert_eq!(cli.resume.as_deref(), Some("session-1"));
-        assert_eq!(cli.mode, Some(ModeArg::Plan));
+        assert_eq!(cli.mode, Some(super::ModeArg::Plan));
         assert!(matches!(cli.command, Some(Command::Run(_))));
     }
 

@@ -14,6 +14,18 @@ publish.workspace = true
 name = "dx"
 path = "src/main.rs"
 
+[[test]]
+name = "acp"
+required-features = ["acp"]
+
+[[test]]
+name = "agents"
+required-features = ["headless"]
+
+[[test]]
+name = "pty"
+required-features = ["tui"]
+
 [features]
 default = ["acp", "headless", "tui"]
 acp = ["dep:dx-acp"]

@@ -173,20 +173,23 @@ fn completions_generate_bash_zsh_and_fish_scripts() {
     assert!(!sessions_line.contains("--mode"), "{sessions_line}");
     assert!(!sessions_line.contains("--resume"), "{sessions_line}");
 
-    assert!(
-        bash.contains("dx,acp)"),
-        "acp subcommand missing in:\n{bash}"
-    );
-    let acp_line = bash
-        .lines()
-        .skip_while(|line| line.trim() != "dx__subcmd__acp)")
-        .nth(1)
-        .unwrap_or_else(|| panic!("missing acp completion block in:\n{bash}"));
-    for flag in ["--config", "--log", "--mode", "--model", "--trust-project"] {
-        assert!(acp_line.contains(flag), "{acp_line}");
+    #[cfg(feature = "acp")]
+    {
+        assert!(
+            bash.contains("dx,acp)"),
+            "acp subcommand missing in:\n{bash}"
+        );
+        let acp_line = bash
+            .lines()
+            .skip_while(|line| line.trim() != "dx__subcmd__acp)")
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing acp completion block in:\n{bash}"));
+        for flag in ["--config", "--log", "--mode", "--model", "--trust-project"] {
+            assert!(acp_line.contains(flag), "{acp_line}");
+        }
+        assert!(!acp_line.contains("--resume"), "{acp_line}");
+        assert!(!acp_line.contains("--continue"), "{acp_line}");
     }
-    assert!(!acp_line.contains("--resume"), "{acp_line}");
-    assert!(!acp_line.contains("--continue"), "{acp_line}");
 
     let logout_line = bash
         .lines()
@@ -379,6 +382,34 @@ fn trust_project_help_states_the_required_wording() {
 }
 
 #[test]
+fn root_help_and_completions_only_advertise_available_frontends() {
+    let fixture = Fixture::new();
+    let help = normalize_whitespace(&stdout(&fixture.run(&["--help"])));
+    let bash = stdout(&fixture.run(&["completions", "bash"]));
+
+    assert!(help.contains("models"), "{help}");
+    assert_eq!(help.contains("`dx`"), cfg!(feature = "tui"), "{help}");
+    assert_eq!(
+        help.contains("`dx run`"),
+        cfg!(feature = "headless"),
+        "{help}"
+    );
+    assert_eq!(bash.contains("dx,run)"), cfg!(feature = "headless"));
+
+    let root = bash
+        .lines()
+        .skip_while(|line| line.trim() != "dx)")
+        .nth(1)
+        .expect("root completion options");
+    let can_resume = cfg!(any(feature = "tui", feature = "headless"));
+
+    for flag in ["--resume", "--continue"] {
+        assert_eq!(help.contains(flag), can_resume, "{help}");
+        assert_eq!(root.contains(flag), can_resume, "{root}");
+    }
+}
+
+#[test]
 fn subcommand_help_only_advertises_applicable_global_options() {
     let fixture = Fixture::new();
 
@@ -390,19 +421,19 @@ fn subcommand_help_only_advertises_applicable_global_options() {
                 "--verbose",
                 "--config",
                 "--log",
-                "--resume",
-                "--continue",
                 "--mode",
                 "--model",
                 "--trust-project",
             ],
             &[],
         ),
+        #[cfg(feature = "acp")]
         (
             &["acp", "--help"],
             &["--config", "--log", "--mode", "--model", "--trust-project"],
             &["--resume", "--continue"],
         ),
+        #[cfg(feature = "headless")]
         (
             &["run", "--help"],
             &[

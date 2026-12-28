@@ -1,3 +1,4 @@
+#[cfg(any(feature = "tui", feature = "headless"))]
 mod support;
 
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use serde_json::{Value, json};
+#[cfg(any(feature = "tui", feature = "headless"))]
 use support::{FakeServer, Reply, text_stream};
 use tempfile::TempDir;
 
@@ -21,6 +23,7 @@ impl Fixture {
         Self { project, home }
     }
 
+    #[cfg(any(feature = "tui", feature = "headless"))]
     fn with_config() -> Self {
         let fixture = Self::new();
         let config = fixture.project.path().join(".dx");
@@ -534,6 +537,7 @@ fn sessions_delete_and_prune_require_confirmation_and_remove_only_selected_sessi
     assert!(fixture.session_exists("fresh"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_delete_refuses_active_sessions() {
     let fixture = Fixture::with_config();
@@ -602,6 +606,7 @@ async fn sessions_delete_refuses_active_sessions() {
     assert!(status.success(), "active headless run failed: {status}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_resumes_the_latest_session_and_headless_prints_no_resume_hint() {
     let fixture = Fixture::new();
@@ -653,6 +658,7 @@ async fn continue_resumes_the_latest_session_and_headless_prints_no_resume_hint(
     );
 }
 
+#[cfg(feature = "headless")]
 #[test]
 fn continue_without_saved_sessions_is_rejected() {
     let fixture = Fixture::new();
@@ -677,6 +683,7 @@ fn continue_without_saved_sessions_is_rejected() {
     assert!(stderr.contains("no saved sessions to continue"), "{stderr}");
 }
 
+#[cfg(feature = "headless")]
 #[test]
 fn continue_conflicts_with_resume_across_run() {
     let fixture = Fixture::new();
@@ -693,6 +700,7 @@ fn continue_conflicts_with_resume_across_run() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[test]
 fn continue_uses_active_messages_beyond_the_picker_preview() {
     use std::io::Write;
@@ -876,6 +884,7 @@ fn sessions_delete_and_prune_prompt_on_a_terminal_and_honor_the_answer() {
     assert!(!fixture.session_exists("old"));
 }
 
+#[cfg(feature = "tui")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_exit_prints_the_resume_command() {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -1057,21 +1066,24 @@ fn sessions_reject_a_backup_with_another_sessions_header() {
         assert!(stderr.contains("session id"), "{stderr}");
     }
 
-    // A rejected resume must not repair even a torn final record.
-    let journal = fixture.session_dir("backup").join("journal.jsonl");
-    let mut bytes = std::fs::read(&journal).unwrap();
-    bytes.push(b'{');
-    std::fs::write(&journal, &bytes).unwrap();
+    #[cfg(feature = "headless")]
+    {
+        // A rejected resume must not repair even a torn final record.
+        let journal = fixture.session_dir("backup").join("journal.jsonl");
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.push(b'{');
+        std::fs::write(&journal, &bytes).unwrap();
 
-    let refused = fixture
-        .command()
-        .args(["--resume", "backup", "run", "hello"])
-        .assert()
-        .failure()
-        .stdout("");
-    let stderr = stdout(&refused.get_output().stderr);
-    assert!(stderr.contains("session id"), "{stderr}");
-    assert_eq!(std::fs::read(journal).unwrap(), bytes);
+        let refused = fixture
+            .command()
+            .args(["--resume", "backup", "run", "hello"])
+            .assert()
+            .failure()
+            .stdout("");
+        let stderr = stdout(&refused.get_output().stderr);
+        assert!(stderr.contains("session id"), "{stderr}");
+        assert_eq!(std::fs::read(journal).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -1092,19 +1104,23 @@ fn sessions_resume_refuses_symlinked_journal_and_lock_without_touching_targets()
         }
         symlink(&target, dir.join(leaf)).unwrap();
 
-        let refused = fixture
-            .command()
-            .args(["--resume", "linked", "run", "hello"])
-            .assert()
-            .failure()
-            .stdout("");
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o644
-        );
-        assert_eq!(std::fs::read(&target).unwrap(), bytes);
-        let stderr = stdout(&refused.get_output().stderr);
-        assert!(stderr.contains("unsafe session storage"), "{stderr}");
+        #[cfg(feature = "headless")]
+        {
+            let refused = fixture
+                .command()
+                .args(["--resume", "linked", "run", "hello"])
+                .assert()
+                .failure()
+                .stdout("");
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), bytes);
+            let stderr = stdout(&refused.get_output().stderr);
+            assert!(stderr.contains("unsafe session storage"), "{stderr}");
+        }
+
         fixture
             .command()
             .args(["sessions", "delete", "linked", "--yes"])

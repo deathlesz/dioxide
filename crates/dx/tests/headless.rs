@@ -1,3 +1,4 @@
+#[cfg(feature = "headless")]
 #[path = "../../dx-sandbox/tests/support/codemode.rs"]
 mod codemode_fixture;
 mod support;
@@ -7,8 +8,10 @@ use std::time::Duration;
 use assert_cmd::Command;
 use predicates::prelude::PredicateBooleanExt;
 use serde_json::{Value, json};
+use support::{FakeServer, Reply};
+#[cfg(feature = "headless")]
 use support::{
-    FakeServer, Reply, chunked, reasoning_stream, text_stream, text_stream_with_usage, tool_stream,
+    chunked, reasoning_stream, text_stream, text_stream_with_usage, tool_stream,
     tool_stream_without_id,
 };
 use tempfile::TempDir;
@@ -43,6 +46,7 @@ impl Project {
     }
 
     /// Run with the project layer restricted, as an untrusted checkout does.
+    #[cfg(feature = "headless")]
     fn untrusted(mut self) -> Self {
         self.trusted = false;
 
@@ -69,6 +73,7 @@ impl Project {
         std::fs::write(self.path(relative), contents).expect("write file");
     }
 
+    #[cfg(feature = "headless")]
     fn read(&self, relative: &str) -> String {
         std::fs::read_to_string(self.path(relative)).expect("read file")
     }
@@ -132,6 +137,7 @@ impl Project {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diagnostics_correlate_requests_without_logging_content() {
     for (debug, fail) in [(false, false), (true, false), (false, true)] {
@@ -198,6 +204,7 @@ async fn diagnostics_correlate_requests_without_logging_content() {
     }
 }
 
+#[cfg(feature = "headless")]
 fn json_lines(stdout: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -208,6 +215,7 @@ fn json_lines(stdout: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "headless")]
 fn event_types(events: &[Value]) -> Vec<&str> {
     events
         .iter()
@@ -215,6 +223,7 @@ fn event_types(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_selection_rejects_bare_pins_before_dispatch() {
     let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
@@ -228,6 +237,7 @@ async fn model_selection_rejects_bare_pins_before_dispatch() {
     assert!(server.requests().is_empty());
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_saved_credentials_leave_repairable_journals_unchanged() {
     let server = FakeServer::start(vec![Reply::body(text_stream("yes"))]).await;
@@ -279,6 +289,7 @@ async fn missing_saved_credentials_leave_repairable_journals_unchanged() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_routes() {
     let server = FakeServer::start(vec![Reply::body(text_stream("yes"))]).await;
@@ -398,6 +409,7 @@ async fn qualified_models_send_only_the_id_and_resume_does_not_change_billing_ro
     assert_eq!(server.requests().len(), 1);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_state_root_fails_before_using_project_local_state() {
     let server = FakeServer::start(vec![Reply::sse(chunked(text_stream("unexpected"), 5))]).await;
@@ -818,6 +830,7 @@ async fn litellm_login_with_url_repairs_an_invalid_saved_url() {
     assert!(server.requests().is_empty());
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_resume_uses_only_the_sessions_saved_pin_or_a_configured_model() {
     let server = FakeServer::start(vec![
@@ -917,7 +930,11 @@ async fn subscription_commands_never_start_sign_in_implicitly() {
         ".dx/config.toml",
         "[provider]\nmodel = \"chatgpt:test-model\"\n",
     );
-    for args in [&["run", "hello"][..], &["models"][..]] {
+    for args in [
+        #[cfg(feature = "headless")]
+        &["run", "hello"][..],
+        &["models"][..],
+    ] {
         project
             .command()
             .env_remove("LITELLM_API_KEY")
@@ -938,6 +955,7 @@ async fn subscription_commands_never_start_sign_in_implicitly() {
         .stdout(predicates::str::contains("Signed out locally"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_headless_turn_applies_an_edit_and_streams_json() {
     let server = FakeServer::start(vec![
@@ -994,6 +1012,7 @@ async fn ordinary_headless_turn_applies_an_edit_and_streams_json() {
     assert_eq!(requests[1].body["messages"][3]["role"], json!("tool"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reasoning_is_jsonl_only_in_headless_output() {
     let server = FakeServer::start(vec![
@@ -1042,6 +1061,7 @@ async fn reasoning_is_jsonl_only_in_headless_output() {
     assert!(!stdout.contains("PRIVATE-REASONING"), "{stdout}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dangerous_headless_command_runs_without_approval_events() {
     let server = FakeServer::start(vec![
@@ -1085,6 +1105,7 @@ async fn a_dangerous_headless_command_runs_without_approval_events() {
     }));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn conditional_tools_are_offered_only_once_their_condition_holds() {
     let server = FakeServer::start(vec![
@@ -1176,6 +1197,7 @@ async fn conditional_tools_are_offered_only_once_their_condition_holds() {
 ///
 /// A run with no child never offers them, and a run that spawned one offers all
 /// five on its next request and names them in `<conditional_tools>`.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn member_tools_are_offered_only_once_a_member_exists() {
     const MEMBER_TOOLS: [&str; 5] = [
@@ -1267,6 +1289,7 @@ async fn member_tools_are_offered_only_once_a_member_exists() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_disabled_removes_a_conditional_tool_entirely() {
     let server = FakeServer::start(vec![
@@ -1338,6 +1361,7 @@ async fn tools_disabled_removes_a_conditional_tool_entirely() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_read_then_edit_applies_without_approval() {
     let server = FakeServer::start(vec![
@@ -1391,6 +1415,7 @@ async fn headless_read_then_edit_applies_without_approval() {
 /// zero per response, so the second step's call reused the first step's id. The
 /// agent loop treats a recorded id as a replay, so the second write never
 /// happened and its result said the call was already run.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn calls_without_a_provider_id_all_execute_in_one_turn() {
     let server = FakeServer::start(vec![
@@ -1439,6 +1464,7 @@ async fn calls_without_a_provider_id_all_execute_in_one_turn() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_background_commands_are_cleaned_up_at_turn_end() {
     let pid_file = std::env::temp_dir().join(format!(
@@ -1490,6 +1516,7 @@ async fn process_background_commands_are_cleaned_up_at_turn_end() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_output_streams_answers_and_tool_activity() {
     let server = FakeServer::start(vec![
@@ -1521,10 +1548,13 @@ async fn text_output_streams_answers_and_tool_activity() {
     assert!(stdout.contains("all done"), "{stdout}");
 }
 
+#[cfg(feature = "headless")]
 const FABRICATED_REPLY: &str = "<tool_result name=\"ask_user_question\">\n</tool_result>";
+#[cfg(feature = "headless")]
 const FABRICATED_WARNING: &str = "the model wrote a `<tool_result>` block as text instead of \
                                  calling a tool; nothing was dispatched";
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_output_reports_fabricated_tool_markup_as_a_warning() {
     let server = FakeServer::start(vec![Reply::body(text_stream(FABRICATED_REPLY))]).await;
@@ -1551,6 +1581,7 @@ async fn text_output_reports_fabricated_tool_markup_as_a_warning() {
     assert!(stdout.contains("<tool_result"), "{stdout}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_output_reports_fabricated_tool_markup_as_a_warning() {
     let server = FakeServer::start(vec![Reply::body(text_stream(FABRICATED_REPLY))]).await;
@@ -1577,6 +1608,7 @@ async fn json_output_reports_fabricated_tool_markup_as_a_warning() {
     assert_eq!(warning["event"]["message"], json!(FABRICATED_WARNING));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_prompt_can_arrive_on_stdin() {
     let server = FakeServer::start(vec![Reply::body(text_stream("from stdin"))]).await;
@@ -1599,6 +1631,7 @@ async fn the_prompt_can_arrive_on_stdin() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn system_prompt_is_sent_with_the_builtin_and_project_instructions() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -1647,6 +1680,7 @@ async fn system_prompt_is_sent_with_the_builtin_and_project_instructions() {
     assert_eq!(messages[1]["content"], json!("hello"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nested_launch_sends_nearest_instructions_and_separate_user_layer() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -1685,6 +1719,7 @@ async fn nested_launch_sends_nearest_instructions_and_separate_user_layer() {
     assert!(project.contains("/sub/CLAUDE.md") && project.contains("NEAREST-SENTINEL"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_startup_mode_carries_no_mode_change_notice() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -1712,6 +1747,7 @@ async fn a_startup_mode_carries_no_mode_change_notice() {
     assert!(!system.contains("switched this session"), "{system}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_catalog_dispatches_before_refresh_and_uses_cached_limits() {
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -1759,6 +1795,7 @@ async fn warm_catalog_dispatches_before_refresh_and_uses_cached_limits() {
     assert_eq!(server.models_requests(), 2);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_proxy_routes_catalog_and_chat() {
     for mode in ["explicit", "env", "bypass"] {
@@ -1994,6 +2031,7 @@ async fn a_missing_api_key_is_reported_without_calling_the_provider() {
     assert!(server.requests().is_empty());
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_model_is_a_usage_error() {
     let server = FakeServer::start(vec![Reply::json("{}")]).await;
@@ -2042,6 +2080,7 @@ async fn a_missing_model_is_a_usage_error() {
     assert!(server.requests().is_empty());
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_trust_user_config_can_select_the_endpoint() {
     let server = FakeServer::start(vec![
@@ -2077,6 +2116,7 @@ async fn config_trust_user_config_can_select_the_endpoint() {
     assert_eq!(server.requests().len(), 2);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_trust_project_endpoint_is_ignored() {
     let trusted = FakeServer::start(vec![
@@ -2143,6 +2183,7 @@ async fn config_trust_project_endpoint_is_ignored() {
     assert!(!stderr.contains(&untrusted.base_url()), "{stderr}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_trust_explicit_config_can_select_the_endpoint() {
     let server = FakeServer::start(vec![
@@ -2190,6 +2231,7 @@ async fn config_trust_explicit_config_can_select_the_endpoint() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_trust_environment_approval_setting_is_ignored() {
     let server = FakeServer::start(vec![
@@ -2223,6 +2265,7 @@ async fn config_trust_environment_approval_setting_is_ignored() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_sections_in_both_layers_warn_as_unknown() {
     let server = FakeServer::start(vec![
@@ -2266,6 +2309,7 @@ async fn approval_sections_in_both_layers_warn_as_unknown() {
     assert_eq!(warnings, 2, "{stderr}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_failures_are_actionable_and_nonzero() {
     let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
@@ -2298,6 +2342,7 @@ async fn provider_failures_are_actionable_and_nonzero() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_credentials_fail_before_a_session_or_provider_request() {
     let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
@@ -2360,6 +2405,7 @@ async fn missing_credentials_fail_before_a_session_or_provider_request() {
     assert_eq!(server.models_requests(), 0);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_failure_uses_startup_contract_without_mutating_the_journal() {
     let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
@@ -2410,6 +2456,7 @@ async fn resume_failure_uses_startup_contract_without_mutating_the_journal() {
     assert_eq!(server.requests().len(), 1);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mid_turn_failure_is_reported_once_and_kept_in_session_history() {
     let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
@@ -2471,6 +2518,7 @@ async fn mid_turn_failure_is_reported_once_and_kept_in_session_history() {
     assert_eq!(journal_records(&journal, "model_attempt").len(), 1);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mid_turn_failure_in_text_mode_is_reported_once_on_stdout() {
     let server = FakeServer::start(vec![Reply::status(401, "{\"error\":\"bad key\"}")]).await;
@@ -2496,6 +2544,7 @@ async fn mid_turn_failure_in_text_mode_is_reported_once_on_stdout() {
     assert!(stdout.contains("authentication"), "{stdout}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn redirected_stderr_has_no_ansi_at_warn_verbosity() {
     let server = FakeServer::start_with_models_reply(
@@ -2524,6 +2573,7 @@ async fn redirected_stderr_has_no_ansi_at_warn_verbosity() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_catalog_failure_warns_and_the_turn_uses_fallback_limits() {
     let server = FakeServer::start_with_models_reply(
@@ -2565,23 +2615,7 @@ async fn a_catalog_failure_warns_and_the_turn_uses_fallback_limits() {
     assert_eq!(requests[0].body["max_tokens"], json!(3276));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn help_mentions_both_entry_points() {
-    let output = Command::cargo_bin("dx")
-        .expect("dx binary")
-        .arg("--help")
-        .output()
-        .expect("run dx");
-
-    assert!(output.status.success());
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    assert!(stdout.contains("run"), "{stdout}");
-    assert!(stdout.contains("models"), "{stdout}");
-    assert!(stdout.contains("--config"), "{stdout}");
-}
-
+#[cfg(feature = "tui")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tui_refuses_to_start_without_a_terminal() {
     let output = Command::cargo_bin("dx")
@@ -2596,9 +2630,14 @@ async fn the_tui_refuses_to_start_without_a_terminal() {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(stderr.contains("needs a terminal"), "{stderr}");
-    assert!(stderr.contains("dx run"), "{stderr}");
+    assert_eq!(
+        stderr.contains("dx run"),
+        cfg!(feature = "headless"),
+        "{stderr}"
+    );
 }
 
+#[cfg(feature = "headless")]
 fn session_id(project: &Project) -> String {
     let output = project
         .command()
@@ -2617,6 +2656,7 @@ fn session_id(project: &Project) -> String {
     sessions[0]["id"].as_str().expect("session id").to_owned()
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_and_usage_are_offline_after_a_turn() {
     let server = FakeServer::start(vec![Reply::body(text_stream_with_usage(
@@ -3576,6 +3616,7 @@ async fn sessions_hides_journals_that_hold_no_prompt() {
     assert!(!table.contains("session-no-prompt"), "{table}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_restores_history_and_requires_the_original_root() {
     let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
@@ -3643,6 +3684,7 @@ async fn resume_restores_history_and_requires_the_original_root() {
     );
 }
 
+#[cfg(feature = "headless")]
 async fn resume_probe(
     initial_args: &[&str],
     resume_env: Option<(&str, &str)>,
@@ -3719,6 +3761,7 @@ async fn resume_probe(
     (system, project.read("app.txt"), denied)
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_never_widens_a_plan_mode_from_the_environment_or_configuration() {
     // (label, initial args, resume env, resume config, resume args, expect plan)
@@ -3786,6 +3829,7 @@ async fn resume_never_widens_a_plan_mode_from_the_environment_or_configuration()
 /// provider request, so a coding swarm cannot be put under a plan root (or
 /// driven headlessly at all) through a mode change. A finished swarm is
 /// history and resumes normally.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn active_swarm_resume_is_refused_before_mutation_and_finished_history_resumes() {
     let server = FakeServer::start(vec![Reply::body(text_stream("first answer"))]).await;
@@ -3902,6 +3946,7 @@ async fn active_swarm_resume_is_refused_before_mutation_and_finished_history_res
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_mode_denies_edits_and_presents_a_plan_without_switching_modes() {
     let server = FakeServer::start(vec![
@@ -3970,6 +4015,7 @@ async fn plan_mode_denies_edits_and_presents_a_plan_without_switching_modes() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_questions_report_input_required_and_plan_shell_fails_closed() {
     let server = FakeServer::start(vec![Reply::body(tool_stream(
@@ -4036,6 +4082,7 @@ async fn headless_questions_report_input_required_and_plan_shell_fails_closed() 
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn images_are_serialized_and_survive_removing_the_original_file() {
     let server = FakeServer::start(vec![Reply::body(text_stream("seen"))]).await;
@@ -4100,8 +4147,10 @@ async fn images_are_serialized_and_survive_removing_the_original_file() {
     );
 }
 
+#[cfg(feature = "headless")]
 const UNSUPPORTED_IMAGE_MESSAGE: &str = "model is not available: model `vendor/test-model` does not accept image input; remove the attachment or choose an image-capable model";
 
+#[cfg(feature = "headless")]
 fn assert_one_error_line(stdout: &str, expected: &str) {
     let errors: Vec<_> = stdout
         .lines()
@@ -4116,6 +4165,7 @@ fn assert_one_error_line(stdout: &str, expected: &str) {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
     // The guard has to look at what the request carries, not just at what a user
@@ -4169,6 +4219,7 @@ async fn a_model_that_cannot_see_images_refuses_one_a_tool_returned() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_tool_image_is_one_jsonl_error_without_a_second_request() {
     let models = json!({
@@ -4247,6 +4298,7 @@ async fn a_refused_tool_image_is_one_jsonl_error_without_a_second_request() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_image_models_and_oversized_attachments_fail_clearly() {
     let models = json!({
@@ -4324,6 +4376,7 @@ async fn unsupported_image_models_and_oversized_attachments_fail_clearly() {
     );
 }
 
+#[cfg(feature = "headless")]
 fn test_png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
 
@@ -4337,6 +4390,7 @@ fn test_png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_reads_and_shell_keep_the_sandbox_boundary() {
     let outside = tempfile::Builder::new()
@@ -4424,6 +4478,7 @@ async fn plan_reads_and_shell_keep_the_sandbox_boundary() {
 
 /// `bash` from `PATH`, so the fixture is launched explicitly rather than
 /// through its shebang: a Nix build sandbox has no `/usr/bin/env`.
+#[cfg(feature = "headless")]
 fn bash_on_path() -> String {
     let path = std::env::var("PATH").expect("PATH must be set");
 
@@ -4436,6 +4491,7 @@ fn bash_on_path() -> String {
 }
 
 /// The fake MCP stdio server shipped with `dx-mcp`.
+#[cfg(feature = "headless")]
 fn mcp_server_script() -> std::path::PathBuf {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../dx-mcp/tests/support/fake_server.sh");
@@ -4617,6 +4673,7 @@ async fn trust_can_be_revoked_even_if_the_project_config_is_invalid() {
     assert!(server.requests().is_empty());
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_untrusted_project_cannot_define_an_mcp_server() {
     let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
@@ -4670,6 +4727,7 @@ async fn an_untrusted_project_cannot_define_an_mcp_server() {
     assert!(!trust_file(&project).exists(), "no decision was recorded");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trusted_project_defines_a_server_that_runs() {
     let server = FakeServer::start(vec![
@@ -4719,6 +4777,7 @@ async fn a_trusted_project_defines_a_server_that_runs() {
     assert_eq!(result["event"]["content"], json!("echoed"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_trusted_project_is_untrusted_again_when_its_config_changes() {
     let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
@@ -4765,6 +4824,7 @@ async fn a_trusted_project_is_untrusted_again_when_its_config_changes() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_trust_flag_applies_a_project_layer_without_recording_it() {
     let server = FakeServer::start(vec![Reply::body(text_stream("plain run"))]).await;
@@ -4805,6 +4865,7 @@ async fn the_trust_flag_applies_a_project_layer_without_recording_it() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
     let server = FakeServer::start(vec![
@@ -4850,6 +4911,7 @@ async fn an_unoffered_mcp_tool_can_still_be_called_by_known_name() {
     assert_eq!(result["event"]["content"], json!("echoed"));
 }
 
+#[cfg(feature = "headless")]
 fn stage_executable(source: &std::path::Path, destination: &std::path::Path) {
     // Copy in a separate process. A writable fd opened in this test process
     // could be inherited by a parallel test's fork before exec, leaving the
@@ -4863,6 +4925,7 @@ fn stage_executable(source: &std::path::Path, destination: &std::path::Path) {
     assert!(status.success(), "stage {source:?} at {destination:?}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_nested_messages() {
     let Some(worker) = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER") else {
@@ -5001,6 +5064,7 @@ async fn codemode_runs_audited_file_and_deferred_mcp_calls_without_leaking_neste
 
 /// A nested shell inherits the plan boundary exactly like a direct call: it
 /// runs inside the sandbox, cannot write, and reports that it was sandboxed.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codemode_nested_shells_inherit_the_plan_mode_sandbox() {
     let Some(worker) = codemode_fixture::fixture("DX_TEST_CODEMODE_WORKER") else {
@@ -5062,6 +5126,7 @@ async fn codemode_nested_shells_inherit_the_plan_mode_sandbox() {
     assert_eq!(outer["content"], r#"[true,true,true,true]"#, "{events:?}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codemode_rejects_bad_siblings_and_keeps_direct_tools_working() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -5152,6 +5217,7 @@ async fn codemode_rejects_bad_siblings_and_keeps_direct_tools_working() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codemode_refuses_without_isolation_or_when_disabled_and_keeps_direct_schemas() {
     for disabled in [false, true] {
@@ -5197,6 +5263,7 @@ async fn codemode_refuses_without_isolation_or_when_disabled_and_keeps_direct_sc
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_tool_search_controls_wire_visibility_without_remote_dispatch() {
     for eager in [false, true] {
@@ -5268,6 +5335,7 @@ async fn mcp_tool_search_controls_wire_visibility_without_remote_dispatch() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_search_uses_its_own_selection_without_inheriting_parent_activation() {
     let server = FakeServer::start(vec![
@@ -5341,6 +5409,7 @@ async fn child_search_uses_its_own_selection_without_inheriting_parent_activatio
     assert_eq!(remote(parents.last().unwrap()), ["mcp__fake__echo"]);
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_mcp_server_is_reported_and_the_turn_still_runs() {
     let server = FakeServer::start(vec![Reply::body(text_stream("still worked"))]).await;
@@ -5382,6 +5451,7 @@ async fn a_failing_mcp_server_is_reported_and_the_turn_still_runs() {
     }));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_untrusted_local_mcp_server_is_skipped_in_plan_mode() {
     // A local server runs in plan mode only when configured `plan =
@@ -5456,6 +5526,7 @@ async fn an_untrusted_local_mcp_server_is_skipped_in_plan_mode() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_trusted_for_planning_runs_in_plan_mode() {
     // A local server in plan mode runs inside the planning sandbox, which a Nix
@@ -5515,6 +5586,7 @@ async fn a_server_trusted_for_planning_runs_in_plan_mode() {
     assert_eq!(result["event"]["content"], json!("echoed"));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_usage_is_unknown_and_the_ledger_can_be_rebuilt() {
     let server = FakeServer::start(vec![Reply::body(text_stream("no usage reported"))]).await;
@@ -5603,6 +5675,7 @@ async fn missing_usage_is_unknown_and_the_ledger_can_be_rebuilt() {
     assert_eq!(entries[0]["cost_usd"], Value::Null, "{entries:?}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dangerous_shell_command_runs_without_a_flag() {
     let server = FakeServer::start(vec![
@@ -5641,6 +5714,7 @@ async fn a_dangerous_shell_command_runs_without_a_flag() {
     }));
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_file_returns_a_screenshot_the_model_can_see() {
     // The whole point of image reading: the bytes must reach the model as an
@@ -5718,6 +5792,7 @@ async fn read_file_returns_a_screenshot_the_model_can_see() {
     assert!(project.path("shot.png").exists(), "the source is untouched");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tool_returned_image_survives_a_resumed_session() {
     // The attachment lives in session state, so a resume that no longer has the
@@ -5775,6 +5850,7 @@ async fn a_tool_returned_image_survives_a_resumed_session() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn writes_outside_the_project_run_without_approval() {
     let outside = tempfile::Builder::new()
@@ -5804,6 +5880,7 @@ async fn writes_outside_the_project_run_without_approval() {
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "written");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removed_authorization_flags_are_rejected() {
     let server = FakeServer::start(vec![Reply::json("{}")]).await;
@@ -5824,6 +5901,7 @@ async fn removed_authorization_flags_are_rejected() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plan_mode_shell_remains_sandboxed_and_fails_closed_without_one() {
     let server = FakeServer::start(vec![
@@ -5872,6 +5950,7 @@ async fn plan_mode_shell_remains_sandboxed_and_fails_closed_without_one() {
     assert!(content.contains("sandbox"), "{content}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reasoning_effort_from_config_is_sent_to_the_provider() {
     let server = FakeServer::start(vec![Reply::body(text_stream("done"))]).await;
@@ -5953,6 +6032,7 @@ fn commit_skill_repository(repo: &std::path::Path, message: &str) -> String {
     run_git(repo, &["rev-parse", "HEAD"])
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_prompt_lists_installed_skills_and_the_skill_tool() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -5997,6 +6077,7 @@ async fn the_prompt_lists_installed_skills_and_the_skill_tool() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_skill_messages_precede_the_prompt() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -6028,6 +6109,7 @@ async fn explicit_skill_messages_precede_the_prompt() {
     assert!(skill.contains("Check the change."), "{skill}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_skill_is_usage_without_contacting_the_provider() {
     let server = FakeServer::start(Vec::new()).await;
@@ -6059,6 +6141,7 @@ async fn an_unknown_skill_is_usage_without_contacting_the_provider() {
     assert_eq!(entries, 0, "an unknown skill created a session");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_skill_cannot_widen_plan_mode_policy() {
     let server = FakeServer::start(vec![
@@ -6132,6 +6215,7 @@ async fn a_skill_cannot_widen_plan_mode_policy() {
     assert!(denied, "the write was not denied: {events:?}");
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_warnings_go_to_stderr_and_stdout_stays_json() {
     let server = FakeServer::start(vec![Reply::body(text_stream("ok"))]).await;
@@ -6241,6 +6325,7 @@ async fn skills_list_prints_a_table_or_an_empty_note() {
     );
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn text_output_neutralizes_terminal_controls_while_json_escapes_them() {
     async fn run(project: &mut Project, format: &[&str]) -> std::process::Output {
@@ -6426,6 +6511,7 @@ async fn skills_install_and_update_round_trip_from_a_local_repository() {
 }
 
 /// Wait until the run has created its journal, and return its path.
+#[cfg(feature = "headless")]
 fn wait_for_journal(project: &Project) -> std::path::PathBuf {
     let sessions = project.state().join("sessions");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -6452,6 +6538,7 @@ fn wait_for_journal(project: &Project) -> std::path::PathBuf {
 }
 
 /// Append one raw journal record, as the build that wrote it would have.
+#[cfg(feature = "headless")]
 fn append_journal(path: &std::path::Path, record: &str) {
     use std::io::Write;
 
@@ -6464,6 +6551,7 @@ fn append_journal(path: &std::path::Path, record: &str) {
 }
 
 /// Wait until a file contains `needle`, bounded so a broken turn fails fast.
+#[cfg(feature = "headless")]
 fn wait_for_file_contains(path: &std::path::Path, needle: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
@@ -6487,6 +6575,7 @@ fn wait_for_file_contains(path: &std::path::Path, needle: &str) {
 }
 
 /// Wait until a member's request has reached the server.
+#[cfg(feature = "headless")]
 fn wait_for_child_request(server: &FakeServer) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
@@ -6510,6 +6599,7 @@ fn wait_for_child_request(server: &FakeServer) {
 }
 
 /// Wait until the server has received at least one request.
+#[cfg(feature = "headless")]
 fn wait_for_requests(server: &FakeServer) {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
 
@@ -6529,6 +6619,7 @@ fn wait_for_requests(server: &FakeServer) {
 
 /// Wait for a spawned process with a hard deadline, so a cleanup bug fails the
 /// test instead of hanging the suite.
+#[cfg(feature = "headless")]
 fn wait_with_output_bounded(
     mut child: std::process::Child,
     timeout: Duration,
@@ -6552,6 +6643,7 @@ fn wait_with_output_bounded(
 }
 
 /// The root journal's records of one kind, oldest first.
+#[cfg(feature = "headless")]
 fn journal_records(journal: &std::path::Path, kind: &str) -> Vec<Value> {
     std::fs::read_to_string(journal)
         .unwrap_or_default()
@@ -6563,6 +6655,7 @@ fn journal_records(journal: &std::path::Path, kind: &str) -> Vec<Value> {
 
 /// Every `/swarm` command is a usage error in headless execution before any
 /// work, with guidance to the terminal interface.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swarm_commands_are_refused_in_headless_with_terminal_guidance() {
     let server = FakeServer::start(vec![Reply::body(text_stream("unexpected"))]).await;
@@ -6609,6 +6702,7 @@ async fn swarm_commands_are_refused_in_headless_with_terminal_guidance() {
 }
 
 /// A run without a swarm is the one turn it always was.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_headless_run_carries_no_swarm_completion_event() {
     let server = FakeServer::start(vec![Reply::body(text_stream("hello"))]).await;
@@ -6640,6 +6734,7 @@ async fn a_plain_headless_run_carries_no_swarm_completion_event() {
 
 /// SIGTERM while waiting for a model answer exits 143 without hanging on the
 /// gated reply, and leaves a resumable journal.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_while_idle_exits_cleanly_and_the_session_resumes() {
     let gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6705,6 +6800,7 @@ async fn sigterm_while_idle_exits_cleanly_and_the_session_resumes() {
 
 /// SIGTERM with a working child still publishes its pause state and warning
 /// into the healthy output tail before closing, without replaying it on resume.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_with_working_child_publishes_pause_tail_and_never_replays_it() {
     let child_gate = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -6809,6 +6905,7 @@ async fn sigterm_with_working_child_publishes_pause_tail_and_never_replays_it() 
 
 /// SIGTERM mid-tool cancels the in-flight call, records it indeterminate and
 /// never replays it on resume.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_during_a_tool_records_indeterminate_and_never_replays_it() {
     let marker_dir = TempDir::new().expect("marker dir");

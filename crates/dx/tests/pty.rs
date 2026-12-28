@@ -1178,7 +1178,7 @@ async fn warm_catalog_does_not_bypass_the_mcp_startup_gate() {
 
     assert!(
         session.wait_for(
-            "waiting for MCP servers before running this prompt",
+            "Waiting for MCP servers before running this prompt",
             Duration::from_secs(10)
         ),
         "the prompt was not held while MCP startup was pending: {:?}",
@@ -3423,7 +3423,7 @@ async fn a_failed_resume_keeps_the_current_session_journal_active() {
     session.send(b"/resume missing-session\r");
 
     assert!(
-        session.wait_for("cannot resume session", Duration::from_secs(20)),
+        session.wait_for("Cannot resume session", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -3623,6 +3623,7 @@ async fn resuming_a_session_restores_its_transcript() {
 /// An explicit session id is portable across the CLI and the TUI: each
 /// frontend resumes the same journal, history travels with it, and a resumed
 /// run emits only its own turn's deltas.
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_frontend_resume_round_trip() {
     let server = FakeServer::start(vec![
@@ -5413,7 +5414,7 @@ async fn process_reports_list_view_and_kill_a_background_command() {
     session.send(b"\r");
 
     assert!(
-        session.wait_for("process-1 stopped", Duration::from_secs(20)),
+        session.wait_for("Process-1 stopped", Duration::from_secs(20)),
         "the stop was never reported: {:?}",
         session.screen
     );
@@ -6135,7 +6136,7 @@ async fn a_stopped_process_produces_no_notice() {
     session.send(b"\r");
 
     assert!(
-        session.wait_for("process-1 stopped", Duration::from_secs(20)),
+        session.wait_for("Process-1 stopped", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -8666,7 +8667,7 @@ async fn an_empty_handoff_keeps_the_original_session_active() {
 
     session.send(b"/handoff\r");
     assert!(
-        session.wait_for("the handoff produced no brief", Duration::from_secs(20)),
+        session.wait_for("The handoff produced no brief", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );

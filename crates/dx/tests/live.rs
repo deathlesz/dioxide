@@ -29,7 +29,9 @@ use dx_core::usage::{Decimal, Usage};
 use dx_opencode::OpenCodeGoClient;
 use dx_openrouter::OpenRouterClient;
 use futures_util::StreamExt;
+#[cfg(feature = "headless")]
 use serde_json::Value;
+#[cfg(feature = "headless")]
 use tempfile::TempDir;
 
 /// Whether the live suite may spend money.
@@ -104,6 +106,7 @@ impl Route {
     }
 
     /// The pinned `route:model` spelling a headless run selects.
+    #[cfg(feature = "headless")]
     fn pin(self) -> String {
         format!("{}:{}", self.label(), self.model())
     }
@@ -369,11 +372,13 @@ async fn a_live_tool_round_trip_completes() {
 ///
 /// Live runs talk to the real endpoints, so the developer's own config and state
 /// must stay out of the way and nothing may be left behind afterwards.
+#[cfg(feature = "headless")]
 struct LiveProject {
     dir: TempDir,
     home: TempDir,
 }
 
+#[cfg(feature = "headless")]
 impl LiveProject {
     fn new() -> Self {
         let dir = TempDir::new().expect("project dir");
@@ -446,6 +451,7 @@ impl LiveProject {
     }
 }
 
+#[cfg(feature = "headless")]
 fn json_lines(stdout: &[u8]) -> Vec<Value> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -459,6 +465,7 @@ fn json_lines(stdout: &[u8]) -> Vec<Value> {
 
 /// Every usage record in the run, including a child's, which arrives wrapped in
 /// the parent's event stream.
+#[cfg(feature = "headless")]
 fn usage_records(events: &[Value]) -> Vec<&Value> {
     fn walk<'a>(event: &'a Value, records: &mut Vec<&'a Value>) {
         if event["type"] == "usage_recorded" {
@@ -483,10 +490,12 @@ fn usage_records(events: &[Value]) -> Vec<&Value> {
     records
 }
 
+#[cfg(feature = "headless")]
 fn recorded_spend(record: &Value) -> Option<Decimal> {
     record["cost_usd"].as_str().and_then(Decimal::parse)
 }
 
+#[cfg(feature = "headless")]
 fn total_spend<'a>(records: impl IntoIterator<Item = &'a Value>) -> Decimal {
     records
         .into_iter()
@@ -494,6 +503,7 @@ fn total_spend<'a>(records: impl IntoIterator<Item = &'a Value>) -> Decimal {
         .fold(Decimal::zero(), Decimal::plus)
 }
 
+#[cfg(feature = "headless")]
 #[test]
 fn a_live_headless_run_creates_a_file_and_records_its_spend() {
     for (route, _key) in live_routes() {
@@ -588,6 +598,7 @@ fn a_live_headless_run_creates_a_file_and_records_its_spend() {
     }
 }
 
+#[cfg(feature = "headless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_spawned_child_records_the_spend_its_turn_made() {
     // Only the first route that has a key and reports a charge: a child inherits
