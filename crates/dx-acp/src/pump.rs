@@ -321,17 +321,16 @@ impl PumpRun {
                 truncated,
                 reset,
             } => {
-                if let Some(call_id) = self.process_calls.get(&process_id).cloned() {
-                    let _ = reset;
-                    if !chunk.is_empty() {
-                        let text = if truncated {
-                            format!("{chunk}\n(truncated)")
-                        } else {
-                            chunk
-                        };
-                        self.send(OutUpdate::ToolProgressChunk { id: call_id, text })
-                            .await;
-                    }
+                if let Some(call_id) = self.process_calls.get(&process_id)
+                    && !chunk.is_empty()
+                {
+                    self.send(OutUpdate::tool_progress(
+                        call_id.clone(),
+                        chunk,
+                        truncated,
+                        reset,
+                    ))
+                    .await;
                 }
             }
             SessionTransition::SessionChanged { .. }
@@ -563,15 +562,13 @@ impl PumpRun {
                 if chunk.is_empty() {
                     return;
                 }
-                let text = if truncated {
-                    format!("{chunk}\n(truncated)")
-                } else {
-                    chunk
-                };
-                self.send(OutUpdate::ToolProgressChunk {
-                    id: tracked.tool_call_id,
-                    text,
-                })
+
+                self.send(OutUpdate::tool_progress(
+                    tracked.tool_call_id,
+                    chunk,
+                    truncated,
+                    false,
+                ))
                 .await;
             }
             AgentEvent::ToolResult {

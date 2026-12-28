@@ -106,9 +106,10 @@ pub(crate) enum OutUpdate {
     },
     ToolCallStart(ToolCallData),
     ToolCallUpdate(ToolCallPatch),
-    ToolProgressChunk {
+    ToolProgress {
         id: String,
         text: String,
+        reset: bool,
     },
     Plan {
         markdown: String,
@@ -125,6 +126,18 @@ pub(crate) enum OutUpdate {
         error: Option<String>,
     },
     ReplayComplete,
+}
+
+impl OutUpdate {
+    pub(crate) fn tool_progress(id: String, chunk: String, truncated: bool, reset: bool) -> Self {
+        let text = if truncated {
+            format!("{chunk}\n(truncated)")
+        } else {
+            chunk
+        };
+
+        Self::ToolProgress { id, text, reset }
+    }
 }
 
 pub(crate) fn send_update(
@@ -507,7 +520,7 @@ pub(crate) fn to_v1_updates(update: OutUpdate) -> Vec<v1::SessionUpdate> {
                 patch.id, fields,
             )));
         }
-        OutUpdate::ToolProgressChunk { id, text } => {
+        OutUpdate::ToolProgress { id, text, .. } => {
             let fields = v1::ToolCallUpdateFields::new()
                 .status(v1::ToolCallStatus::InProgress)
                 .content(vec![tool_content_v1(OutContent::Text(text))]);
@@ -631,10 +644,16 @@ pub(crate) fn to_v2_updates(update: OutUpdate) -> Vec<v2::SessionUpdate> {
 
             updates.push(v2::SessionUpdate::ToolCallUpdate(call));
         }
-        OutUpdate::ToolProgressChunk { id, text } => {
-            updates.push(v2::SessionUpdate::ToolCallContentChunk(
-                v2::ToolCallContentChunk::new(id, tool_content_v2(OutContent::Text(text))),
-            ));
+        OutUpdate::ToolProgress { id, text, reset } => {
+            let content = tool_content_v2(OutContent::Text(text));
+
+            updates.push(if reset {
+                v2::SessionUpdate::ToolCallUpdate(
+                    v2::ToolCallUpdate::new(id).content(vec![content]),
+                )
+            } else {
+                v2::SessionUpdate::ToolCallContentChunk(v2::ToolCallContentChunk::new(id, content))
+            });
         }
         OutUpdate::Plan { markdown } => {
             updates.push(v2::SessionUpdate::PlanUpdate(v2::PlanUpdate::new(
@@ -671,6 +690,54 @@ pub(crate) fn to_v2_updates(update: OutUpdate) -> Vec<v2::SessionUpdate> {
 mod tests {
     use super::*;
     use dx_core::tool::FileFacts;
+
+    #[test]
+    fn process_progress_reset_replaces_v2_content_between_deltas() {
+        for (snapshot, truncated, expected) in [
+            ("abcdef", false, "abcdef"),
+            ("def", true, "def\n(truncated)"),
+        ] {
+            let mut content = Vec::new();
+            for (chunk, truncated, reset) in [
+                ("abc", false, false),
+                (snapshot, truncated, true),
+                ("ghi", false, false),
+            ] {
+                let update =
+                    OutUpdate::tool_progress("call".into(), chunk.into(), truncated, reset);
+                match to_v2_updates(update).as_slice() {
+                    [v2::SessionUpdate::ToolCallContentChunk(delta)] => {
+                        content.push(delta.content.clone())
+                    }
+                    [v2::SessionUpdate::ToolCallUpdate(patch)] => {
+                        content.clone_from(patch.content.value().unwrap())
+                    }
+                    other => panic!("unexpected progress: {other:?}"),
+                }
+            }
+
+            assert_eq!(
+                content,
+                [expected, "ghi"].map(|text| tool_content_v2(OutContent::Text(text.into())))
+            );
+        }
+    }
+
+    #[test]
+    fn process_progress_always_replaces_v1_content() {
+        for (chunk, reset) in [("abc", false), ("abcdef", true), ("ghi", false)] {
+            let update = OutUpdate::tool_progress("call".into(), chunk.into(), false, reset);
+            let updates = to_v1_updates(update);
+            let [v1::SessionUpdate::ToolCallUpdate(patch)] = updates.as_slice() else {
+                panic!("expected a replacement");
+            };
+
+            assert_eq!(
+                patch.fields.content,
+                Some(vec![tool_content_v1(OutContent::Text(chunk.into()))])
+            );
+        }
+    }
 
     #[test]
     fn stop_reasons_map_for_both_protocol_versions() {
