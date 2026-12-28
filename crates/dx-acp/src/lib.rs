@@ -183,6 +183,93 @@ mod tests {
         .expect("prompt worker reached barrier");
     }
 
+    fn write_listing_journal(paths: &StatePaths, id: &str, project: &std::path::Path, at: u64) {
+        let dir = paths.sessions.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lines = vec![
+            json!({
+                "v": 1,
+                "at": at,
+                "kind": "header",
+                "session_id": id,
+                "project_root": project.to_string_lossy(),
+                "created_at": at,
+                "model": null,
+                "mode": "coding"
+            })
+            .to_string(),
+        ];
+
+        for index in 0..24 {
+            lines.push(
+                json!({
+                    "v": 1,
+                    "at": at + index,
+                    "kind": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{
+                            "kind": "text",
+                            "text": format!("history message {index} with enough padding to decode")
+                        }]
+                    }
+                })
+                .to_string(),
+            );
+        }
+
+        std::fs::write(dir.join("journal.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_list_and_cancel_do_not_wait_for_the_history_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut peer = initialized_peer(&dir, 1).await;
+        let (sid, _) = open_session(&mut peer, 2, &project).await;
+        let session = peer.server.get_session(&sid).unwrap();
+
+        for index in 0..256u64 {
+            write_listing_journal(
+                &peer.server.options.paths,
+                &format!("history-{index:04}"),
+                &project,
+                100 + index * 100,
+            );
+        }
+
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listed = {
+            let server = peer.server.clone();
+            let project = project.clone();
+            let order = order.clone();
+            async move {
+                let rows = session::list_sessions(&server, Some(&project), false)
+                    .await
+                    .unwrap();
+                order.lock().unwrap().push("list");
+                rows
+            }
+        };
+        let cancel = {
+            let session = session.clone();
+            let order = order.clone();
+            async move {
+                session.cancel_session().await;
+                order.lock().unwrap().push("cancel");
+            }
+        };
+
+        let (rows, ()) = tokio::join!(listed, cancel);
+
+        assert_eq!(*order.lock().unwrap(), ["cancel", "list"]);
+        assert_eq!(rows.len(), 256);
+        assert_eq!(rows.first().unwrap().id, "history-0255");
+        assert_eq!(rows.last().unwrap().id, "history-0000");
+        peer.finish().await;
+    }
+
     #[tokio::test]
     async fn image_admission_rejects_oversize_and_full_queue_behind_blocked_turn() {
         for version in [1, 2] {

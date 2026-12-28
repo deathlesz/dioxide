@@ -110,6 +110,7 @@ fn mode_option(mode: Mode) -> ConfigOption {
 }
 
 fn model_option(view: &ConfigView) -> Option<ConfigOption> {
+    let current = view.current_pin()?;
     let mut choices = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
 
@@ -143,7 +144,6 @@ fn model_option(view: &ConfigView) -> Option<ConfigOption> {
         });
     }
 
-    let current = view.current_pin()?;
     if seen.insert(current.clone()) {
         let model = view.model.trim();
         let provider_label = view

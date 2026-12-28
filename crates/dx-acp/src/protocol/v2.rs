@@ -276,7 +276,7 @@ async fn handle_list_sessions(
     responder: Responder<schema::ListSessionsResponse>,
 ) -> Result<(), Error> {
     let cwd = request.cwd.as_ref().map(|cwd| cwd.as_ref());
-    match list_sessions(&server, cwd, request.cursor.is_some()) {
+    match list_sessions(&server, cwd, request.cursor.is_some()).await {
         Ok(rows) => {
             let sessions = rows
                 .into_iter()

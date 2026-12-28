@@ -34,6 +34,18 @@ pub(crate) struct ConfigState {
     pub(crate) catalog: Vec<CatalogModel>,
     pub(crate) reasoning_levels: Option<Vec<ReasoningEffort>>,
     pub(crate) last_notified: Option<Vec<ConfigOption>>,
+    last_menu_context: Option<MenuContext>,
+    menu_dirty: bool,
+    #[cfg(test)]
+    menu_builds: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MenuContext {
+    mode: Mode,
+    model: String,
+    route: Option<String>,
+    reasoning_effort: ReasoningEffort,
 }
 
 impl ConfigState {
@@ -46,6 +58,61 @@ impl ConfigState {
             catalog: self.catalog.clone(),
             reasoning_levels: self.reasoning_levels.clone(),
         }
+    }
+
+    fn menu_context(&self) -> MenuContext {
+        MenuContext {
+            mode: self.mode,
+            model: self.model.clone(),
+            route: self.route.clone(),
+            reasoning_effort: self.reasoning_effort,
+        }
+    }
+
+    fn apply_context(&mut self, context: &ContextSnapshot) {
+        self.mode = context.mode;
+        self.model = context.model.clone();
+        if let Some(route) = context.route.clone().or_else(|| self.route.clone()) {
+            self.route = Some(route);
+        }
+        self.reasoning_effort = context.reasoning_effort;
+    }
+
+    fn apply_catalog(&mut self, models: Vec<CatalogModel>) {
+        self.catalog = models;
+        self.menu_dirty = true;
+    }
+
+    fn apply_reasoning_levels(&mut self, levels: Option<Vec<ReasoningEffort>>) {
+        self.reasoning_levels = levels;
+        self.menu_dirty = true;
+    }
+
+    fn rebuild_menu(&mut self, version: Version) -> Option<Vec<ConfigOption>> {
+        let context = self.menu_context();
+        if !self.menu_dirty && self.last_menu_context.as_ref() == Some(&context) {
+            return None;
+        }
+
+        let options = build_config_options(version, &self.view());
+        self.last_menu_context = Some(context);
+        self.menu_dirty = false;
+        #[cfg(test)]
+        {
+            self.menu_builds += 1;
+        }
+
+        if self.last_notified.as_deref() == Some(options.as_slice()) {
+            return None;
+        }
+        self.last_notified = Some(options.clone());
+        Some(options)
+    }
+
+    fn record_notified(&mut self, options: Vec<ConfigOption>) {
+        self.last_notified = Some(options);
+        self.last_menu_context = Some(self.menu_context());
+        self.menu_dirty = false;
     }
 }
 
@@ -284,7 +351,10 @@ impl SessionState {
     }
 
     pub(crate) fn set_config_options_notified(&self, options: Vec<ConfigOption>) {
-        self.config.lock().expect("config lock").last_notified = Some(options);
+        self.config
+            .lock()
+            .expect("config lock")
+            .record_notified(options);
     }
 
     pub(crate) async fn notify_config_options(&self) {
@@ -293,14 +363,13 @@ impl SessionState {
         }
 
         let _guard = self.config_notify.lock().await;
-        let options = {
-            let mut config = self.config.lock().expect("config lock");
-            let options = build_config_options(self.version, &config.view());
-            if config.last_notified.as_deref() == Some(options.as_slice()) {
-                return;
-            }
-            config.last_notified = Some(options.clone());
-            options
+        let options = self
+            .config
+            .lock()
+            .expect("config lock")
+            .rebuild_menu(self.version);
+        let Some(options) = options else {
+            return;
         };
 
         let _ = crate::updates::send_update(
@@ -311,21 +380,24 @@ impl SessionState {
     }
 
     pub(crate) fn apply_context_snapshot(&self, context: &ContextSnapshot) {
-        let mut config = self.config.lock().expect("config lock");
-        config.mode = context.mode;
-        config.model = context.model.clone();
-        if let Some(route) = context.route.clone().or_else(|| config.route.clone()) {
-            config.route = Some(route);
-        }
-        config.reasoning_effort = context.reasoning_effort;
+        self.config
+            .lock()
+            .expect("config lock")
+            .apply_context(context);
     }
 
     pub(crate) fn apply_catalog(&self, models: Vec<CatalogModel>) {
-        self.config.lock().expect("config lock").catalog = models;
+        self.config
+            .lock()
+            .expect("config lock")
+            .apply_catalog(models);
     }
 
     pub(crate) fn apply_reasoning_levels(&self, levels: Option<Vec<ReasoningEffort>>) {
-        self.config.lock().expect("config lock").reasoning_levels = levels;
+        self.config
+            .lock()
+            .expect("config lock")
+            .apply_reasoning_levels(levels);
     }
 
     pub(crate) fn apply_mode(&self, mode: Mode) {
@@ -510,6 +582,10 @@ pub(crate) fn start_session(inputs: OpenSessionInputs) -> StartedSession {
         catalog,
         reasoning_levels,
         last_notified: None,
+        last_menu_context: None,
+        menu_dirty: false,
+        #[cfg(test)]
+        menu_builds: 0,
     };
 
     let (closed_tx, _) = watch::channel(false);
@@ -680,7 +756,7 @@ pub(crate) struct ListedSession {
     pub(crate) updated_at: Option<String>,
 }
 
-pub(crate) fn list_sessions(
+pub(crate) async fn list_sessions(
     server: &Server,
     cwd: Option<&Path>,
     has_cursor: bool,
@@ -695,34 +771,47 @@ pub(crate) fn list_sessions(
         return Err(invalid_params("`cwd` must be an absolute path"));
     }
 
-    let (rows, warnings) = match dx_session::session_rows(&server.options.paths) {
+    let paths = server.options.paths.clone();
+    let requested = cwd.map(Path::to_path_buf);
+    let scanned = tokio::task::spawn_blocking(move || {
+        let (rows, warnings) = dx_session::session_rows(&paths)?;
+        let requested_cwd = requested.as_deref();
+        let canonical_cwd = requested_cwd.and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        let rows = rows
+            .into_iter()
+            .filter(|row| match requested_cwd {
+                Some(cwd) => paths_match(cwd, canonical_cwd.as_deref(), &row.project_root),
+                None => true,
+            })
+            .map(|row| ListedSession {
+                id: row.id.as_str().to_owned(),
+                cwd: row.project_root,
+                title: (!row.title.trim().is_empty()).then_some(row.title),
+                updated_at: Some(iso8601(row.last_message_at)),
+            })
+            .collect();
+        Ok::<_, std::io::Error>((rows, warnings))
+    })
+    .await
+    .map_err(|error| internal_error(format!("cannot list sessions: {error}")))?;
+
+    let (rows, warnings) = match scanned {
         Ok(result) => result,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
-        Err(error) => {
-            return Err(internal_error(format!("cannot list sessions: {error}")));
-        }
+        Err(error) => return Err(internal_error(format!("cannot list sessions: {error}"))),
     };
     server.print_warnings(&warnings);
 
-    Ok(rows
-        .into_iter()
-        .filter(|row| match cwd {
-            Some(cwd) => paths_match(cwd, &row.project_root),
-            None => true,
-        })
-        .map(|row| ListedSession {
-            id: row.id.as_str().to_owned(),
-            cwd: row.project_root,
-            title: (!row.title.trim().is_empty()).then_some(row.title),
-            updated_at: Some(iso8601(row.last_message_at)),
-        })
-        .collect())
+    Ok(rows)
 }
 
-fn paths_match(left: &Path, right: &Path) -> bool {
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left == right,
+fn paths_match(cwd: &Path, canonical_cwd: Option<&Path>, right: &Path) -> bool {
+    match canonical_cwd {
+        Some(canonical_cwd) => match std::fs::canonicalize(right) {
+            Ok(right) => canonical_cwd == right,
+            Err(_) => cwd == right,
+        },
+        None => cwd == right,
     }
 }
 
@@ -807,9 +896,17 @@ pub(crate) async fn set_config_option(
 mod tests {
     use std::time::Duration;
 
+    use dx_core::policy::Mode;
+    use dx_core::provider::ReasoningEffort;
+    use dx_session::runtime::requests::CatalogModel;
+    use dx_session::runtime::subscriptions::ContextSnapshot;
+    use dx_session::state::StatePaths;
     use tokio::sync::watch;
 
-    use super::{PumpBarrier, iso8601};
+    use crate::protocol::Version;
+    use crate::server::{AcpOptions, Server};
+
+    use super::{ConfigState, PumpBarrier, iso8601, list_sessions};
 
     #[test]
     fn unix_timestamps_render_as_iso8601_utc() {
@@ -886,5 +983,131 @@ mod tests {
             .await
             .expect("dropped pump receiver does not block flush");
         assert!(!settled);
+    }
+
+    #[test]
+    fn context_only_updates_skip_menu_rebuilds_while_catalog_and_reasoning_rebuild() {
+        let mut config = ConfigState {
+            mode: Mode::Coding,
+            model: "alpha".to_owned(),
+            route: Some("litellm".to_owned()),
+            reasoning_effort: ReasoningEffort::Default,
+            catalog: vec![CatalogModel::new("alpha", Some("litellm".to_owned()))],
+            reasoning_levels: Some(vec![ReasoningEffort::Default]),
+            last_notified: None,
+            last_menu_context: None,
+            menu_dirty: false,
+            menu_builds: 0,
+        };
+
+        assert!(config.rebuild_menu(Version::V2).is_some());
+
+        config.apply_context(&ContextSnapshot {
+            session_id: Some("session".to_owned()),
+            model: "alpha".to_owned(),
+            route: Some("litellm".to_owned()),
+            mode: Mode::Coding,
+            reasoning_effort: ReasoningEffort::Default,
+            context_limit: Some(128_000),
+        });
+        assert!(config.rebuild_menu(Version::V2).is_none());
+
+        config.apply_catalog(vec![CatalogModel::new(
+            "beta",
+            Some("openrouter".to_owned()),
+        )]);
+        let catalog_menu = config
+            .rebuild_menu(Version::V2)
+            .expect("catalog change rebuilds menu");
+        assert!(
+            catalog_menu
+                .iter()
+                .flat_map(|option| &option.choices)
+                .any(|choice| choice.value == "openrouter:beta")
+        );
+
+        config.apply_reasoning_levels(Some(vec![ReasoningEffort::Low]));
+        let reasoning_menu = config
+            .rebuild_menu(Version::V2)
+            .expect("reasoning change rebuilds menu");
+        assert!(
+            reasoning_menu
+                .iter()
+                .flat_map(|option| &option.choices)
+                .any(|choice| choice.value == "low")
+        );
+
+        assert_eq!(config.menu_builds, 3);
+    }
+
+    fn write_journal(paths: &StatePaths, id: &str, project: &std::path::Path, at: u64, text: &str) {
+        let dir = paths.sessions.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = serde_json::json!({
+            "v": 1,
+            "at": at,
+            "kind": "header",
+            "session_id": id,
+            "project_root": project.to_string_lossy(),
+            "created_at": at,
+            "model": null,
+            "mode": "coding"
+        });
+        let message = serde_json::json!({
+            "v": 1,
+            "at": at,
+            "kind": "message",
+            "message": {
+                "role": "user",
+                "content": [{"kind": "text", "text": text}]
+            }
+        });
+
+        std::fs::write(dir.join("journal.jsonl"), format!("{header}\n{message}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_sessions_preserves_order_warnings_and_canonical_cwd_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let paths = StatePaths {
+            root: state.clone(),
+            sessions: state.join("sessions"),
+            usage: state.join("usage"),
+        };
+        let server = Server::new(AcpOptions {
+            paths: paths.clone(),
+            config: None,
+            model: None,
+            mode: None,
+            trust_project: false,
+        });
+        let project = dir.path().join("project");
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        write_journal(&paths, "session-old", &project, 10, "older");
+        write_journal(&paths, "session-new", &project, 40, "newer");
+        write_journal(&paths, "session-other", &other, 50, "other project");
+        let broken = paths.sessions.join("session-broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("journal.jsonl"), "{not json\n").unwrap();
+
+        let listed = list_sessions(&server, Some(&project.join(".")), false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["session-new", "session-old"]
+        );
+        assert_eq!(listed[0].title.as_deref(), Some("newer"));
+        assert!(
+            server
+                .printed_warnings()
+                .iter()
+                .any(|warning| warning.contains("session-broken"))
+        );
     }
 }
