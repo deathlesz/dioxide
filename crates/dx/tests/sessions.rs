@@ -982,3 +982,51 @@ async fn tui_exit_prints_the_resume_command() {
         ids[0]
     );
 }
+
+#[test]
+fn sessions_reject_a_backup_with_another_sessions_header() {
+    let fixture = Fixture::new();
+    fixture.write_session("recent", now_seconds(), &[("user", "current prompt")]);
+    fixture.write_journal_at(
+        &fixture.session_dir("backup"),
+        "recent",
+        10,
+        &[("user", "old prompt")],
+    );
+
+    let prune = fixture
+        .command()
+        .args(["sessions", "prune", "--yes"])
+        .assert()
+        .success();
+    assert!(fixture.session_exists("recent"));
+    assert!(fixture.session_exists("backup"));
+    assert!(stdout(&prune.get_output().stderr).contains("warning: skipping session backup"));
+
+    let listing = fixture.command().arg("sessions").assert().success();
+    assert!(!stdout(&listing.get_output().stdout).contains("old prompt"));
+    assert!(stdout(&listing.get_output().stderr).contains("backup"));
+
+    for action in ["show", "export"] {
+        let args = ["sessions", action, "backup"];
+        let refused = fixture.command().args(args).assert().failure().stdout("");
+        let stderr = stdout(&refused.get_output().stderr);
+        assert!(stderr.contains("session id"), "{stderr}");
+    }
+
+    // A rejected resume must not repair even a torn final record.
+    let journal = fixture.session_dir("backup").join("journal.jsonl");
+    let mut bytes = std::fs::read(&journal).unwrap();
+    bytes.push(b'{');
+    std::fs::write(&journal, &bytes).unwrap();
+
+    let refused = fixture
+        .command()
+        .args(["--resume", "backup", "run", "hello"])
+        .assert()
+        .failure()
+        .stdout("");
+    let stderr = stdout(&refused.get_output().stderr);
+    assert!(stderr.contains("session id"), "{stderr}");
+    assert_eq!(std::fs::read(journal).unwrap(), bytes);
+}

@@ -1224,7 +1224,9 @@ impl SessionJournal {
                     error.into()
                 }
             })?;
+
         let (loaded, repair) = load::inspect_trailing(&mut file, &path, project_root)?;
+        check_session_id(&loaded, id)?;
 
         Ok(JournalCandidate {
             paths: paths.clone(),
@@ -2019,7 +2021,21 @@ pub fn load_read_only(paths: &StatePaths, id: &SessionId) -> Result<LoadedSessio
     let path = checked_journal_path(paths, id)?;
     let file = open_regular_nofollow(&path)?;
 
-    load::load_from_file(file, &path, None)
+    let loaded = load::load_from_file(file, &path, None)?;
+    check_session_id(&loaded, id)?;
+
+    Ok(loaded)
+}
+
+fn check_session_id(loaded: &LoadedSession, id: &SessionId) -> Result<(), SessionError> {
+    if &loaded.header.id != id {
+        return Err(SessionError::Corrupt {
+            line: 1,
+            message: format!("header session id does not match directory `{id}`"),
+        });
+    }
+
+    Ok(())
 }
 
 /// Bytes read from the front of a journal before the scan widens its window.
