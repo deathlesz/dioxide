@@ -65,7 +65,7 @@ These commands work offline. `dx config show` and `dx config validate` use the r
 - `dx config validate` checks the effective configuration. Invalid syntax or values exit 1 with the file named; warnings and restricted settings are reported and the command still exits 0.
 - `dx config init` creates the user configuration with an owner-only template and refuses to overwrite an existing file.
 - `dx config edit` opens the user configuration (creating it if missing) in `$VISUAL`, then `$EDITOR`; it fails without creating the file when neither is set, and an editor failure or non-zero exit fails the command.
-- `dx config set <key> <value>` and `dx config unset <key>` edit scalar settings in the user configuration. They preserve comments, unrelated keys, and line endings, validate the value (including canonical model pins) before writing atomically, and refuse collection or map settings that should be edited by hand. `provider.model` is the onboarding-supported pin; for example:
+- `dx config set <key> <value>` and `dx config unset <key>` edit scalar settings in the user configuration. They preserve comments, unrelated keys, and line endings, validate the value (including canonical model pins) before writing atomically, and refuse collection or map settings. Edit settings inside inline tables by hand. `provider.model` is the onboarding-supported pin; for example:
 
 ```sh
 dx config set provider.model openrouter:anthropic/claude-sonnet-4

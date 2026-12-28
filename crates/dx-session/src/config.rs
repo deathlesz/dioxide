@@ -2992,182 +2992,30 @@ pub fn unset_user_config(path: &Path, key: &str) -> Result<bool, ConfigError> {
     Ok(changed)
 }
 
-struct DocumentLine {
-    text: String,
-    ending: String,
-}
+// Removing the last dotted assignment also removes its implicit parent tables.
+fn remove_scalar(
+    expected: &mut toml::Table,
+    source: &toml::de::DeTable<'_>,
+    content: &str,
+    key: &str,
+) -> Option<()> {
+    if let Some((parent, rest)) = key.split_once('.') {
+        let node = source.get(parent)?;
+        let child = expected.get_mut(parent)?.as_table_mut()?;
+        remove_scalar(child, node.get_ref().as_table()?, content, rest)?;
 
-fn split_document(content: &str) -> Vec<DocumentLine> {
-    content
-        .split_inclusive('\n')
-        .map(|line| {
-            if let Some(text) = line.strip_suffix("\r\n") {
-                DocumentLine {
-                    text: text.to_owned(),
-                    ending: "\r\n".to_owned(),
-                }
-            } else if let Some(text) = line.strip_suffix('\n') {
-                DocumentLine {
-                    text: text.to_owned(),
-                    ending: "\n".to_owned(),
-                }
-            } else {
-                DocumentLine {
-                    text: line.to_owned(),
-                    ending: String::new(),
-                }
-            }
-        })
-        .collect()
-}
-
-fn join_document(lines: &[DocumentLine]) -> String {
-    let mut out = String::new();
-
-    for line in lines {
-        out.push_str(&line.text);
-        out.push_str(&line.ending);
-    }
-
-    out
-}
-
-#[derive(Default)]
-struct MultilineState {
-    triple: Option<char>,
-    brackets: usize,
-    braces: usize,
-}
-
-impl MultilineState {
-    fn at_rest(&self) -> bool {
-        self.triple.is_none() && self.brackets == 0 && self.braces == 0
-    }
-}
-
-fn scan_multiline(text: &str, state: &mut MultilineState) {
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0;
-
-    while index < chars.len() {
-        if let Some(quote) = state.triple {
-            if quote == '"' && chars[index] == '\\' {
-                index += 2;
-                continue;
-            }
-            if index + 2 < chars.len()
-                && chars[index] == quote
-                && chars[index + 1] == quote
-                && chars[index + 2] == quote
-            {
-                state.triple = None;
-                index += 3;
-                continue;
-            }
-            index += 1;
-            continue;
+        if child.is_empty() && !content[node.span()].starts_with('[') {
+            expected.remove(parent);
         }
-
-        match chars[index] {
-            '#' => break,
-            '"' | '\'' => {
-                let quote = chars[index];
-                if index + 2 < chars.len() && chars[index + 1] == quote && chars[index + 2] == quote
-                {
-                    state.triple = Some(quote);
-                    index += 3;
-                    continue;
-                }
-                index += 1;
-                while index < chars.len() {
-                    if quote == '"' && chars[index] == '\\' {
-                        index += 2;
-                        continue;
-                    }
-                    let current = chars[index];
-                    index += 1;
-                    if current == quote {
-                        break;
-                    }
-                }
-            }
-            '[' => {
-                state.brackets += 1;
-                index += 1;
-            }
-            ']' => {
-                state.brackets = state.brackets.saturating_sub(1);
-                index += 1;
-            }
-            '{' => {
-                state.braces += 1;
-                index += 1;
-            }
-            '}' => {
-                state.braces = state.braces.saturating_sub(1);
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-}
-
-fn trailing_comment_suffix(rhs: &str) -> &str {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut comment = None;
-
-    for (index, ch) in rhs.char_indices() {
-        if let Some(current) = quote {
-            if current == '"' && escaped {
-                escaped = false;
-                continue;
-            }
-            if current == '"' && ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == current {
-                quote = None;
-            }
-            continue;
-        }
-
-        match ch {
-            '"' | '\'' => quote = Some(ch),
-            '#' => {
-                comment = Some(index);
-                break;
-            }
-            _ => {}
-        }
+    } else {
+        expected.remove(key)?;
     }
 
-    let Some(mut start) = comment else {
-        return "";
-    };
-
-    while start > 0 && matches!(rhs.as_bytes()[start - 1], b' ' | b'\t') {
-        start -= 1;
-    }
-
-    &rhs[start..]
+    Some(())
 }
 
-fn replace_assignment_line(text: &str, key: &str, literal: &str) -> String {
-    let indent_len = text.len() - text.trim_start().len();
-    let indent = &text[..indent_len];
-    let trimmed = text.trim_start();
-    let Some(eq) = trimmed.find('=') else {
-        return format!("{indent}{key} = {literal}");
-    };
-    let rhs = &trimmed[eq + 1..];
-    let suffix = trailing_comment_suffix(rhs);
-
-    format!("{indent}{key} = {literal}{suffix}")
-}
-
-/// Replace, remove, or append one scalar assignment without rewriting comments.
+/// Resolve decoded keys through the parser, but splice the original source so
+/// comments, assignment spelling and mixed line endings survive verbatim.
 fn edit_document(
     content: &str,
     section: &str,
@@ -3175,147 +3023,124 @@ fn edit_document(
     full_key: &str,
     literal: Option<&str>,
 ) -> Result<(String, bool), ConfigError> {
-    let newline = if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+    let unsupported = || {
+        ConfigError::Invalid(format!(
+            "cannot safely edit `{full_key}`; edit the file manually"
+        ))
     };
-    let mut lines = split_document(content);
-    let mut state = MultilineState::default();
-    let mut current_section: Option<String> = None;
-    let mut target_header = None;
-    let mut target_last_content = None;
-    let mut found = None;
-    let mut found_multiline = false;
-    let mut found_key = None;
+    let document = toml::de::DeTable::parse(content).map_err(|_| unsupported())?;
+    let mut table = Some(document.get_ref());
+    let mut header_end = None;
+    let mut assignment = full_key;
+    let mut remaining = full_key;
 
-    for (index, line) in lines.iter().enumerate() {
-        if !state.at_rest() {
-            if current_section.as_deref() == Some(section) && !line.text.trim().is_empty() {
-                target_last_content = Some(index);
-            }
-            scan_multiline(&line.text, &mut state);
-            continue;
-        }
-
-        let trimmed = line.text.trim();
-
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if trimmed.starts_with('#') {
-            if current_section.as_deref() == Some(section) {
-                target_last_content = Some(index);
-            }
-            continue;
-        }
-
-        if trimmed.starts_with('[') {
-            if !trimmed.starts_with("[[")
-                && let Some(end) = trimmed.find(']')
-            {
-                let name = trimmed[1..end].trim().trim_matches('"').to_owned();
-                if name == section {
-                    target_header = Some(index);
-                    target_last_content = Some(index);
-                }
-                current_section = Some(name);
-            } else {
-                current_section = None;
-            }
-            continue;
-        }
-
-        let Some(eq) = trimmed.find('=') else {
-            continue;
-        };
-        let key_part = trimmed[..eq].trim();
-        let in_section = current_section.as_deref() == Some(section);
-        let root_dotted = current_section.is_none() && key_part == full_key;
-
-        if in_section && !key_part.is_empty() {
-            target_last_content = Some(index);
-        }
-
-        if (in_section && key_part == field) || root_dotted {
-            scan_multiline(&trimmed[eq + 1..], &mut state);
-            found = Some(index);
-            found_multiline = !state.at_rest();
-            found_key = Some(key_part.to_owned());
+    while let Some((part, rest)) = remaining.split_once('.') {
+        remaining = rest;
+        let Some(node) = table.and_then(|table| table.get(part)) else {
+            table = None;
             break;
-        }
+        };
+        let span = node.span();
+        let child = node.get_ref().as_table().ok_or_else(unsupported)?;
 
-        scan_multiline(&trimmed[eq + 1..], &mut state);
+        let spelling = &content[span.clone()];
+        if spelling.starts_with('{') {
+            return Err(unsupported());
+        }
+        if spelling.starts_with('[') {
+            header_end = Some(span.end);
+            assignment = rest;
+        }
+        table = Some(child);
     }
 
-    if let Some(index) = found {
-        if found_multiline {
-            return Err(ConfigError::Invalid(format!(
-                "existing value for `{full_key}` spans multiple lines; edit the file manually"
-            )));
-        }
-
-        match literal {
-            Some(literal) => {
-                let key = found_key.as_deref().unwrap_or(full_key);
-                let replaced = replace_assignment_line(&lines[index].text, key, literal);
-
-                if replaced == lines[index].text {
-                    return Ok((content.to_owned(), false));
-                }
-                lines[index].text = replaced;
-            }
-            None => {
-                lines.remove(index);
-            }
-        }
-
-        return Ok((join_document(&lines), true));
+    let existing = table.and_then(|table| table.get(field));
+    if existing.is_some_and(|v| v.get_ref().is_table() || v.get_ref().is_array()) {
+        return Err(unsupported());
     }
 
-    let Some(literal) = literal else {
-        return Ok((content.to_owned(), false));
+    let mut updated = content.to_owned();
+    let mut expected = toml::Table::deserialize(toml::de::Deserializer::from(document.clone()))
+        .map_err(|_| unsupported())?;
+    let bom = content.len() - content.trim_start_matches('\u{feff}').len();
+    let line_end = |offset: usize| {
+        content[offset..]
+            .find('\n')
+            .map_or(content.len(), |i| offset + i + 1)
     };
 
-    if let Some(header) = target_header {
-        let insert_at = target_last_content.unwrap_or(header) + 1;
-
-        if let Some(previous) = lines.get_mut(insert_at.saturating_sub(1))
-            && previous.ending.is_empty()
-        {
-            previous.ending = newline.to_owned();
+    if let Some(literal) = literal {
+        let mut target = &mut expected;
+        for part in section.split('.') {
+            target = target
+                .entry(part)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .ok_or_else(unsupported)?;
         }
-        lines.insert(
-            insert_at,
-            DocumentLine {
-                text: format!("{field} = {literal}"),
-                ending: newline.to_owned(),
-            },
+        target.insert(
+            field.to_owned(),
+            literal.parse().map_err(|_| unsupported())?,
         );
-    } else {
-        if let Some(last) = lines.last_mut() {
-            if last.ending.is_empty() {
-                last.ending = newline.to_owned();
-            }
-            if !last.text.trim().is_empty() {
-                lines.push(DocumentLine {
-                    text: String::new(),
-                    ending: newline.to_owned(),
-                });
+
+        if let Some(value) = existing {
+            updated.replace_range(value.span(), literal);
+        } else {
+            let nl = if content.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            if let Some(table) = table {
+                let offset = if let Some(header) = header_end {
+                    let last = table
+                        .values()
+                        .filter(|v| !v.get_ref().is_table() && !v.get_ref().is_array())
+                        .map(|v| v.span().end)
+                        .max()
+                        .unwrap_or(header);
+                    line_end(last)
+                } else {
+                    bom
+                };
+                let prefix = if offset > bom && !content[..offset].ends_with('\n') {
+                    nl
+                } else {
+                    ""
+                };
+                updated.insert_str(offset, &format!("{prefix}{assignment} = {literal}{nl}"));
+            } else {
+                if content.len() > bom {
+                    if !content.ends_with('\n') {
+                        updated.push_str(nl);
+                    }
+                    if content
+                        .lines()
+                        .last()
+                        .is_some_and(|line| !line.trim().is_empty())
+                    {
+                        updated.push_str(nl);
+                    }
+                }
+                updated.push_str(&format!("[{section}]{nl}{field} = {literal}{nl}"));
             }
         }
-        lines.push(DocumentLine {
-            text: format!("[{section}]"),
-            ending: newline.to_owned(),
-        });
-        lines.push(DocumentLine {
-            text: format!("{field} = {literal}"),
-            ending: newline.to_owned(),
-        });
+    } else if let Some(value) = existing {
+        remove_scalar(&mut expected, document.get_ref(), content, full_key)
+            .ok_or_else(unsupported)?;
+        let span = value.span();
+        let start = content[..span.start].rfind('\n').map_or(bom, |i| i + 1);
+        updated.replace_range(start..line_end(span.end), "");
+    } else {
+        return Ok((updated, false));
     }
 
-    Ok((join_document(&lines), true))
+    if toml::from_str::<toml::Table>(&updated).map_err(|_| unsupported())? != expected {
+        return Err(unsupported());
+    }
+
+    let changed = updated != content;
+    Ok((updated, changed))
 }
 
 #[cfg(test)]

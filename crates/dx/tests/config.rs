@@ -633,3 +633,93 @@ fn config_show_reports_stored_litellm_url_source_even_when_it_matches_the_defaul
     );
     assert!(!text.contains(secret), "{text}");
 }
+
+#[test]
+fn config_scalar_edits_resolve_toml_paths_and_preserve_unrelated_bytes() {
+    let fixture = ConfigFixture::new();
+    let path = fixture.user_config();
+    let nested = "[[extra]]\r\nprovider.model=\"openrouter:a\" # nested\r\n";
+    let dotted = "provider.model = 'openrouter:a' # keep\r\n";
+
+    for (key, value, original, edited, removed) in [
+        (
+            "provider.model",
+            "openrouter:b",
+            nested,
+            "[[extra]]\r\nprovider.model=\"openrouter:a\" # nested\r\n\r\n[provider]\r\nmodel = \"openrouter:b\"\r\n",
+            "[[extra]]\r\nprovider.model=\"openrouter:a\" # nested\r\n\r\n[provider]\r\n",
+        ),
+        (
+            "provider.model",
+            "openrouter:b",
+            "[provider]\r\n  \"model\"\t= 'openrouter:a' # note\r\n# keep\r\n",
+            "[provider]\r\n  \"model\"\t= \"openrouter:b\" # note\r\n# keep\r\n",
+            "[provider]\r\n# keep\r\n",
+        ),
+        (
+            "provider.catalog_timeout_ms",
+            "1234",
+            dotted,
+            "provider.catalog_timeout_ms = 1234\r\nprovider.model = 'openrouter:a' # keep\r\n",
+            dotted,
+        ),
+        (
+            "agent.compaction.threshold_percent",
+            "80",
+            "['agent' . \"compaction\"] # keep\r\nthreshold_percent=70\r\n",
+            "['agent' . \"compaction\"] # keep\r\nthreshold_percent=80\r\n",
+            "['agent' . \"compaction\"] # keep\r\n",
+        ),
+        (
+            "provider.model",
+            "openrouter:b",
+            "'provider' . 'model'='openrouter:a'\r\n# keep\r\n",
+            "'provider' . 'model'=\"openrouter:b\"\r\n# keep\r\n",
+            "# keep\r\n",
+        ),
+        (
+            "agent.compaction.threshold_percent",
+            "80",
+            "[\"agent.compaction\"]\nthreshold_percent=70 # literal\n",
+            "[\"agent.compaction\"]\nthreshold_percent=70 # literal\n\n[agent.compaction]\nthreshold_percent = 80\n",
+            "[\"agent.compaction\"]\nthreshold_percent=70 # literal\n\n[agent.compaction]\n",
+        ),
+        (
+            "provider.model",
+            "openrouter:b",
+            "\u{feff}provider.model='openrouter:a'\n# keep\r\n",
+            "\u{feff}provider.model=\"openrouter:b\"\n# keep\r\n",
+            "\u{feff}# keep\r\n",
+        ),
+    ] {
+        fixture.write_file(&path, original);
+        assert_success(&fixture.run(&["config", "set", key, value]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        let show = fixture.run(&["config", "show"]);
+        assert_success(&show);
+        assert_eq!(
+            line(&stdout(&show), &format!("{key} = ")),
+            format!("{key} = {value}  [user]")
+        );
+
+        assert_success(&fixture.run(&["config", "unset", key]));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), removed);
+        let show = fixture.run(&["config", "show"]);
+        assert_success(&show);
+        assert!(!line(&stdout(&show), &format!("{key} = ")).contains("[user]"));
+    }
+
+    fixture.write_file(&path, nested);
+    assert_success(&fixture.run(&["config", "unset", "provider.model"]));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), nested);
+
+    let inline = "provider = { model = 'openrouter:a' } # keep\r\n";
+    fixture.write_file(&path, inline);
+    for args in [
+        &["config", "set", "provider.model", "openrouter:b"][..],
+        &["config", "unset", "provider.model"],
+    ] {
+        assert!(!fixture.run(args).status.success());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), inline);
+    }
+}
