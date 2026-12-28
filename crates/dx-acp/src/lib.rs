@@ -338,6 +338,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_retries_share_a_session_limit_released_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = initialized_peer(&dir, 2).await;
+        let (sid, _) = open_session(&mut peer, 2, dir.path()).await;
+        let session = peer.server.get_session(&sid).unwrap();
+        let gate = session.submit_gate.lock().await;
+        let prompt = |key: &str| json!({"sessionId":sid,"idempotencyKey":key,"prompt":[{"type":"text","text":"blocked"}]});
+        send_prompt(&mut peer, 3, prompt("active")).await;
+        wait_until(|| session.prompt.lock().unwrap().active).await;
+
+        for base in [100, 200] {
+            send_prompt(&mut peer, base, prompt("queued")).await;
+            for id in base + 1..=base + 64 {
+                send_prompt(&mut peer, id, prompt("queued")).await;
+            }
+            wait_until(|| {
+                let state = session.prompt.lock().unwrap();
+                matches!(state.idempotency.get("queued"), Some(session::KeyedPrompt::Pending { inserted }) if inserted.receiver_count() == 64)
+            }).await;
+
+            let excess = peer
+                .request(base + 65, "session/prompt", prompt("active"))
+                .await;
+            assert_eq!(excess["error"]["code"], -32602, "{excess}");
+
+            session.cancel_session().await;
+            let mut cancelled = 0;
+            while cancelled < 65 {
+                let frame = peer.receive().await;
+                if frame.get("id").is_some() {
+                    assert_eq!(frame["error"]["code"], -32800, "{frame}");
+                    cancelled += 1;
+                }
+            }
+        }
+        drop(gate);
+        peer.finish().await;
+    }
+
+    #[tokio::test]
     async fn image_admission_rolls_back_only_rejected_and_cancelled_images_on_reopen() {
         use base64::Engine as _;
         use dx_session::runtime::requests::AttachmentInput;

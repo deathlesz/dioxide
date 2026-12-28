@@ -14,7 +14,7 @@ use dx_session::runtime::subscriptions::{
 };
 use dx_session::runtime::{SessionHandle, StartupInfo};
 use dx_session::{ModelPin, SessionId};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::config_options::{ConfigOption, build_config_options};
@@ -236,6 +236,7 @@ pub(crate) struct SessionState {
     pub(crate) config: Mutex<ConfigState>,
     pub(crate) config_notify: tokio::sync::Mutex<()>,
     pub(crate) prompt: Mutex<PromptState>,
+    pub(crate) pending_retry_slots: Arc<Semaphore>,
     pub(crate) queue_notify: Notify,
     pub(crate) update_gate: tokio::sync::Mutex<()>,
     pub(crate) submit_gate: tokio::sync::Mutex<()>,
@@ -603,6 +604,7 @@ pub(crate) fn start_session(inputs: OpenSessionInputs) -> StartedSession {
         config: Mutex::new(config),
         config_notify: tokio::sync::Mutex::new(()),
         prompt: Mutex::new(PromptState::default()),
+        pending_retry_slots: Arc::new(Semaphore::new(64)),
         queue_notify: Notify::new(),
         update_gate: tokio::sync::Mutex::new(()),
         submit_gate: tokio::sync::Mutex::new(()),

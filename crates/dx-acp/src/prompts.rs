@@ -9,7 +9,7 @@ use dx_session::SessionError;
 use dx_session::runtime::Prompt;
 use dx_session::runtime::requests::AttachmentInput;
 use dx_session::runtime::subscriptions::{CatalogSnapshot, McpSnapshot};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::task::JoinHandle;
 
 use crate::content::{IncomingBlock, PromptBudget, encoded_size, prepare_prompt};
@@ -90,9 +90,15 @@ pub(crate) fn enqueue<'a>(
                 return;
             }
             Some(KeyedPrompt::Pending { inserted }) => {
+                let Ok(permit) = session.pending_retry_slots.clone().try_acquire_owned() else {
+                    drop(state);
+                    responder.respond_error(invalid_params("pending prompt retry limit reached"));
+                    return;
+                };
+
                 let receiver = inserted.subscribe();
                 drop(state);
-                spawn_pending_retry(responder, receiver);
+                spawn_pending_retry(responder, receiver, permit);
                 return;
             }
             None => {}
@@ -142,9 +148,14 @@ pub(crate) fn enqueue<'a>(
     session.queue_notify.notify_one();
 }
 
-fn spawn_pending_retry(responder: PromptResponder, receiver: watch::Receiver<Option<String>>) {
+fn spawn_pending_retry(
+    responder: PromptResponder,
+    receiver: watch::Receiver<Option<String>>,
+    permit: OwnedSemaphorePermit,
+) {
     let cancellation = responder.cancellation();
     tokio::spawn(async move {
+        let _permit = permit;
         let result = tokio::select! {
             message_id = wait_for_inserted(receiver) => message_id,
             () = cancellation.cancelled() => None,
