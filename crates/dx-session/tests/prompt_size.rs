@@ -26,10 +26,10 @@ const LAUNCH: &str = "/work/project/sub";
 const PROJECT_INSTRUCTIONS_PATH: &str = "/work/project/AGENTS.md";
 const USER_INSTRUCTIONS_PATH: &str = "/home/user/.config/dx/AGENTS.md";
 
-const CODING_BYTES_BUDGET: usize = 2600;
-const CODING_TOKENS_BUDGET: u64 = 650;
-const PLAN_BYTES_BUDGET: usize = 3200;
-const PLAN_TOKENS_BUDGET: u64 = 800;
+const CODING_BYTES_BUDGET: usize = 2650;
+const CODING_TOKENS_BUDGET: u64 = 670;
+const PLAN_BYTES_BUDGET: usize = 3250;
+const PLAN_TOKENS_BUDGET: u64 = 820;
 
 const STATIC_TOOLS: [&str; 10] = [
     "read_file",
@@ -171,6 +171,8 @@ impl Inputs {
             });
         let inputs = PromptInputs {
             extra: &self.extra,
+            model: "vendor/model",
+            model_name: "Vendor Model",
             project_root: Path::new(ROOT),
             launch_dir: Path::new(LAUNCH),
             user_instructions: user,
@@ -277,6 +279,10 @@ fn sections_stay_ordered_and_keep_a_stable_prefix() {
     }
 
     assert!(!coding.contains("<cwd>"), "{coding}");
+    assert!(
+        coding.contains("Model: Vendor Model (vendor/model)"),
+        "{coding}"
+    );
     assert!(coding.contains("Project root: /work/project"), "{coding}");
     assert!(
         coding.contains("Shell commands start in: /work/project/sub"),

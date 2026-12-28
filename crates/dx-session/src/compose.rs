@@ -232,9 +232,7 @@ impl Session {
             .collect();
         withhold_tools(&mut tools, settings);
 
-        let instructions = &self.prompt_inputs.instructions;
-        let coding = system_prompt(settings, instructions, &self.skills, Mode::Coding, &tools);
-        let plan = system_prompt(settings, instructions, &self.skills, Mode::Plan, &tools);
+        let (coding, plan) = self.render_prompts(&tools);
         let tools = Arc::new(tools);
 
         self.agent.set_tools(Arc::clone(&tools));
@@ -296,6 +294,53 @@ impl Session {
         self.publish_catalog();
 
         Ok(())
+    }
+
+    fn render_prompts(&self, tools: &ToolRegistry) -> (String, String) {
+        let settings = &self.prompt_inputs.settings;
+        let instructions = &self.prompt_inputs.instructions;
+        let model = self.agent.model();
+        let model_name = self
+            .model_catalog
+            .iter()
+            .find(|row| row.id == model)
+            .map_or(model, |row| row.display_name());
+
+        (
+            system_prompt(
+                settings,
+                instructions,
+                &self.skills,
+                model,
+                model_name,
+                Mode::Coding,
+                tools,
+            ),
+            system_prompt(
+                settings,
+                instructions,
+                &self.skills,
+                model,
+                model_name,
+                Mode::Plan,
+                tools,
+            ),
+        )
+    }
+
+    /// Re-render both prompts so the environment names the selected model.
+    fn refresh_prompts(&mut self) {
+        let mut tools = (*self.base_tools).clone();
+        self.mcp.register_into(&mut tools);
+        withhold_tools(&mut tools, &self.prompt_inputs.settings);
+        let (coding, plan) = self.render_prompts(&tools);
+        self.agent.set_system_prompts(coding.clone(), plan.clone());
+
+        if let Some(view) = &self.child_view {
+            let mut view = view.write().unwrap_or_else(|poison| poison.into_inner());
+            view.system_coding = coding;
+            view.system_plan = plan;
+        }
     }
 
     /// The compaction client for a provider, sharing the conversation id.
@@ -440,6 +485,7 @@ impl Session {
             .agent
             .set_reasoning_profile(selection.reasoning_profile);
         self.agent.set_reasoning_effort(selection.effective_effort);
+        self.refresh_prompts();
 
         let warning = selection.warning;
         self.selection_warning = warning.clone();
@@ -636,7 +682,13 @@ pub(crate) async fn build(
     // The prompt is built from the registry MCP tools are registered into, so
     // the `<tools>` section and the registry agree once a deferred install
     // settles.
-    let prompts = Prompts::render(settings, instructions, &tools.skills, &tools.registry);
+    let prompts = Prompts::render(
+        settings,
+        instructions,
+        &tools.skills,
+        &model,
+        &tools.registry,
+    );
 
     let mut config = agent_config(settings, journal.as_ref(), &model, route, limits, &prompts);
 
@@ -790,11 +842,28 @@ impl Prompts {
         settings: &Settings,
         instructions: &Instructions,
         skills: &SkillCatalog,
+        model: &str,
         tools: &ToolRegistry,
     ) -> Self {
         Self {
-            coding: system_prompt(settings, instructions, skills, Mode::Coding, tools),
-            plan: system_prompt(settings, instructions, skills, Mode::Plan, tools),
+            coding: system_prompt(
+                settings,
+                instructions,
+                skills,
+                model,
+                model,
+                Mode::Coding,
+                tools,
+            ),
+            plan: system_prompt(
+                settings,
+                instructions,
+                skills,
+                model,
+                model,
+                Mode::Plan,
+                tools,
+            ),
         }
     }
 }
@@ -2795,6 +2864,31 @@ mod routing_tests {
 
     async fn session() -> Session {
         super::tests::built_session(&super::tests::settings()).await
+    }
+
+    #[tokio::test]
+    async fn the_system_prompt_names_the_selected_model_and_display_name() {
+        let mut session = session().await;
+
+        session
+            .apply_catalog(Ok(catalog(vec![ModelInfo {
+                name: Some("DeepSeek V4.1 Flash 1214".to_owned()),
+                ..model("deepseek-v4.1-flash", "openrouter")
+            }])))
+            .expect("catalog");
+
+        session
+            .select_model_from_row("deepseek-v4.1-flash", Some("openrouter"))
+            .expect("select");
+
+        assert!(
+            session
+                .agent
+                .system_prompt()
+                .contains("Model: DeepSeek V4.1 Flash 1214 (deepseek-v4.1-flash)"),
+            "{}",
+            session.agent.system_prompt()
+        );
     }
 
     #[tokio::test]

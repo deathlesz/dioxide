@@ -20,6 +20,8 @@ pub fn system_prompt(
     settings: &Settings,
     instructions: &Instructions,
     catalog: &SkillCatalog,
+    model: &str,
+    model_name: &str,
     mode: Mode,
     tools: &ToolRegistry,
 ) -> String {
@@ -33,6 +35,8 @@ pub fn system_prompt(
         .collect::<Vec<_>>();
     let inputs = PromptInputs {
         extra: &settings.system_prompt_extra,
+        model,
+        model_name,
         project_root: &settings.root.path,
         launch_dir: &settings.launch_dir,
         user_instructions: instructions.user.as_ref().map(instruction_ref),
@@ -100,6 +104,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -146,6 +152,7 @@ mod tests {
 
         assert!(prompt.contains("<environment>"));
         assert!(prompt.contains("Mode: coding"));
+        assert!(prompt.contains("Model: Vendor Model (vendor/model)"));
         assert!(prompt.contains("run without asking"));
         assert!(prompt.contains("dx cannot protect you"));
         assert!(prompt.contains("Project root: /work/project"));
@@ -181,6 +188,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &tools,
         );
@@ -250,6 +259,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &tools,
         );
@@ -279,6 +290,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &tools,
         );
@@ -305,6 +318,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &tools,
         );
@@ -329,6 +344,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Plan,
             &tools,
         );
@@ -347,6 +364,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -430,6 +449,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &catalog,
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -457,6 +478,8 @@ mod tests {
             &settings(),
             &instructions("use tabs", false),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -475,6 +498,8 @@ mod tests {
             &settings(),
             &instructions("use tabs", true),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -492,6 +517,8 @@ mod tests {
             &settings,
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
@@ -505,6 +532,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Plan,
             &registry(),
         );
@@ -532,6 +561,8 @@ mod tests {
             &settings(),
             &Instructions::default(),
             &SkillCatalog::default(),
+            "vendor/model",
+            "Vendor Model",
             Mode::Coding,
             &registry(),
         );
