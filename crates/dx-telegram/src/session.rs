@@ -39,8 +39,13 @@ struct Turn {
     reported_error: bool,
 }
 
-fn safe_line(text: &str) -> String {
-    dx_session::text::terminal_safe_line(text)
+fn safe_text(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
+        .split('\n')
+        .map(dx_session::text::terminal_safe_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 impl Turn {
@@ -55,19 +60,19 @@ impl Turn {
                 self.text = text
             }
             AgentEvent::Warning { message } => {
-                return Some(format!("⚠️ **Warning**\n{}", safe_line(&message)));
+                return Some(format!("⚠️ **Warning**\n{}", safe_text(&message)));
             }
             AgentEvent::CompactionFailed { message } => {
                 return Some(format!(
                     "⚠️ **Compaction warning**\n{}",
-                    safe_line(&message)
+                    safe_text(&message)
                 ));
             }
             AgentEvent::InputRequired { kind, detail } => {
                 return Some(format!(
                     "❓ **Input required** ({})\n{}",
                     kind.as_str(),
-                    safe_line(&detail)
+                    safe_text(&detail)
                 ));
             }
             AgentEvent::Error { message } => {
@@ -75,7 +80,7 @@ impl Turn {
                     self.failed = true;
                 }
                 self.reported_error = true;
-                return Some(format!("❌ **Error**\n{}", safe_line(&message)));
+                return Some(format!("❌ **Error**\n{}", safe_text(&message)));
             }
             AgentEvent::TurnFinished { reason, .. } => {
                 state.busy = false;
@@ -147,6 +152,17 @@ fn interrupted_step_is_not_a_final_answer() {
         )
         .unwrap();
     assert!(warning.contains("model change deferred"));
+    let detail = turn
+        .event(
+            AgentEvent::Error {
+                message: "first line\nsecond line\u{1b}[31m".into(),
+            },
+            &mut state,
+        )
+        .unwrap();
+    assert!(detail.contains("first line\nsecond line"));
+    assert!(!detail.contains("\\x0A"));
+    assert!(detail.contains("\\x1B"));
 }
 
 enum Output {
