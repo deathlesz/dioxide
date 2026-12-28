@@ -39,7 +39,7 @@ dx sessions prune [--older-than DAYS] [--yes]
 
 - `dx sessions delete <id>` prompts `Delete session <id>? [y/N]` on a terminal. Without a terminal, it refuses with `dx: refusing to continue without confirmation; pass --yes when stdin is not a terminal`; pass `--yes` to delete noninteractively. It refuses an active session (lock held) and any unsafe session storage path without removing it.
 - `dx sessions prune [--older-than DAYS]` deletes listing-visible, prompt-bearing sessions whose newest message is older than the cutoff (default 30 days). It confirms the same way (`Delete saved sessions older than N days? [y/N]`, or requires `--yes` noninteractively), skips active sessions with `dx: warning: skipping active session <id>`, and warns and leaves damaged or unsafe session storage untouched. Promptless/attachment-only session directories are left for explicit delete or a future retention policy.
-- Destructive deletes do not rewrite the usage ledger. Historical usage remains until `dx usage --rebuild` recalculates it from the surviving journals.
+- Destructive deletes do not rewrite the usage ledger. `dx usage --rebuild` reconciles the ledger with surviving journals rather than erasing it: journal records are reprojected, while ledger entries without a surviving journal (including deleted sessions) are retained.
 
 Session identifiers are validated before filesystem access. Path traversal such as `../victim`, a symlinked session directory, a symlinked journal, or a directory where a journal should be are all rejected (`invalid session id` or `unsafe session storage path`); deletions only remove a checked session directory after taking its writer lock.
 

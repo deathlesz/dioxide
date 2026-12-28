@@ -301,7 +301,6 @@ const ALL_GLOBALS: &[&str] = &[
     "trust_project",
 ];
 const LOG_GLOBAL: &[&str] = &["log"];
-const CONFIG_LOG: &[&str] = &["config", "log"];
 const CONFIG_LOG_TRUST: &[&str] = &["config", "log", "trust_project"];
 const CONFIG_LOG_MODE_MODEL_TRUST: &[&str] = &["config", "log", "mode", "model", "trust_project"];
 const CONFIG_LOG_MODEL_TRUST: &[&str] = &["config", "log", "model", "trust_project"];
@@ -419,7 +418,7 @@ fn allowed_global_ids(path: &[&str]) -> &'static [&'static str] {
     match path {
         [] | ["run"] => ALL_GLOBALS,
         ["models"] | ["login"] | ["skills", ..] => CONFIG_LOG_TRUST,
-        ["logout", ..] => CONFIG_LOG,
+        ["logout", ..] => LOG_GLOBAL,
         ["acp"] | ["config", "show"] | ["config", "validate"] => CONFIG_LOG_MODE_MODEL_TRUST,
         ["doctor", ..] => CONFIG_LOG_MODEL_TRUST,
         _ => LOG_GLOBAL,

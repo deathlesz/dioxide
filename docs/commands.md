@@ -10,7 +10,7 @@ Global options may appear before or after a subcommand. Subcommand help and gene
 
 | Option | Effect | Shown on |
 | --- | --- | --- |
-| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `acp`, `models`, `skills`, `login`, `logout`, `config show`, `config validate`, `doctor` |
+| `--config <PATH>` | Explicit configuration layer overriding project/user/system files | TUI, `run`, `acp`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 | `--log <LEVEL>`/`DX_LOG` | Diagnostics level (`error`, `warn`, `info`, `debug`, `trace`) | Every command (including `acp`) and the TUI (TUI writes to `$XDG_STATE_HOME/dx/logs/dx.log`) |
 | `--resume <ID>` | Resume an existing session by id | TUI, `run` |
 | `--continue` | Resume the most recent saved session for this project; conflicts with `--resume` | TUI, `run` |
@@ -18,7 +18,7 @@ Global options may appear before or after a subcommand. Subcommand help and gene
 | `--model <route:model-id>` | Pin the model for this run | TUI, `run`, `acp`, `config show`, `config validate`, `doctor` |
 | `--trust-project` | Trust this project's configuration for this invocation only. Use only with projects you trust. The decision is not saved. | TUI, `run`, `acp`, `models`, `skills`, `login`, `config show`, `config validate`, `doctor` |
 
-`acp` shows `--config`, `--log`, `--mode`, `--model`, and `--trust-project` (not `--resume` or `--continue`). `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--config` and `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
+`acp` shows `--config`, `--log`, `--mode`, `--model`, and `--trust-project` (not `--resume` or `--continue`). `login` shows `--config`, `--log`, and `--trust-project` for every provider; `logout` shows `--log`. `sessions`, `usage`, `trust`, `completions`, and `config path`/`edit`/`init`/`set`/`unset` show only `--log` (plus their own subcommand options). `dx config --help` shows only `--log`; `config show` and `config validate` show `--config`, `--log`, `--mode`, `--model`, and `--trust-project`.
 
 Scoping affects help and completion output only: global flags remain accepted at runtime for compatibility and are ignored by commands they do not affect.
 
@@ -37,7 +37,7 @@ Scoping affects help and completion output only: global flags remain accepted at
 | `dx sessions export <id> [--format markdown\|json] [--json]` | Export a transcript; explicit `--format` wins over `--json`. See [Sessions](sessions.md). |
 | `dx sessions delete <id> [--yes]` | Delete one saved session with confirmation (required `--yes` without a terminal). Refuses active or unsafe sessions. |
 | `dx sessions prune [--older-than DAYS] [--yes]` | Delete prompt-bearing saved sessions whose newest message is older than the cutoff (default 30 days). Skips active and unsafe storage with warnings. |
-| `dx usage [--format text\|json] [--json] [--session ID] [--rebuild]` | Show or rebuild local token/cost usage totals offline. `--rebuild` rebuilds totals from session journals. |
+| `dx usage [--format text\|json] [--json] [--session ID] [--rebuild]` | Show or reconcile local token/cost usage totals offline. `--rebuild` reconciles totals with session journals and keeps ledger-only history. |
 | `dx skills list [--json]` | List discovered skills. |
 | `dx skills install <source> [--rev REV] [--subdir PATH] [--name NAME] [--project]` | Install a skill from a Git repository; `--project` installs under the project instead of user config. |
 | `dx skills update <name> [--rev REV]` | Update a skill dx installed. |

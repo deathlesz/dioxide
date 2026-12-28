@@ -178,6 +178,8 @@ Built-in roles: `general`, `researcher`, `reviewer`, `architect`, `verifier`, `i
 
 Known names: `read_file`, `write_file`, `edit_file`, `ask_user_question`, `present_plan`, `skill`, `tool_search`, `codemode`, `bash`, `process_output`, `process_status`, `process_list`, `process_wait`, `process_stop`, `recall`, `task_create`, `task_update`, `task_list`, `spawn_agents`, `agent_wait`, `agent_status`, `agent_steer`, `agent_remove`, `agent_update`, `board_post`, `board_read`, `swarm_land`.
 
+Releases before `apply_patch` was removed may have it in `disabled`. Remove only `apply_patch` from those lists and keep every other denial; unknown non-MCP names still fail validation.
+
 ## `[swarm]`
 
 | Key | Type | Default | Notes |

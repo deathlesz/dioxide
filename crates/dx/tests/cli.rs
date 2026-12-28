@@ -188,6 +188,14 @@ fn completions_generate_bash_zsh_and_fish_scripts() {
     assert!(!acp_line.contains("--resume"), "{acp_line}");
     assert!(!acp_line.contains("--continue"), "{acp_line}");
 
+    let logout_line = bash
+        .lines()
+        .skip_while(|line| line.trim() != "dx__subcmd__logout)")
+        .nth(1)
+        .unwrap_or_else(|| panic!("missing logout completion block in:\n{bash}"));
+    assert!(logout_line.contains("--log"), "{logout_line}");
+    assert!(!logout_line.contains("--config"), "{logout_line}");
+
     let singular = fixture.run(&["completion", "bash"]);
     assert!(singular.status.success(), "{}", stderr(&singular));
     assert_eq!(
@@ -523,8 +531,9 @@ fn subcommand_help_only_advertises_applicable_global_options() {
         ),
         (
             &["logout", "--help"],
-            &["--config", "--log"],
+            &["--log"],
             &[
+                "--config",
                 "--mode",
                 "--model",
                 "--resume",
@@ -655,6 +664,133 @@ fn existing_global_option_acceptance_is_preserved() {
         logout_chatgpt.status.success(),
         "{}",
         stderr(&logout_chatgpt)
+    );
+    let logout_after = fixture.run(&["logout", "--config", "missing.toml", "openrouter"]);
+    assert!(logout_after.status.success(), "{}", stderr(&logout_after));
+}
+
+#[test]
+fn usage_rebuild_retains_deleted_session_ledger_entries() {
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let state = fixture.home.path().join("state/dx");
+    let journal = state.join("sessions/deleted-session/journal.jsonl");
+    std::fs::create_dir_all(journal.parent().expect("session dir")).expect("create session dir");
+    let records = [
+        json!({
+            "v": 1,
+            "at": 1797206400,
+            "kind": "header",
+            "session_id": "deleted-session",
+            "project_root": fixture.project.path().display().to_string(),
+            "created_at": 1797206400,
+            "model": "openrouter:vendor/model",
+            "mode": "coding",
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206401,
+            "kind": "message",
+            "message": {
+                "role": "user",
+                "content": [{ "kind": "text", "text": "historical prompt" }],
+            },
+        }),
+        json!({
+            "v": 1,
+            "at": 1797206402,
+            "kind": "usage",
+            "record": {
+                "request_id": "old-r1",
+                "model": "vendor/model",
+                "agent": "root",
+                "kind": "turn",
+                "usage": {
+                    "input_tokens": 120,
+                    "output_tokens": 30,
+                    "cost_usd": "0.75",
+                    "charge_source": "reported_usd",
+                    "generation_id": "gen-old",
+                },
+            },
+        }),
+    ];
+    let text = records
+        .iter()
+        .map(serde_json::Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&journal, format!("{text}\n")).expect("write journal");
+
+    let ledger = state.join("usage/ledger.jsonl");
+    let rebuilt = fixture.run(&["usage", "--rebuild", "--format", "json"]);
+    assert!(rebuilt.status.success(), "{}", stderr(&rebuilt));
+    let before: serde_json::Value =
+        serde_json::from_slice(&rebuilt.stdout).expect("usage snapshot JSON");
+    assert_eq!(before["totals"]["logical_requests"], json!(1));
+    assert_eq!(before["totals"]["input_tokens"]["value"], json!(120));
+    assert_eq!(
+        before["totals"]["charges"]["reported_usd"]["value"],
+        json!("0.75")
+    );
+    let ledger_before = std::fs::read_to_string(&ledger).expect("ledger file");
+    assert!(
+        ledger_before.contains("\"session_id\":\"deleted-session\""),
+        "{ledger_before}"
+    );
+
+    let deleted = fixture.run(&["sessions", "delete", "deleted-session", "--yes"]);
+    assert!(deleted.status.success(), "{}", stderr(&deleted));
+    assert!(
+        !fixture
+            .home
+            .path()
+            .join("state/dx/sessions/deleted-session")
+            .exists()
+    );
+
+    let reconciled = fixture.run(&["usage", "--rebuild", "--format", "json"]);
+    assert!(reconciled.status.success(), "{}", stderr(&reconciled));
+    let after: serde_json::Value =
+        serde_json::from_slice(&reconciled.stdout).expect("usage snapshot JSON");
+    assert_eq!(after["totals"], before["totals"]);
+    let ledger_after = std::fs::read_to_string(&ledger).expect("ledger file");
+    assert_eq!(ledger_after, ledger_before);
+}
+
+#[test]
+fn removed_apply_patch_requires_removing_only_that_denial() {
+    let fixture = Fixture::new();
+    let config = fixture.home.path().join("config/dx/config.toml");
+    std::fs::create_dir_all(config.parent().expect("config dir")).expect("create config dir");
+    std::fs::write(
+        &config,
+        "[provider]\nmodel = \"openrouter:vendor/model\"\n[tools]\ndisabled = [\"apply_patch\", \"bash\"]\n",
+    )
+    .expect("write old config");
+
+    let old = fixture.run(&["config", "validate"]);
+    assert_eq!(old.status.code(), Some(1), "{}", stderr(&old));
+    let error = stderr(&old);
+    assert!(error.contains("unknown tool `apply_patch`"), "{error}");
+    assert!(!error.contains("unknown tool `bash`"), "{error}");
+
+    std::fs::write(
+        &config,
+        "[provider]\nmodel = \"openrouter:vendor/model\"\n[tools]\ndisabled = [\"bash\"]\n",
+    )
+    .expect("write migrated config");
+
+    let migrated = fixture.run(&["config", "validate"]);
+    assert!(migrated.status.success(), "{}", stderr(&migrated));
+    assert!(stdout(&migrated).contains("configuration is valid"));
+    let shown = fixture.run(&["config", "show"]);
+    assert!(shown.status.success(), "{}", stderr(&shown));
+    assert!(
+        stdout(&shown).contains("tools.disabled = bash"),
+        "{}",
+        stdout(&shown)
     );
 }
 

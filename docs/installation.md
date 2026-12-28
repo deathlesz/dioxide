@@ -73,6 +73,12 @@ install -m 755 "target/$gnu/release/dx" "$HOME/.local/bin/"
 
 The installer and Nix build recipes install the static worker beside `dx`; [README Development](../README.md#development) has the test-fixture build commands.
 
+## Upgrading
+
+Releases that shipped the `apply_patch` tool include it in older `tools.disabled` lists. Remove only `apply_patch` from those lists and keep every other denial; unknown non-MCP tool names still fail validation rather than being ignored.
+
+Deleting or pruning sessions does not erase historical usage. `dx usage --rebuild` reconciles the ledger with surviving journals and keeps ledger-only records, so charges for deleted sessions remain.
+
 ## Verify the installation
 
 ```bash
