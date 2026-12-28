@@ -336,7 +336,7 @@ fn trust_project(fixture: &DoctorFixture) {
 }
 
 #[test]
-fn sandbox_probe_passes_with_a_working_bwrap() {
+fn sandbox_probe_rejects_success_without_completion_marker() {
     let fixture = DoctorFixture::new();
     let bin = fixture.home.path().join("fake-bin");
     let dx = isolated_dx(&fixture);
@@ -350,13 +350,12 @@ fn sandbox_probe_passes_with_a_working_bwrap() {
     let sandbox = check(&report, "sandbox");
     let codemode = check(&report, "codemode");
 
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
-    assert_eq!(sandbox["data"]["reason"], json!("ready"));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("fail"), "{sandbox}");
+    assert_eq!(sandbox["data"]["reason"], json!("probe_incomplete"));
     let detail = sandbox["detail"].as_str().unwrap_or_default();
 
-    assert!(detail.contains("Bubblewrap completed"), "{sandbox}");
-    assert!(!detail.contains("codemode"), "{sandbox}");
+    assert!(detail.contains("filesystem"), "{sandbox}");
     assert_eq!(codemode["status"], json!("warn"), "{codemode}");
     assert_eq!(codemode["data"]["reason"], json!("missing_worker"));
 }
@@ -1917,9 +1916,14 @@ fn mismatched_worker_fails_compatibility_check() {
     fake_bwrap(
         &bin,
         r#"for arg in "$@"; do
-  if [ "$arg" = "--disable-userns" ]; then
+  if [ "$arg" = "dx-doctor" ]; then
+    printf 'dx-doctor-filesystem-probe-complete\n'
+    exit 0
+  fi
+  if [ "$arg" = "/runtime/dx-codemode-worker" ]; then
     printf '\000\000\000\034%s' '{"type":"ready","version":1}'
     while IFS= read -r _; do :; done
+    exit 0
   fi
 done
 exit 0"#,
@@ -1943,6 +1947,51 @@ exit 0"#,
     assert!(detail.contains("protocol version 2"), "{detail}");
     assert!(detail.contains("version 1"), "{detail}");
     assert!(detail.contains("dx-codemode-worker"), "{detail}");
+}
+
+#[test]
+fn codemode_preflight_exit_before_handshake_reports_launch_failure() {
+    let fixture = DoctorFixture::new();
+    let bin = fixture.home.path().join("fake-bin");
+    let dx = isolated_dx(&fixture);
+
+    write_executable(
+        &dx.with_file_name("dx-codemode-worker"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    fake_bwrap(
+        &bin,
+        r#"for arg in "$@"; do
+  if [ "$arg" = "dx-doctor" ]; then
+    printf 'dx-doctor-filesystem-probe-complete\n'
+    exit 0
+  fi
+done
+exit 0"#,
+    );
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
+    let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
+        command.env_remove("DX_SANDBOX").env("PATH", path);
+    });
+    let report = parse_report(&output);
+    let sandbox = check(&report, "sandbox");
+    let codemode = check(&report, "codemode");
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(sandbox["status"], json!("pass"), "{sandbox}");
+    assert_eq!(codemode["status"], json!("fail"), "{codemode}");
+    assert_eq!(codemode["data"]["reason"], json!("launch_failed"));
+    assert!(
+        codemode["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("could not start"),
+        "{codemode}"
+    );
+    let detail = codemode["detail"].as_str().unwrap_or_default();
+
+    assert!(detail.contains("handshake"), "{detail}");
+    assert!(!detail.contains("different protocol version"), "{detail}");
 }
 
 #[test]
@@ -2081,7 +2130,7 @@ fn disabled_codemode_tool_is_skipped() {
     let dx = isolated_dx(&fixture);
 
     fixture.write_user_config("[tools]\ndisabled = [\"codemode\"]\n");
-    fake_bwrap(&bin, "exit 0");
+    fake_bwrap(&bin, "echo dx-doctor-filesystem-probe-complete");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
     let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
         command.env_remove("DX_SANDBOX").env("PATH", path);
@@ -2110,7 +2159,7 @@ fn invalid_worker_fails_with_repair_guidance() {
     let dx = isolated_dx(&fixture);
 
     write_file(&dx.with_file_name("dx-codemode-worker"), "not executable\n");
-    fake_bwrap(&bin, "exit 0");
+    fake_bwrap(&bin, "echo dx-doctor-filesystem-probe-complete");
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").expect("PATH"));
     let output = run_doctor_with_bin(&fixture, &dx, &["doctor", "--json"], |command| {
         command.env_remove("DX_SANDBOX").env("PATH", path);

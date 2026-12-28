@@ -67,7 +67,7 @@ impl Runner for ProcessRunner {
             loop {
                 let frame = read_frame(&mut output, &read_budget)
                     .await
-                    .map_err(|(error, _)| error);
+                    .map_err(FrameReadError::into_io);
                 let failed = frame.is_err();
                 if inbound
                     .send(frame.map_err(|error| error.to_string()))
@@ -375,13 +375,18 @@ async fn probe_worker(
     output: &mut (impl AsyncRead + Unpin),
 ) -> Result<(), CodemodePreflightError> {
     let mut budget = Mutex::new(Budget::default());
-    let ready = read_frame(output, &budget).await.map_err(|(_, detail)| {
-        CodemodePreflightError::Incompatible {
-            expected: VERSION,
-            found: None,
-            detail,
-        }
-    })?;
+    let ready = read_frame(output, &budget)
+        .await
+        .map_err(|failure| match failure {
+            FrameReadError::NoFrame(_) => CodemodePreflightError::Launch {
+                detail: "the worker exited before the handshake".to_owned(),
+            },
+            FrameReadError::Failed { detail, .. } => CodemodePreflightError::Incompatible {
+                expected: VERSION,
+                found: None,
+                detail,
+            },
+        })?;
 
     match ready {
         FromWorker::Ready { version } if version == VERSION => {}
@@ -424,9 +429,12 @@ async fn probe_worker(
             detail: "the worker closed its input before the probe started",
         })?;
 
-    let frame = read_frame(output, &budget)
-        .await
-        .map_err(|(_, detail)| CodemodePreflightError::Operation { detail })?;
+    let frame =
+        read_frame(output, &budget)
+            .await
+            .map_err(|failure| CodemodePreflightError::Operation {
+                detail: failure.detail(),
+            })?;
 
     match frame {
         FromWorker::Finished { result: Ok(value) } if value.0 == PREFLIGHT_RESULT => Ok(()),
@@ -447,26 +455,84 @@ async fn probe_worker(
     }
 }
 
+enum FrameReadError {
+    /// No header byte arrived: the worker exited or broke its stream before
+    /// sending a frame.
+    NoFrame(io::Error),
+    Failed {
+        error: io::Error,
+        detail: &'static str,
+    },
+}
+
+impl FrameReadError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::NoFrame(error) | Self::Failed { error, .. } => error,
+        }
+    }
+
+    fn detail(&self) -> &'static str {
+        match self {
+            Self::NoFrame(_) => "the worker closed or broke the protocol stream",
+            Self::Failed { detail, .. } => detail,
+        }
+    }
+}
+
 async fn read_frame(
     input: &mut (impl AsyncRead + Unpin),
     budget: &Mutex<Budget>,
-) -> Result<FromWorker, (io::Error, &'static str)> {
-    let len = input
-        .read_u32()
-        .await
-        .map_err(|e| (e, "the worker closed or broke the protocol stream"))? as usize;
+) -> Result<FromWorker, FrameReadError> {
+    let mut header = [0; 4];
+    let mut filled = 0;
+
+    while filled < header.len() {
+        let read = input.read(&mut header[filled..]).await.map_err(|error| {
+            if filled == 0 {
+                FrameReadError::NoFrame(error)
+            } else {
+                FrameReadError::Failed {
+                    error,
+                    detail: "the worker closed the protocol stream mid-frame",
+                }
+            }
+        })?;
+
+        if read == 0 {
+            return Err(if filled == 0 {
+                FrameReadError::NoFrame(io::ErrorKind::UnexpectedEof.into())
+            } else {
+                FrameReadError::Failed {
+                    error: io::ErrorKind::UnexpectedEof.into(),
+                    detail: "the worker closed the protocol stream mid-frame",
+                }
+            });
+        }
+        filled += read;
+    }
+
+    let len = u32::from_be_bytes(header) as usize;
     budget
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .charge(len)
-        .map_err(|e| (e, "the worker sent an oversized protocol frame"))?;
+        .map_err(|error| FrameReadError::Failed {
+            error,
+            detail: "the worker sent an oversized protocol frame",
+        })?;
     let mut bytes = vec![0; len];
     input
         .read_exact(&mut bytes)
         .await
-        .map_err(|e| (e, "the worker closed the protocol stream mid-frame"))?;
-    serde_json::from_slice(&bytes)
-        .map_err(|e| (e.into(), "the worker sent a malformed protocol frame"))
+        .map_err(|error| FrameReadError::Failed {
+            error,
+            detail: "the worker closed the protocol stream mid-frame",
+        })?;
+    serde_json::from_slice(&bytes).map_err(|error| FrameReadError::Failed {
+        error: error.into(),
+        detail: "the worker sent a malformed protocol frame",
+    })
 }
 
 #[cfg(test)]
@@ -520,6 +586,83 @@ mod tests {
                 CodemodePreflightError::WorkerMissing { ref path } if *path == sibling
             ),
             "unexpected worker status: {error:?}"
+        );
+    }
+
+    fn encode_frame(message: &impl serde::Serialize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        Budget::default()
+            .write(&mut bytes, message)
+            .expect("encode frame");
+        bytes
+    }
+
+    #[tokio::test]
+    async fn probe_worker_succeeds_after_a_matching_handshake_and_result() {
+        let mut output = encode_frame(&FromWorker::Ready { version: VERSION });
+        output.extend(encode_frame(&FromWorker::Finished {
+            result: Ok(EncodedText(PREFLIGHT_RESULT.to_owned())),
+        }));
+        let mut input = tokio::io::sink();
+
+        let outcome = probe_worker(&mut input, &mut output.as_slice()).await;
+
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn probe_worker_reports_empty_startup_stream_as_launch_failure() {
+        let mut input = tokio::io::sink();
+        let mut output = tokio::io::empty();
+
+        let outcome = probe_worker(&mut input, &mut output).await;
+
+        assert!(
+            matches!(outcome, Err(CodemodePreflightError::Launch { .. })),
+            "unexpected preflight outcome: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_worker_reports_a_mismatched_ready_version_as_incompatible() {
+        let output = encode_frame(&FromWorker::Ready {
+            version: VERSION + 1,
+        });
+        let mut input = tokio::io::sink();
+
+        let outcome = probe_worker(&mut input, &mut output.as_slice()).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Err(CodemodePreflightError::Incompatible {
+                    expected,
+                    found: Some(found),
+                    ..
+                }) if expected == VERSION && found == VERSION + 1
+            ),
+            "unexpected preflight outcome: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_worker_reports_a_malformed_frame_as_incompatible() {
+        let mut output = vec![0, 0, 0, 5];
+        output.extend_from_slice(b"nope!");
+        let mut input = tokio::io::sink();
+
+        let outcome = probe_worker(&mut input, &mut output.as_slice()).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Err(CodemodePreflightError::Incompatible {
+                    found: None,
+                    detail,
+                    ..
+                }) if detail == "the worker sent a malformed protocol frame"
+            ),
+            "unexpected preflight outcome: {outcome:?}"
         );
     }
 

@@ -79,8 +79,13 @@ if mkdir "$write_probe" 2>/dev/null; then
     echo "the sandbox allowed a write to the project directory" >&2
     exit 13
 fi
+printf '%s\n' dx-doctor-filesystem-probe-complete
 exit 0
 "#;
+
+/// Printed only after every filesystem check in `SANDBOX_PROBE_SCRIPT` passes.
+/// It detects a launcher that skipped the script; it does not authenticate one.
+const SANDBOX_PROBE_COMPLETE: &str = "dx-doctor-filesystem-probe-complete";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -405,6 +410,22 @@ async fn check_sandbox(launch_dir: Option<&Path>) -> (Check, SandboxState) {
         };
 
     if output.status.success() {
+        if !probe_completed(&output.stdout) {
+            return (
+                Check::fail(
+                    "sandbox",
+                    "bubblewrap probe did not complete its filesystem checks",
+                    Some(
+                        "the launcher exited successfully without completing the filesystem \
+                         probe; plan mode fails closed"
+                            .to_owned(),
+                    ),
+                    json!({"disabled": false, "available": false, "reason": "probe_incomplete"}),
+                ),
+                SandboxState::PlanningBroken,
+            );
+        }
+
         return (
             Check::pass(
                 "sandbox",
@@ -538,6 +559,12 @@ fn sandbox_discover_failure(error: &SandboxError) -> Check {
             json!({"disabled": false, "available": false, "reason": "launch_failed"}),
         ),
     }
+}
+
+fn probe_completed(stdout: &[u8]) -> bool {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .any(|line| line.trim() == SANDBOX_PROBE_COMPLETE)
 }
 
 fn probe_output(stderr: &[u8], stdout: &[u8]) -> String {
