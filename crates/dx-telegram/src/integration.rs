@@ -258,11 +258,12 @@ async fn stale_command_reply_cannot_leave_plan_mode() {
     let requests = server.requests();
     let response = |i: usize| requests[i].body["text"].as_str().unwrap();
     assert!(response(0).contains("No matching question"));
-    assert!(response(1).starts_with(dx_core::Mode::Plan.label()));
-    assert!(response(1).contains("vendor/model-a"));
+    assert!(response(1).contains("Mode: Plan"));
+    assert!(response(1).contains("Model: vendor/model-a"));
+    assert!(response(1).contains("Activity:"));
     assert!(response(2).contains("Unknown command"));
     assert!(response(3).contains("Unknown command"));
-    assert_eq!(response(7), "No swarm.");
+    assert!(response(7).contains("No swarm"));
     stop.send_replace(true);
     timeout(Duration::from_secs(5), task)
         .await
@@ -303,6 +304,80 @@ async fn private_chat_runs_prompt_and_shuts_down() {
     })
     .await
     .unwrap();
+    stop.send_replace(true);
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reasoning_menu_buttons_apply_choice_and_reject_stale_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = FakeServer::start(vec![Reply::json(
+        r#"{"data":[{"model_group":"vendor/model-a","supported_reasoning_efforts":["low","medium","high"]}]}"#,
+    )])
+    .await;
+    let server = FakeServer::start(vec![
+        success(message(99, 7, "menu")),
+        success(json!(true)),
+        success(message(99, 7, "edited")),
+        success(message(99, 7, "edited")),
+        success(json!(true)),
+        success(message(99, 7, "stale")),
+        success(message(99, 7, "extra")),
+    ])
+    .await;
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, rx) = Mailbox::new();
+    let task = tokio::spawn(session::serve(
+        chat(&server),
+        options(dir.path(), &provider),
+        rx,
+        shutdown,
+    ));
+    tx.admit(incoming(message(7, 7, "/reasoning")));
+    timeout(Duration::from_secs(10), server.wait_for_requests(1))
+        .await
+        .unwrap();
+    let menu = &server.requests()[0].body;
+    assert!(menu["text"].as_str().unwrap().contains("Reasoning"));
+    let buttons = menu["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    assert!(buttons.len() >= 3);
+    let high = buttons
+        .iter()
+        .find_map(|row| {
+            let button = &row[0];
+            button["text"]
+                .as_str()
+                .unwrap()
+                .contains("High")
+                .then(|| button["callback_data"].as_str().unwrap().to_owned())
+        })
+        .expect("high reasoning button");
+    tx.admit(callback(7, 10, &high));
+    timeout(Duration::from_secs(10), server.wait_for_requests(4))
+        .await
+        .unwrap();
+    let requests = server.requests();
+    assert!(requests[2].path.ends_with("/EditMessageText"));
+    assert!(
+        requests[2].body["text"]
+            .as_str()
+            .unwrap()
+            .contains("Reasoning set to High")
+    );
+    assert!(requests[3].path.ends_with("/EditMessageReplyMarkup"));
+    tx.admit(callback(7, 10, &high));
+    timeout(Duration::from_secs(10), server.wait_for_requests(6))
+        .await
+        .unwrap();
+    assert!(
+        server.requests()[5].body["text"]
+            .as_str()
+            .unwrap()
+            .contains("outdated")
+    );
     stop.send_replace(true);
     timeout(Duration::from_secs(5), task)
         .await
@@ -440,7 +515,12 @@ async fn cancel_interrupts_blocked_download_and_does_not_run_a_prompt() {
         .unwrap();
     let response = &other_server.requests()[0].body;
     assert_eq!(response["chat_id"], 8);
-    assert!(response["text"].as_str().unwrap().contains("idle"));
+    assert!(
+        response["text"]
+            .as_str()
+            .unwrap()
+            .contains("Activity: Idle")
+    );
     tx.admit(incoming(message(7, 7, "/cancel")));
     timeout(Duration::from_secs(5), server.wait_for_requests(2))
         .await
@@ -449,7 +529,7 @@ async fn cancel_interrupts_blocked_download_and_does_not_run_a_prompt() {
         server.requests()[1].body["text"]
             .as_str()
             .unwrap()
-            .contains("Cancellation")
+            .contains("Cancelled")
     );
     gate.notify_one();
     stop.send_replace(true);

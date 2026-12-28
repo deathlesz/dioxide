@@ -28,7 +28,9 @@ Repeated `--allow-user` replaces the configured list for one launch. Restart to 
 
 ## Chat
 
-Send text to start work or steer it at the next safe point. Send a single photo or supported image file when idle, optionally with a caption. Albums are unsupported. The bot shows typing and formatted final responses, not tool logs or reasoning. Tap a choice, or toggle multiple choices and tap Done. Reply directly to the current question to submit custom text with any checked options. Send ordinary prompts as new messages, not replies.
+Send text to start work or steer it at the next safe point. Send a single photo or supported image file when idle, optionally with a caption. Albums are unsupported. The bot shows typing and formatted final responses, not tool logs or reasoning. Session warnings and errors include their details, formatted with Markdown and emoji labels. Tap a choice, or toggle multiple choices and tap Done. Reply directly to the current question to submit custom text with any checked options. Send ordinary prompts as new messages, not replies.
+
+`/reasoning` without an argument opens inline buttons for the levels the current model supports; choosing one updates the session. `/model` lists models with display names and exact selectors to send.
 
 | Commands | Action |
 | --- | --- |

@@ -9,6 +9,37 @@ pub enum ProviderFailure {
     ContextOverflow,
 }
 
+/// User-facing explanation for a provider failure reported beside an error event.
+pub fn provider_failure_message(route: &str, category: ProviderFailure) -> String {
+    let (headline, explanation, next) = match category {
+        ProviderFailure::QuotaExhausted => (
+            "Quota exhausted",
+            "The provider reported a usage or capacity limit.",
+            "Check the route's usage limits.",
+        ),
+        ProviderFailure::CreditsExhausted => (
+            "Credits exhausted",
+            "The provider reported that the account is out of credits.",
+            "Check the route's credit balance.",
+        ),
+        ProviderFailure::PolicyBlocked => (
+            "Policy blocked",
+            "The provider blocked this request under its policy or eligibility rules.",
+            "Review the route's policy or account settings.",
+        ),
+        ProviderFailure::ContextOverflow => (
+            "Context overflow",
+            "The provider rejected the request because it exceeds the model context window.",
+            "Compact or start a new session, or choose a model with a larger window.",
+        ),
+    };
+
+    format!(
+        "{headline} · {}\n{explanation} {next}",
+        crate::route::display_name(route)
+    )
+}
+
 /// Failures of a provider request.
 ///
 /// Messages are user-facing: the TUI and headless renderers print them

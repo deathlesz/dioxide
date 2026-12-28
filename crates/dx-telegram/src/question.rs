@@ -73,25 +73,25 @@ impl Pending {
         let index = batch.answers.len();
         let q = batch.request.questions.get(index)?;
         let mut text = format!(
-            "{}/{} · {}\n{}",
+            "❓ **Question {}/{}** · {}\n{}\n",
             index + 1,
             batch.request.questions.len(),
             q.header,
             q.question
         );
         for (i, o) in q.options.iter().enumerate() {
-            text.push_str(&format!("\n{}. {} — {}", i + 1, o.label, o.description));
+            text.push_str(&format!("\n{}. **{}** — {}", i + 1, o.label, o.description));
             if let Some(preview) = &o.preview {
                 text.push('\n');
                 text.push_str(preview);
             }
         }
         if q.multi_select {
-            text.push_str("\nToggle choices, then tap Done.");
+            text.push_str("\n\n☑️ Toggle choices, then tap **Done**.");
         }
-        text.push_str("\nReply to this message to add a custom answer.");
+        text.push_str("\n💬 Reply to this message to add a custom answer.");
         let message = chat
-            .send(render::plain(&text), Some(keyboard(q, &[])))
+            .send(render::format(&text), Some(keyboard(q, &[])))
             .await
             .ok()?;
         Some(Self {
@@ -148,7 +148,9 @@ impl Pending {
             _ => {
                 let _ = chat
                     .send(
-                        render::plain("Tap a choice or reply directly to the current question."),
+                        render::format(
+                            "👉 Tap a choice or reply directly to the current question.",
+                        ),
                         None,
                     )
                     .await;

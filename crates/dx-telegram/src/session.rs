@@ -1,14 +1,18 @@
 use std::{sync::Arc, time::Duration};
 
-use dx_core::{AgentEvent, TurnFinishReason};
+use dx_core::{AgentEvent, TurnFinishReason, error::provider_failure_message};
 use dx_session::runtime::{
     self, OpenOptions, SessionEvents, SessionHandle,
     requests::{AttachmentInput, SideAnswerUpdate},
     stream::{EventKind, Origin},
+    subscriptions::ReasoningSnapshot,
 };
 use teloxide_core::{
     requests::Requester,
-    types::{ChatAction, Message, UpdateKind},
+    types::{
+        CallbackQuery, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId,
+        UpdateKind,
+    },
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -32,6 +36,11 @@ struct State {
 struct Turn {
     text: String,
     failed: bool,
+    reported_error: bool,
+}
+
+fn safe_line(text: &str) -> String {
+    dx_session::text::terminal_safe_line(text)
 }
 
 impl Turn {
@@ -45,23 +54,53 @@ impl Turn {
             AgentEvent::TextCompleted { text } | AgentEvent::PlanPresented { plan: text } => {
                 self.text = text
             }
-            AgentEvent::Warning { .. } => return Some("Session warning: an operation may not have applied. Check /status and /model before continuing.".into()),
-            AgentEvent::Error { .. } if !state.busy => return Some("Could not start the turn. Check the model, credentials and session state.".into()),
-            AgentEvent::Error { .. } => self.failed = true,
+            AgentEvent::Warning { message } => {
+                return Some(format!("⚠️ **Warning**\n{}", safe_line(&message)));
+            }
+            AgentEvent::CompactionFailed { message } => {
+                return Some(format!(
+                    "⚠️ **Compaction warning**\n{}",
+                    safe_line(&message)
+                ));
+            }
+            AgentEvent::InputRequired { kind, detail } => {
+                return Some(format!(
+                    "❓ **Input required** ({})\n{}",
+                    kind.as_str(),
+                    safe_line(&detail)
+                ));
+            }
+            AgentEvent::Error { message } => {
+                if state.busy {
+                    self.failed = true;
+                }
+                self.reported_error = true;
+                return Some(format!("❌ **Error**\n{}", safe_line(&message)));
+            }
             AgentEvent::TurnFinished { reason, .. } => {
                 state.busy = false;
                 let text = std::mem::take(&mut self.text);
+                if reason == TurnFinishReason::Error && self.reported_error {
+                    return None;
+                }
                 return Some(match reason {
-                    TurnFinishReason::Cancelled => "Cancelled.".into(),
+                    TurnFinishReason::Cancelled => "🛑 Cancelled.".into(),
                     TurnFinishReason::Error => {
-                        "Turn failed. Check the model, credentials and provider connection.".into()
+                        "❌ **Turn failed**\nCheck the model, credentials and provider connection."
+                            .into()
                     }
                     TurnFinishReason::InputRequired => {
-                        "Input required. Please retry the request.".into()
+                        "⚠️ Input required. Please retry the request.".into()
                     }
-                    TurnFinishReason::Stop | TurnFinishReason::PlanPresented | TurnFinishReason::Length if !text.trim().is_empty() => text,
-                    _ if self.failed => "Turn failed.".into(),
-                    _ => format!("Turn finished: {reason:?}."),
+                    TurnFinishReason::Stop
+                    | TurnFinishReason::PlanPresented
+                    | TurnFinishReason::Length
+                        if !text.trim().is_empty() =>
+                    {
+                        text
+                    }
+                    _ if self.failed => "❌ Turn failed.".into(),
+                    _ => format!("✅ Turn finished: {reason:?}."),
                 });
             }
             _ => {}
@@ -93,16 +132,24 @@ fn interrupted_step_is_not_a_final_answer() {
     let error = turn
         .event(
             AgentEvent::Error {
-                message: "private detail".into(),
+                message: "runtime detail".into(),
             },
             &mut state,
         )
         .unwrap();
-    assert!(!error.contains("private detail"));
+    assert!(error.contains("runtime detail"));
+    let warning = turn
+        .event(
+            AgentEvent::Warning {
+                message: "model change deferred".into(),
+            },
+            &mut state,
+        )
+        .unwrap();
+    assert!(warning.contains("model change deferred"));
 }
 
 enum Output {
-    Plain(String),
     Markdown(String),
 }
 
@@ -125,12 +172,21 @@ async fn pump(mut events: SessionEvents, state: watch::Sender<State>, out: mpsc:
         if let EventKind::Agent {
             origin: Origin::Root,
             event,
+            failure,
             ..
         } = event.kind
-            && let Some(answer) = turn.event(*event, &mut current)
-            && out.try_send(Output::Markdown(answer)).is_err()
         {
-            eprintln!("dx: Telegram output unavailable");
+            let mut event = *event;
+            if let Some(failure) = failure
+                && let AgentEvent::Error { message } = &mut event
+            {
+                *message = provider_failure_message(failure.route(), failure.category());
+            }
+            if let Some(answer) = turn.event(event, &mut current)
+                && out.try_send(Output::Markdown(answer)).is_err()
+            {
+                eprintln!("dx: Telegram output unavailable");
+            }
         }
         if changed || busy != current.busy {
             state.send_replace(current.clone());
@@ -140,10 +196,8 @@ async fn pump(mut events: SessionEvents, state: watch::Sender<State>, out: mpsc:
 
 async fn deliver(chat: Chat, mut rx: mpsc::Receiver<Output>) {
     while let Some(item) = rx.recv().await {
-        let chunks = match item {
-            Output::Plain(s) => render::plain(&s),
-            Output::Markdown(s) => render::format(&s),
-        };
+        let Output::Markdown(s) = item;
+        let chunks = render::format(&s);
         let _ = chat.send(chunks, None).await;
     }
 }
@@ -185,6 +239,7 @@ pub async fn serve(
     let (tx, mut state) = watch::channel(State::default());
     let events = tokio::spawn(pump(events, tx, out.clone()));
     let mut pending: Option<Pending> = None;
+    let mut reasoning_menu: Option<MessageId> = None;
     let mut btw = h.watch_btw();
     let mut tick = interval(Duration::from_secs(4));
     let mut side_id = 0;
@@ -205,12 +260,14 @@ pub async fn serve(
                             let next=state.borrow_and_update().epoch;
                             if next!=epoch || pending.as_ref().is_some_and(Pending::closed) {
                                 epoch=next;
+                                retire_menu(&chat,&mut reasoning_menu).await;
                                 if let Some(question)=pending.take(){question.retire(&chat).await;}
                             }
                             tick.reset_immediately();
                             continue;
                         }
                         Some(batch)=questions.recv(),if pending.is_none()=>{
+                            retire_menu(&chat,&mut reasoning_menu).await;
                             pending=Pending::show(&chat,batch).await;
                             continue;
                         }
@@ -220,7 +277,7 @@ pub async fn serve(
                             if value.epoch!=epoch{continue;}
                             match value.value{
                                 Some(SideAnswerUpdate::Finished{answer,..})=>Output::Markdown(answer),
-                                Some(SideAnswerUpdate::Failed{..})=>Output::Plain("Side question failed.".into()),
+                                Some(SideAnswerUpdate::Failed{..})=>Output::Markdown("❌ **Side question failed.**".into()),
                                 _=>continue,
                             }
                         }
@@ -236,11 +293,17 @@ pub async fn serve(
                             let Some((stamp,update))=update else {break;};
                             if stamp!=generation {continue;}
                             let Some(update)=update else {
-                                let _=out.send(Output::Plain("Input queue full. Please resend.".into())).await;
+                                let _=out.send(Output::Markdown("⚠️ **Input queue full.** Please resend your message.".into())).await;
                                 continue;
                             };
                             if let UpdateKind::CallbackQuery(q)=&update{
                                 let _=chat.bot.answer_callback_query(q.id.clone()).await;
+                                if q.data.as_deref().is_some_and(|d|d.starts_with("r:")) {
+                                    if let Some(feedback)=handle_reasoning_callback(&chat,&h,q,&mut reasoning_menu).await {
+                                        let _=out.send(Output::Markdown(feedback)).await;
+                                    }
+                                    continue;
+                                }
                             }
                             let message=match &update {UpdateKind::Message(m)=>Some(m),_=>None};
                             let text=message.and_then(Message::text).unwrap_or_default();
@@ -252,17 +315,29 @@ pub async fn serve(
                                 } else {pending=Some(question);}
                             }
                             let Some(m)=message else {continue;};
+                            retire_menu(&chat,&mut reasoning_menu).await;
                             let snapshot=state.borrow().clone();
                             if m.reply_to_message().is_some(){
-                                Output::Plain("No matching question. Send a new message instead.".into())
+                                Output::Markdown("⚠️ **No matching question.** Send a new message instead.".into())
+                            } else if text.trim()=="/reasoning" {
+                                match commands::reasoning_menu(&h).await {
+                                    Ok((body,options))=>{
+                                        let keys=options.into_iter().map(|(data,label)|vec![InlineKeyboardButton::callback(label,data)]).collect::<Vec<_>>();
+                                        match chat.send(render::format(&body),Some(InlineKeyboardMarkup::new(keys))).await {
+                                            Ok(id)=>{reasoning_menu=Some(id);continue;}
+                                            Err(())=>Output::Markdown("⚠️ Could not show reasoning choices.".into()),
+                                        }
+                                    }
+                                    Err(error)=>Output::Markdown(format!("⚠️ {error}")),
+                                }
                             } else if text.starts_with('/') {
                                 side_id+=1;
                                 let activity=if pending.is_some(){"waiting for input"}else if snapshot.busy{"working"}else{"idle"};
-                                Output::Plain(commands::dispatch(&h,text,side_id,activity).await.unwrap_or_else(|e|e))
+                                Output::Markdown(commands::dispatch(&h,text,side_id,activity).await.unwrap_or_else(|e|format!("❌ {e}")))
                             } else {
                                 match prepare_prompt(&chat,&h,m,limit,snapshot.busy).await {
                                     Ok(prompt)=>{ready=Some(prompt);break;},
-                                    Err(error)=>Output::Plain(error),
+                                    Err(error)=>Output::Markdown(format!("❌ {error}")),
                                 }
                             }
                         }
@@ -280,7 +355,7 @@ pub async fn serve(
                     // Once submitted, wait for the actor to register the turn token.
                     // Dropping the acknowledgement could let /cancel miss that turn.
                     if let Err(error)=admit(&h,prompt).await {
-                        let _=out.try_send(Output::Plain(error));
+                        let _=out.try_send(Output::Markdown(format!("❌ {error}")));
                     }
                     continue;
                 },
@@ -289,14 +364,15 @@ pub async fn serve(
             if let Some(q) = pending.take() {
                 let _ = timeout(Duration::from_secs(2), q.retire(&chat)).await;
             }
-            let _ = out.try_send(Output::Plain(
-                result
-                    .map(|_| "Cancellation requested.".into())
-                    .unwrap_or_else(commands::error),
-            ));
+            let message = match result {
+                Ok(()) => "🛑 **Cancelled.** Requested cancellation.".to_owned(),
+                Err(error) => format!("❌ {}", commands::error(error)),
+            };
+            let _ = out.try_send(Output::Markdown(message));
         }
     };
     tokio::select! {_=stop.changed()=>{},_=work=>{}}
+    retire_menu(&chat, &mut reasoning_menu).await;
     drop(pending);
     drop(questions);
     let _ = h.cancel_all().await;
@@ -311,6 +387,62 @@ pub async fn serve(
         .is_err()
     {
         delivery.abort();
+    }
+}
+
+async fn retire_menu(chat: &Chat, menu: &mut Option<MessageId>) {
+    if let Some(id) = menu.take() {
+        let _ = chat.bot.edit_message_reply_markup(chat.id, id).await;
+    }
+}
+
+async fn handle_reasoning_callback(
+    chat: &Chat,
+    h: &SessionHandle,
+    q: &CallbackQuery,
+    menu: &mut Option<MessageId>,
+) -> Option<String> {
+    let data = q.data.as_deref()?;
+    let (epoch, label) = commands::reasoning_callback(data)?;
+    if menu.as_ref() != q.regular_message().map(|m| &m.id) {
+        return Some("⚠️ That reasoning menu is outdated. Run `/reasoning` again.".into());
+    }
+    let context = commands::fresh(h.watch_context()).await.ok()?;
+    if context.epoch != epoch {
+        retire_menu(chat, menu).await;
+        return Some("⚠️ That reasoning menu is outdated. Run `/reasoning` again.".into());
+    }
+    let Ok(reasoning) = commands::fresh(h.watch_reasoning()).await else {
+        return Some("⚠️ Could not read reasoning choices.".into());
+    };
+    let ReasoningSnapshot::Loaded { levels } = reasoning.value else {
+        return Some("⚠️ Model capabilities are pending.".into());
+    };
+    let Some(effort) = dx_session::interactive::reasoning_choice(label, &levels) else {
+        return Some(
+            "⚠️ That reasoning level is no longer available. Run `/reasoning` again.".into(),
+        );
+    };
+    match h.set_reasoning_effort(effort).await {
+        Ok(()) => {
+            let id = menu.take()?;
+            let message = format!("🧠 Reasoning set to {}.", commands::reasoning_label(effort));
+            let edited = chat
+                .bot
+                .edit_message_text(chat.id, id, &message)
+                .await
+                .is_ok();
+            let _ = chat.bot.edit_message_reply_markup(chat.id, id).await;
+            if edited {
+                None
+            } else {
+                Some(format!(
+                    "🧠 **Reasoning** set to **{}**.",
+                    commands::reasoning_label(effort)
+                ))
+            }
+        }
+        Err(error) => Some(format!("❌ {}", commands::error(error))),
     }
 }
 
