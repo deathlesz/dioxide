@@ -79,49 +79,54 @@ fn trust_decision(
     paths: &StatePaths,
     root: &RootInfo,
     snapshot: &ProjectConfigSnapshot,
-) -> (ProjectTrust, String) {
+) -> (ProjectTrust, Option<String>) {
     if cli.trust_project {
         return (
             ProjectTrust::Trusted,
-            "trusted for this run (--trust-project)".to_owned(),
+            Some("trusted for this run (--trust-project)".to_owned()),
         );
     }
 
     match trust::state(paths, &root.path, snapshot.hash()) {
         Ok(TrustState::Trusted) => (
             ProjectTrust::Trusted,
-            "project configuration is trusted".to_owned(),
+            Some("project configuration is trusted".to_owned()),
         ),
-        Ok(TrustState::Absent) => {
-            let required = snapshot.requires_trust();
-
-            if required.is_empty() {
-                (
-                    ProjectTrust::Restricted,
-                    "project configuration requires no trust".to_owned(),
-                )
-            } else {
-                (
-                    ProjectTrust::Restricted,
-                    format!(
-                        "project configuration is untrusted and requires trust ({}); restricted \
-                         values are ignored. Run interactively to trust it or pass \
-                         --trust-project for one run",
-                        required.join(", ")
-                    ),
-                )
-            }
-        }
+        Ok(TrustState::Absent) => (ProjectTrust::Restricted, None),
         Ok(TrustState::Changed) => (
             ProjectTrust::Restricted,
-            "project configuration changed since it was trusted; restricted values are ignored \
-             until it is trusted again"
-                .to_owned(),
+            Some(
+                "project configuration changed since it was trusted; restricted values are ignored \
+                 until it is trusted again"
+                    .to_owned(),
+            ),
         ),
         Err(error) => (
             ProjectTrust::Restricted,
-            format!("the trust store is unreadable ({error}); project configuration is restricted"),
+            Some(format!(
+                "the trust store is unreadable ({error}); project configuration is restricted"
+            )),
         ),
+    }
+}
+
+fn untrusted_trust_line(snapshot: &ProjectConfigSnapshot, restricted: &[String]) -> String {
+    let mut keys = restricted.to_vec();
+
+    for key in snapshot.requires_trust() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+
+    if keys.is_empty() {
+        "project configuration requires no trust".to_owned()
+    } else {
+        format!(
+            "project configuration is untrusted and requires trust ({}); restricted values are \
+             ignored. Run interactively to trust it or pass --trust-project for one run",
+            keys.join(", ")
+        )
     }
 }
 
@@ -153,6 +158,8 @@ fn inspect(cli: &Cli, paths: &StatePaths) -> Result<(Settings, ConfigReport, Str
 
         exit::FAILURE
     })?;
+    let trust_line =
+        trust_line.unwrap_or_else(|| untrusted_trust_line(&snapshot, &report.restricted));
 
     Ok((settings, report, trust_line))
 }

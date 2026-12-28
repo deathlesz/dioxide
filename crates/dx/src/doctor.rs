@@ -1138,7 +1138,16 @@ fn check_config_and_trust(
             return (config, trust, None);
         }
     };
-    let required_keys = snapshot.requires_trust();
+    let mut required_keys = snapshot.requires_trust();
+
+    if let Ok(restricted) = snapshot.restricted_keys(&config_paths) {
+        for key in restricted {
+            if !required_keys.contains(&key) {
+                required_keys.push(key);
+            }
+        }
+    }
+
     let config_hash = snapshot.hash().map(str::to_owned);
     let trust_result = trust::state(paths, &root.path, config_hash.as_deref());
     let (trust_check, effective_trust) = match &trust_result {

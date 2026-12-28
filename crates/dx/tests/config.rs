@@ -776,3 +776,123 @@ fn config_scalar_edits_resolve_toml_paths_and_preserve_unrelated_bytes() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), inline);
     }
 }
+
+#[test]
+fn config_validation_enforces_scalar_bounds_from_file_and_cli() {
+    let fixture = ConfigFixture::new();
+    fixture.write_file(&fixture.user_config(), "[agent]\nmax_output_tokens = 0\n");
+
+    for command in ["validate", "show"] {
+        let output = fixture.run(&["config", command]);
+        assert!(!output.status.success(), "{command}: {}", stdout(&output));
+        let error = stderr(&output);
+        assert!(error.contains("agent.max_output_tokens"), "{error}");
+        assert!(error.contains("at least 1"), "{error}");
+        assert!(
+            error.contains(&fixture.user_config().display().to_string()),
+            "{error}"
+        );
+    }
+
+    fixture.write_file(&fixture.user_config(), "[agent]\nmax_output_tokens = 1\n");
+    let valid = fixture.run(&["config", "validate"]);
+    assert_success(&valid);
+    let show = fixture.run(&["config", "show"]);
+    assert_success(&show);
+    assert_eq!(
+        line(&stdout(&show), "agent.max_output_tokens = "),
+        "agent.max_output_tokens = 1  [user]"
+    );
+
+    std::fs::remove_file(fixture.user_config()).expect("remove user config");
+    let rejected = fixture.run(&["config", "set", "agent.max_output_tokens", "0"]);
+    assert!(!rejected.status.success());
+    assert!(
+        stderr(&rejected).contains("at least 1"),
+        "{}",
+        stderr(&rejected)
+    );
+    assert!(!fixture.user_config().exists());
+
+    assert_success(&fixture.run(&["config", "set", "agent.max_output_tokens", "1"]));
+    assert_eq!(
+        std::fs::read_to_string(fixture.user_config()).expect("read user config"),
+        "[agent]\nmax_output_tokens = 1\n"
+    );
+}
+
+#[test]
+fn config_semantic_errors_name_the_winning_file() {
+    let fixture = ConfigFixture::new();
+    fixture.write_file(&fixture.user_config(), "[agent]\nmax_steps = 0\n");
+    fixture.write_file(&fixture.explicit_config(), "[agent]\nmax_steps = 1\n");
+
+    let overridden = fixture
+        .command()
+        .args(["config", "validate", "--config"])
+        .arg(fixture.explicit_config())
+        .output()
+        .expect("run validate with explicit override");
+    assert_success(&overridden);
+
+    fixture.write_file(&fixture.user_config(), "[agent]\nmax_steps = 4\n");
+    fixture.write_file(&fixture.explicit_config(), "[agent]\nmax_steps = 0\n");
+    let rejected = fixture
+        .command()
+        .args(["config", "validate", "--config"])
+        .arg(fixture.explicit_config())
+        .output()
+        .expect("run validate with invalid explicit override");
+    assert!(!rejected.status.success());
+    let error = stderr(&rejected);
+    assert!(error.contains("agent.max_steps"), "{error}");
+    assert!(
+        error.contains(&fixture.explicit_config().display().to_string()),
+        "{error}"
+    );
+    assert!(
+        !error.contains(&fixture.user_config().display().to_string()),
+        "{error}"
+    );
+}
+
+#[test]
+fn config_trust_report_reflects_lower_layer_agent_switches() {
+    let fixture = ConfigFixture::new();
+    fixture.write_file(
+        &fixture.user_config(),
+        "[agents]\nenabled = false\nwake_on_finish = false\n",
+    );
+    fixture.write_file(
+        &fixture.project_config(),
+        "[agents]\nenabled = true\nwake_on_finish = true\n",
+    );
+
+    for command in ["show", "validate"] {
+        let output = fixture.run(&["config", command]);
+        assert_success(&output);
+        let out = stdout(&output);
+        let trust_line = out
+            .lines()
+            .find(|line| line.starts_with("trust: "))
+            .unwrap_or_else(|| panic!("{command}: missing trust line in:\n{out}"));
+        assert!(
+            trust_line.to_ascii_lowercase().contains("untrusted"),
+            "{trust_line}"
+        );
+        assert!(!trust_line.contains("requires no trust"), "{trust_line}");
+        assert!(trust_line.contains("agents.enabled"), "{trust_line}");
+        assert!(trust_line.contains("agents.wake_on_finish"), "{trust_line}");
+
+        if command == "show" {
+            assert_eq!(
+                line(&out, "agents.enabled = "),
+                "agents.enabled = false  [user]"
+            );
+            assert_eq!(
+                line(&out, "agents.wake_on_finish = "),
+                "agents.wake_on_finish = false  [user]"
+            );
+        }
+    }
+}

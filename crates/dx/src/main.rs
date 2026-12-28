@@ -1571,9 +1571,25 @@ async fn trust_gate(cli: &Cli, startup: &Startup, paths: &StatePaths) -> Result<
         return startup.resolve(overrides, false, ProjectTrust::Trusted);
     }
 
-    // Classify the project snapshot without resolving any layer. The trust
-    // answer decides which settings win, and only those should be validated.
-    let wanted = startup.snapshot.requires_trust();
+    // Classify what the project actually wants, including restrictions that
+    // depend on the merged lower layers. The trust answer decides which
+    // settings win, and only those should be validated.
+    let mut wanted = startup.snapshot.requires_trust();
+
+    match startup.snapshot.restricted_keys(&startup.config) {
+        Ok(restricted) => {
+            for key in restricted {
+                if !wanted.contains(&key) {
+                    wanted.push(key);
+                }
+            }
+        }
+        Err(error) => {
+            print_diagnostic(error);
+
+            return Err(exit::USAGE);
+        }
+    }
 
     if wanted.is_empty() {
         return startup.resolve(overrides, false, ProjectTrust::Restricted);

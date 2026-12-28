@@ -22,6 +22,8 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const DEFAULT_CODEMODE_TIMEOUT_MS: u64 = 300_000;
 pub const MIN_CODEMODE_TIMEOUT_MS: u64 = 1_000;
 pub const MAX_CODEMODE_TIMEOUT_MS: u64 = 3_600_000;
+const MIN_COMPACTION_PERCENT: u64 = 1;
+const MAX_COMPACTION_PERCENT: u64 = 100;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_CONTEXT_LIMIT_FALLBACK: u64 = dx_core::DEFAULT_CONTEXT_LIMIT_FALLBACK;
 pub const DEFAULT_CATALOG_TIMEOUT_MS: u64 = 10_000;
@@ -615,6 +617,8 @@ pub struct SettingRow {
 pub struct ConfigReport {
     pub settings: Vec<SettingRow>,
     pub warnings: Vec<String>,
+    /// Project settings an untrusted project layer could not apply.
+    pub restricted: Vec<String>,
 }
 
 /// Provenance of a configuration file layer.
@@ -892,22 +896,10 @@ fn resolve_agents(
     }
 
     if let Some(concurrent) = section.max_concurrent {
-        if concurrent == 0 {
-            return Err(ConfigError::Invalid(
-                "agents.max_concurrent must be at least 1".to_owned(),
-            ));
-        }
-
         limits.max_concurrent = concurrent;
     }
 
     if let Some(spawns) = section.max_spawns_per_turn {
-        if spawns == 0 {
-            return Err(ConfigError::Invalid(
-                "agents.max_spawns_per_turn must be at least 1".to_owned(),
-            ));
-        }
-
         limits.max_spawns_per_turn = spawns;
     }
 
@@ -1026,9 +1018,11 @@ fn resolve_compaction(section: CompactionSection) -> Result<CompactionSettings, 
 
 /// Validate one configured percentage, naming the setting that carried it.
 fn compaction_percent(setting: &str, percent: u32) -> Result<u8, ConfigError> {
-    if !(1..=100).contains(&percent) {
+    let percent_u64 = u64::from(percent);
+
+    if !(MIN_COMPACTION_PERCENT..=MAX_COMPACTION_PERCENT).contains(&percent_u64) {
         return Err(ConfigError::Invalid(format!(
-            "`{setting}` must be between 1 and 100"
+            "`{setting}` must be between {MIN_COMPACTION_PERCENT} and {MAX_COMPACTION_PERCENT}"
         )));
     }
 
@@ -1246,6 +1240,9 @@ pub enum ConfigError {
     #[error("invalid configuration in {path}: {message}")]
     Parse { path: PathBuf, message: String },
 
+    #[error("invalid configuration in {path}: {message}")]
+    InvalidIn { path: PathBuf, message: String },
+
     #[error("invalid configuration: {0}")]
     Invalid(String),
 
@@ -1317,6 +1314,12 @@ impl ProjectConfigSnapshot {
             .map(|snapshot| snapshot.parsed.requires_trust())
             .unwrap_or_default()
     }
+
+    /// The project settings the restricted layer actually strips, given the
+    /// lower layers from `paths`.
+    pub fn restricted_keys(&self, paths: &ConfigPaths) -> Result<Vec<String>, ConfigError> {
+        Ok(load(paths, self, ProjectTrust::Restricted)?.restricted)
+    }
 }
 
 /// SHA-256 of the bytes, in the lowercase hex format used by trust.json.
@@ -1334,15 +1337,22 @@ fn digest(bytes: &[u8]) -> String {
     hex
 }
 
+#[derive(Debug, Clone)]
+struct SettingOrigin {
+    source: ConfigSource,
+    path: Option<PathBuf>,
+}
+
 struct LoadedConfig {
     merged: FileConfig,
     sources: Vec<PathBuf>,
     warnings: Vec<String>,
-    setting_sources: BTreeMap<String, ConfigSource>,
+    setting_sources: BTreeMap<String, SettingOrigin>,
+    restricted: Vec<String>,
 }
 
 /// Resolve every existing configuration layer, lowest priority first.
-fn load<const REPORT: bool>(
+fn load(
     paths: &ConfigPaths,
     snapshot: &ProjectConfigSnapshot,
     project: ProjectTrust,
@@ -1351,6 +1361,7 @@ fn load<const REPORT: bool>(
     let mut sources = Vec::new();
     let mut warnings = Vec::new();
     let mut setting_sources = BTreeMap::new();
+    let mut restricted = Vec::new();
     let mut seen_system = false;
 
     for (path, kind) in paths.layers() {
@@ -1386,12 +1397,27 @@ fn load<const REPORT: bool>(
         }
 
         if !may_grant_authority {
-            restrict_untrusted_layer(&mut parsed, &merged, kind, &path, &mut warnings);
+            let mut layer_restricted = Vec::new();
+            restrict_untrusted_layer(
+                &mut parsed,
+                &merged,
+                kind,
+                &path,
+                &mut warnings,
+                &mut layer_restricted,
+            );
+
+            if kind == LayerKind::Project {
+                restricted = layer_restricted;
+            }
         }
 
-        if REPORT {
-            record_layer_sources(&parsed, layer_source(kind, project), &mut setting_sources);
-        }
+        record_layer_sources(
+            &parsed,
+            layer_source(kind, project),
+            &path,
+            &mut setting_sources,
+        );
         merged = merged.merge(parsed, may_grant_authority);
         sources.push(path);
 
@@ -1405,6 +1431,7 @@ fn load<const REPORT: bool>(
         sources,
         warnings,
         setting_sources,
+        restricted,
     })
 }
 
@@ -1423,10 +1450,15 @@ fn layer_source(kind: LayerKind, project: ProjectTrust) -> ConfigSource {
 fn record_layer_sources(
     config: &FileConfig,
     source: ConfigSource,
-    sources: &mut BTreeMap<String, ConfigSource>,
+    path: &Path,
+    sources: &mut BTreeMap<String, SettingOrigin>,
 ) {
-    let put = |sources: &mut BTreeMap<String, ConfigSource>, key: &str| {
-        sources.insert(key.to_owned(), source);
+    let origin = SettingOrigin {
+        source,
+        path: Some(path.to_path_buf()),
+    };
+    let put = |sources: &mut BTreeMap<String, SettingOrigin>, key: &str| {
+        sources.insert(key.to_owned(), origin.clone());
     };
     macro_rules! record_options {
         ($($($field:ident).+),+ $(,)?) => {
@@ -1477,13 +1509,13 @@ fn record_layer_sources(
     if !config.agent.models.is_empty() {
         put(sources, "agent.models");
         for name in config.agent.models.keys() {
-            sources.insert(format!("agent.models.{name}"), source);
+            sources.insert(format!("agent.models.{name}"), origin.clone());
         }
     }
     if !config.agent.compaction.models.is_empty() {
         put(sources, "agent.compaction.models");
         for pin in config.agent.compaction.models.keys() {
-            sources.insert(format!("agent.compaction.models.{pin}"), source);
+            sources.insert(format!("agent.compaction.models.{pin}"), origin.clone());
         }
     }
     if !config.skills.paths.is_empty() {
@@ -1492,7 +1524,7 @@ fn record_layer_sources(
     if !config.agents.roles.is_empty() {
         put(sources, "agents.roles");
         for name in config.agents.roles.keys() {
-            sources.insert(format!("agents.roles.{name}"), source);
+            sources.insert(format!("agents.roles.{name}"), origin.clone());
         }
     }
     if !config.tools.disabled.is_empty() {
@@ -1501,7 +1533,7 @@ fn record_layer_sources(
     if !config.mcp.servers.is_empty() {
         put(sources, "mcp.servers");
         for name in config.mcp.servers.keys() {
-            sources.insert(format!("mcp.servers.{name}"), source);
+            sources.insert(format!("mcp.servers.{name}"), origin.clone());
         }
     }
 }
@@ -1599,20 +1631,24 @@ impl FileConfig {
         }
 
         for (name, server) in &self.mcp.servers {
-            // Name what the server would do, because "defines an MCP server"
-            // does not tell the user whether it runs a program or talks to a
-            // remote endpoint with their token.
-            let detail = if server.command.is_some() {
-                "runs a program at startup"
-            } else {
-                "connects to a remote endpoint"
-            };
-
-            keys.push(format!("mcp.servers.{name} ({detail})"));
+            keys.push(mcp_server_trust_key(name, server));
         }
 
         keys
     }
+}
+
+/// Name what an MCP server would do, because "defines an MCP server" does not
+/// tell the user whether it runs a program or talks to a remote endpoint with
+/// their token.
+fn mcp_server_trust_key(name: &str, server: &dx_mcp::ServerSection) -> String {
+    let detail = if server.command.is_some() {
+        "runs a program at startup"
+    } else {
+        "connects to a remote endpoint"
+    };
+
+    format!("mcp.servers.{name} ({detail})")
 }
 
 /// Whether an untrusted layer raises a bounded setting above the value the
@@ -1686,6 +1722,7 @@ fn restrict_untrusted_layer(
     kind: LayerKind,
     path: &Path,
     warnings: &mut Vec<String>,
+    restricted: &mut Vec<String>,
 ) {
     let FileConfig {
         provider,
@@ -1710,6 +1747,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         skills.paths.clear();
+        restricted.push("skills.paths".to_owned());
     }
 
     // The LiteLLM endpoint is allowed from system, user, explicit, and trusted
@@ -1723,6 +1761,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         provider.litellm_base_url = None;
+        restricted.push("provider.litellm_base_url".to_owned());
     }
 
     if network.proxy.take().is_some() {
@@ -1732,6 +1771,7 @@ fn restrict_untrusted_layer(
             kind.description(),
             path.display()
         ));
+        restricted.push("network.proxy".to_owned());
     }
 
     if provider.model.is_some() {
@@ -1743,6 +1783,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         provider.model = None;
+        restricted.push("provider.model".to_owned());
     }
 
     if ui.notify_command.is_some() {
@@ -1753,6 +1794,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         ui.notify_command = None;
+        restricted.push("ui.notify_command".to_owned());
     }
 
     // A server definition selects a program to run and a URL to receive
@@ -1767,6 +1809,10 @@ fn restrict_untrusted_layer(
             kind.description(),
             path.display()
         ));
+        for (name, server) in mcp.servers.iter() {
+            restricted.push(mcp_server_trust_key(name, server));
+        }
+
         mcp.servers.clear();
     }
 
@@ -1781,6 +1827,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agent.mode = None;
+        restricted.push("agent.mode = \"coding\"".to_owned());
     }
 
     // The child fleet and the per-request budget multiply unattended spend.
@@ -1801,6 +1848,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agents.max_concurrent = None;
+        restricted.push("agents.max_concurrent".to_owned());
     }
 
     if raises(
@@ -1816,6 +1864,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agents.max_spawns_per_turn = None;
+        restricted.push("agents.max_spawns_per_turn".to_owned());
     }
 
     if raises(agents.enabled, baseline.agents.enabled, true) {
@@ -1827,6 +1876,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agents.enabled = None;
+        restricted.push("agents.enabled".to_owned());
     }
 
     if raises(agents.wake_on_finish, baseline.agents.wake_on_finish, true) {
@@ -1838,6 +1888,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agents.wake_on_finish = None;
+        restricted.push("agents.wake_on_finish".to_owned());
     }
 
     // The swarm budget multiplies unattended spend the same way the child caps
@@ -1854,6 +1905,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         swarm.budget_usd = None;
+        restricted.push("swarm.budget_usd".to_owned());
     }
 
     if warming.has_authority_setting() {
@@ -1872,6 +1924,7 @@ fn restrict_untrusted_layer(
         warming.interval = None;
         warming.duration = None;
         warming.prompt = None;
+        restricted.push("warming".to_owned());
     }
 
     // Moving the compaction trigger earlier spends money on summarize requests
@@ -1887,6 +1940,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agent.compaction = CompactionSection::default();
+        restricted.push("agent.compaction".to_owned());
     }
 
     if raises_output_budget(agent.max_output_tokens, baseline.agent.max_output_tokens) {
@@ -1898,6 +1952,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agent.max_output_tokens = None;
+        restricted.push("agent.max_output_tokens".to_owned());
     }
 
     if raises_reasoning_effort(
@@ -1912,6 +1967,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         agent.reasoning_effort = None;
+        restricted.push("agent.reasoning_effort".to_owned());
     }
 
     if raises(
@@ -1927,6 +1983,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         tools.codemode_timeout_ms = None;
+        restricted.push("tools.codemode_timeout_ms".to_owned());
     }
 
     if raises(
@@ -1942,6 +1999,7 @@ fn restrict_untrusted_layer(
             path.display()
         ));
         shell.max_output_bytes = None;
+        restricted.push("shell.max_output_bytes".to_owned());
     }
 }
 
@@ -1988,6 +2046,147 @@ fn parse_layer(
         path: path.to_path_buf(),
         message: error.message().to_owned(),
     })
+}
+
+/// One constraint table for scalar integers, shared by `config set` and the
+/// effective resolver.
+fn integer_constraint(key: &str) -> Option<(u64, u64)> {
+    const POSITIVE: (u64, u64) = (1, u64::MAX);
+
+    match key {
+        "provider.catalog_timeout_ms"
+        | "agent.max_steps"
+        | "agent.max_output_tokens"
+        | "agent.context_limit"
+        | "agent.context_limit_fallback"
+        | "shell.max_output_bytes"
+        | "ui.max_image_encoded_bytes"
+        | "agents.max_concurrent"
+        | "agents.max_spawns_per_turn"
+        | "mcp.startup_timeout_ms" => Some(POSITIVE),
+        "agent.compaction.threshold_percent" => {
+            Some((MIN_COMPACTION_PERCENT, MAX_COMPACTION_PERCENT))
+        }
+        "tools.codemode_timeout_ms" => Some((MIN_CODEMODE_TIMEOUT_MS, MAX_CODEMODE_TIMEOUT_MS)),
+        _ => None,
+    }
+}
+
+fn integer_constraint_message(key: &str, value: u64) -> Option<String> {
+    let (min, max) = integer_constraint(key)?;
+
+    if value >= min && value <= max {
+        return None;
+    }
+
+    if max == u64::MAX {
+        Some(format!("`{key}` must be at least {min}"))
+    } else {
+        Some(format!("`{key}` must be between {min} and {max}"))
+    }
+}
+
+fn setting_origin<'a>(
+    key: &str,
+    origins: &'a BTreeMap<String, SettingOrigin>,
+) -> Option<&'a SettingOrigin> {
+    let mut current = key;
+
+    loop {
+        if let Some(origin) = origins.get(current) {
+            return Some(origin);
+        }
+
+        let (parent, _) = current.rsplit_once('.')?;
+        current = parent;
+    }
+}
+
+fn invalid_for_key(
+    key: &str,
+    message: impl Into<String>,
+    origins: &BTreeMap<String, SettingOrigin>,
+) -> ConfigError {
+    let message = message.into();
+
+    match setting_origin(key, origins).and_then(|origin| origin.path.as_ref()) {
+        Some(path) => ConfigError::InvalidIn {
+            path: path.clone(),
+            message,
+        },
+        None => ConfigError::Invalid(message),
+    }
+}
+
+fn validate_scalar_constraints(
+    config: &FileConfig,
+    origins: &BTreeMap<String, SettingOrigin>,
+) -> Result<(), ConfigError> {
+    let check = |key: &str, value: u64| -> Result<(), ConfigError> {
+        match integer_constraint_message(key, value) {
+            Some(message) => Err(invalid_for_key(key, message, origins)),
+            None => Ok(()),
+        }
+    };
+
+    macro_rules! check_integer {
+        ($key:literal, $value:expr) => {
+            if let Some(value) = $value {
+                check($key, value)?;
+            }
+        };
+    }
+
+    check_integer!(
+        "provider.catalog_timeout_ms",
+        config.provider.catalog_timeout_ms
+    );
+    check_integer!("agent.max_steps", config.agent.max_steps.map(u64::from));
+    check_integer!(
+        "agent.max_output_tokens",
+        config.agent.max_output_tokens.map(u64::from)
+    );
+    check_integer!("agent.context_limit", config.agent.context_limit);
+    check_integer!(
+        "agent.context_limit_fallback",
+        config.agent.context_limit_fallback
+    );
+    check_integer!(
+        "agent.compaction.threshold_percent",
+        config.agent.compaction.threshold_percent.map(u64::from)
+    );
+    check_integer!(
+        "shell.max_output_bytes",
+        config
+            .shell
+            .max_output_bytes
+            .map(|value| u64::try_from(value).unwrap_or(u64::MAX))
+    );
+    check_integer!(
+        "ui.max_image_encoded_bytes",
+        config
+            .ui
+            .max_image_encoded_bytes
+            .map(|value| u64::try_from(value).unwrap_or(u64::MAX))
+    );
+    check_integer!(
+        "agents.max_concurrent",
+        config
+            .agents
+            .max_concurrent
+            .map(|value| u64::try_from(value).unwrap_or(u64::MAX))
+    );
+    check_integer!(
+        "agents.max_spawns_per_turn",
+        config.agents.max_spawns_per_turn.map(u64::from)
+    );
+    check_integer!(
+        "tools.codemode_timeout_ms",
+        config.tools.codemode_timeout_ms
+    );
+    check_integer!("mcp.startup_timeout_ms", config.mcp.startup_timeout_ms);
+
+    Ok(())
 }
 
 /// Resolve settings for one run.
@@ -2048,31 +2247,67 @@ fn resolve_inner<const REPORT: bool>(
         sources: config_sources,
         mut warnings,
         mut setting_sources,
-    } = load::<REPORT>(paths, snapshot, project)?;
+        restricted,
+    } = load(paths, snapshot, project)?;
 
     merged.apply_env(env)?;
     if env.get("DX_MODEL").is_some() {
-        setting_sources.insert("provider.model".to_owned(), ConfigSource::Environment);
+        setting_sources.insert(
+            "provider.model".to_owned(),
+            SettingOrigin {
+                source: ConfigSource::Environment,
+                path: None,
+            },
+        );
     }
     if non_empty(env.get("DX_MODE")).is_some() {
-        setting_sources.insert("agent.mode".to_owned(), ConfigSource::Environment);
+        setting_sources.insert(
+            "agent.mode".to_owned(),
+            SettingOrigin {
+                source: ConfigSource::Environment,
+                path: None,
+            },
+        );
     }
     if non_empty(env.get("LITELLM_BASE_URL")).is_some() {
         setting_sources.insert(
             "provider.litellm_base_url".to_owned(),
-            ConfigSource::Environment,
+            SettingOrigin {
+                source: ConfigSource::Environment,
+                path: None,
+            },
         );
     }
     merged.apply_overrides(cli);
     if cli.model.is_some() {
-        setting_sources.insert("provider.model".to_owned(), ConfigSource::Cli);
+        setting_sources.insert(
+            "provider.model".to_owned(),
+            SettingOrigin {
+                source: ConfigSource::Cli,
+                path: None,
+            },
+        );
     }
     if cli.max_steps.is_some() {
-        setting_sources.insert("agent.max_steps".to_owned(), ConfigSource::Cli);
+        setting_sources.insert(
+            "agent.max_steps".to_owned(),
+            SettingOrigin {
+                source: ConfigSource::Cli,
+                path: None,
+            },
+        );
     }
     if cli.mode.is_some() {
-        setting_sources.insert("agent.mode".to_owned(), ConfigSource::Cli);
+        setting_sources.insert(
+            "agent.mode".to_owned(),
+            SettingOrigin {
+                source: ConfigSource::Cli,
+                path: None,
+            },
+        );
     }
+
+    validate_scalar_constraints(&merged, &setting_sources)?;
 
     let model = merged
         .provider
@@ -2080,7 +2315,7 @@ fn resolve_inner<const REPORT: bool>(
         .map(|model| {
             crate::model_select::ModelPin::parse(&model)
                 .map(|pin| pin.to_string())
-                .map_err(ConfigError::Invalid)
+                .map_err(|error| invalid_for_key("provider.model", error, &setting_sources))
         })
         .transpose()?;
     let proxy_value = merged
@@ -2089,7 +2324,13 @@ fn resolve_inner<const REPORT: bool>(
         .clone()
         .unwrap_or_else(|| "env".to_owned());
     let proxy = dx_http::ProxyPolicy::parse(merged.network.proxy.as_deref().unwrap_or("env"))
-        .map_err(|error| ConfigError::Invalid(format!("`network.proxy`: {error}")))?;
+        .map_err(|error| {
+            invalid_for_key(
+                "network.proxy",
+                format!("`network.proxy`: {error}"),
+                &setting_sources,
+            )
+        })?;
     let litellm_base_url_env = non_empty(env.get("LITELLM_BASE_URL"))
         .map(|raw| {
             dx_litellm::url::LiteLlmUrl::parse(&raw)
@@ -2101,7 +2342,11 @@ fn resolve_inner<const REPORT: bool>(
         Some(raw) => dx_litellm::url::LiteLlmUrl::parse(&raw)
             .map(|url| url.canonical())
             .map_err(|error| {
-                ConfigError::Invalid(format!("`provider.litellm_base_url`: {error}"))
+                invalid_for_key(
+                    "provider.litellm_base_url",
+                    format!("`provider.litellm_base_url`: {error}"),
+                    &setting_sources,
+                )
             })?,
         None => dx_litellm::DEFAULT_BASE_URL.to_owned(),
     };
@@ -2111,74 +2356,34 @@ fn resolve_inner<const REPORT: bool>(
 
     let reasoning_effort = match merged.agent.reasoning_effort.as_deref() {
         Some(raw) => ReasoningEffort::parse(raw).ok_or_else(|| {
-            ConfigError::Invalid(
+            invalid_for_key(
+                "agent.reasoning_effort",
                 "`agent.reasoning_effort`: expected `default`, `off`, `minimal`, `low`, `medium`, \
-                 `high`, `xhigh`, or `max`"
-                    .to_owned(),
+                 `high`, `xhigh`, or `max`",
+                &setting_sources,
             )
         })?,
         None => ReasoningEffort::Default,
     };
 
     let max_steps = merged.agent.max_steps;
-
-    if max_steps == Some(0) {
-        return Err(ConfigError::Invalid(
-            "agent.max_steps must be at least 1".to_owned(),
-        ));
-    }
-
     let context_limit = merged.agent.context_limit;
-
-    if context_limit == Some(0) {
-        return Err(ConfigError::Invalid(
-            "agent.context_limit must be at least 1".to_owned(),
-        ));
-    }
-
     let context_limit_fallback = merged
         .agent
         .context_limit_fallback
         .unwrap_or(DEFAULT_CONTEXT_LIMIT_FALLBACK);
-
-    if context_limit_fallback == 0 {
-        return Err(ConfigError::Invalid(
-            "agent.context_limit_fallback must be at least 1".to_owned(),
-        ));
-    }
-
     let max_image_encoded_bytes = merged
         .ui
         .max_image_encoded_bytes
         .unwrap_or(dx_core::DEFAULT_MAX_IMAGE_ENCODED_BYTES);
-
-    if max_image_encoded_bytes == 0 {
-        return Err(ConfigError::Invalid(
-            "ui.max_image_encoded_bytes must be at least 1".to_owned(),
-        ));
-    }
-
     let catalog_timeout_ms = merged
         .provider
         .catalog_timeout_ms
         .unwrap_or(DEFAULT_CATALOG_TIMEOUT_MS);
-
-    if catalog_timeout_ms == 0 {
-        return Err(ConfigError::Invalid(
-            "provider.catalog_timeout_ms must be at least 1".to_owned(),
-        ));
-    }
-
     let max_output_bytes = merged
         .shell
         .max_output_bytes
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
-
-    if max_output_bytes == 0 {
-        return Err(ConfigError::Invalid(
-            "shell.max_output_bytes must be at least 1".to_owned(),
-        ));
-    }
 
     let configured_skill_paths = if REPORT {
         merged.skills.paths.clone()
@@ -2195,13 +2400,6 @@ fn resolve_inner<const REPORT: bool>(
         .tools
         .codemode_timeout_ms
         .unwrap_or(DEFAULT_CODEMODE_TIMEOUT_MS);
-
-    if !(MIN_CODEMODE_TIMEOUT_MS..=MAX_CODEMODE_TIMEOUT_MS).contains(&codemode_timeout_ms) {
-        return Err(ConfigError::Invalid(format!(
-            "tools.codemode_timeout_ms must be between {MIN_CODEMODE_TIMEOUT_MS} and \
-             {MAX_CODEMODE_TIMEOUT_MS}"
-        )));
-    }
     let tool_disabled = resolve_tools(merged.tools, &agents.roles, &mut warnings)?;
     install_builtin_roles(&mut agents.roles);
     let resolved_mcp = dx_mcp::resolve(merged.mcp, &project_root, &mut warnings)?;
@@ -2288,6 +2486,7 @@ fn resolve_inner<const REPORT: bool>(
                 &configured_skill_paths,
             ),
             warnings: settings.warnings.clone(),
+            restricted,
         }
     } else {
         ConfigReport::default()
@@ -2302,12 +2501,15 @@ fn resolve_inner<const REPORT: bool>(
 
 fn push_setting(
     rows: &mut Vec<SettingRow>,
-    sources: &BTreeMap<String, ConfigSource>,
+    sources: &BTreeMap<String, SettingOrigin>,
     key: impl Into<String>,
     value: impl Into<String>,
 ) {
     let key = key.into();
-    let source = sources.get(&key).copied().unwrap_or(ConfigSource::Default);
+    let source = sources
+        .get(&key)
+        .map(|origin| origin.source)
+        .unwrap_or(ConfigSource::Default);
 
     rows.push(SettingRow {
         key,
@@ -2322,7 +2524,7 @@ fn single_line_value(value: &str) -> String {
 
 fn build_setting_rows(
     settings: &Settings,
-    sources: &BTreeMap<String, ConfigSource>,
+    sources: &BTreeMap<String, SettingOrigin>,
     proxy_value: &str,
     skill_paths: &[PathBuf],
 ) -> Vec<SettingRow> {
@@ -2850,35 +3052,10 @@ fn scalar_literal(key: &str, value: &str) -> Result<String, ConfigError> {
             let number: u64 = value.trim().parse().map_err(|_| {
                 ConfigError::Invalid(format!("`{key}` must be a non-negative integer"))
             })?;
-            let positive = matches!(
-                key,
-                "provider.catalog_timeout_ms"
-                    | "agent.max_steps"
-                    | "agent.max_output_tokens"
-                    | "agent.context_limit"
-                    | "agent.context_limit_fallback"
-                    | "shell.max_output_bytes"
-                    | "ui.max_image_encoded_bytes"
-                    | "agents.max_concurrent"
-                    | "agents.max_spawns_per_turn"
-                    | "mcp.startup_timeout_ms"
-            );
-            if positive && number == 0 {
-                return Err(ConfigError::Invalid(format!("`{key}` must be at least 1")));
+            if let Some(message) = integer_constraint_message(key, number) {
+                return Err(ConfigError::Invalid(message));
             }
-            if key == "agent.compaction.threshold_percent" && !(1..=100).contains(&number) {
-                return Err(ConfigError::Invalid(format!(
-                    "`{key}` must be between 1 and 100"
-                )));
-            }
-            if key == "tools.codemode_timeout_ms"
-                && !(MIN_CODEMODE_TIMEOUT_MS..=MAX_CODEMODE_TIMEOUT_MS).contains(&number)
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "`{key}` must be between {MIN_CODEMODE_TIMEOUT_MS} and \
-                     {MAX_CODEMODE_TIMEOUT_MS}"
-                )));
-            }
+
             Ok(number.to_string())
         }
         ScalarKind::String => {
@@ -5294,7 +5471,10 @@ command = ["true"]
         )
         .expect_err("zero timeout");
 
-        assert!(matches!(error, ConfigError::Invalid(_)));
+        assert!(matches!(
+            error,
+            ConfigError::Invalid(_) | ConfigError::InvalidIn { .. }
+        ));
         assert!(error.to_string().contains("catalog_timeout_ms"));
     }
 
@@ -5308,7 +5488,10 @@ command = ["true"]
         let error = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), true)
             .expect_err("invalid steps");
 
-        assert!(matches!(error, ConfigError::Invalid(_)));
+        assert!(matches!(
+            error,
+            ConfigError::Invalid(_) | ConfigError::InvalidIn { .. }
+        ));
     }
 
     #[test]
@@ -5321,7 +5504,10 @@ command = ["true"]
         let error = resolve_with(&fixture, CliOverrides::default(), &fixture.env(), true)
             .expect_err("zero context limit");
 
-        assert!(matches!(error, ConfigError::Invalid(_)));
+        assert!(matches!(
+            error,
+            ConfigError::Invalid(_) | ConfigError::InvalidIn { .. }
+        ));
 
         fixture.write(&paths.project, "[agent]\ncontext_limit = 1048576\n");
 
@@ -5735,7 +5921,13 @@ command = ["true"]
             )
             .expect_err("zero limit");
 
-            assert!(matches!(error, ConfigError::Invalid(_)), "{field}");
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid(_) | ConfigError::InvalidIn { .. }
+                ),
+                "{field}"
+            );
             assert!(error.to_string().contains(field), "{field}: {error}");
         }
     }
@@ -5969,7 +6161,10 @@ command = ["true"]
         )
         .expect_err("a mixed list has no single reading");
 
-        assert!(matches!(error, ConfigError::Invalid(_)));
+        assert!(matches!(
+            error,
+            ConfigError::Invalid(_) | ConfigError::InvalidIn { .. }
+        ));
         assert!(error.to_string().contains("agents.roles.reader.tools"));
         assert!(error.to_string().contains("mixes"), "{error}");
     }
@@ -6366,6 +6561,7 @@ command = ["true"]
         let baseline = FileConfig::default();
         let mut config = section;
         let mut warnings = Vec::new();
+        let mut restricted = Vec::new();
 
         super::restrict_untrusted_layer(
             &mut config,
@@ -6373,8 +6569,10 @@ command = ["true"]
             super::LayerKind::System,
             std::path::Path::new("/etc/xdg/dx/config.toml"),
             &mut warnings,
+            &mut restricted,
         );
 
+        assert_eq!(restricted, vec!["warming".to_owned()]);
         assert_eq!(config.warming.enabled, None);
         assert_eq!(config.warming.interval, None);
         assert_eq!(config.warming.duration, None);
