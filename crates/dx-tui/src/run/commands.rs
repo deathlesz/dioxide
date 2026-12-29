@@ -101,9 +101,9 @@ fn dispatch_command_with_delivery(
     match spec.name {
         "/plan" => set_mode(state, commands, Mode::Plan),
         "/code" => set_mode(state, commands, Mode::Coding),
-        "/agents" => open_down_view(state, commands, DownView::Agents),
-        "/tasks" => open_down_view(state, commands, DownView::Tasks),
-        "/mcp" => open_down_view(state, commands, DownView::Mcp),
+        "/agents" => state.open_drawer(DownView::Agents, commands),
+        "/tasks" => state.open_drawer(DownView::Tasks, commands),
+        "/mcp" => state.open_drawer(DownView::Mcp, commands),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
         "/compact" => compact_context(state, commands),
@@ -118,7 +118,7 @@ fn dispatch_command_with_delivery(
         "/resume" => resume_session(state, commands, argument),
         "/reasoning" => choose_reasoning(state, commands, argument),
         "/show-reasoning" => toggle_reasoning(state),
-        "/process" => open_down_view(state, commands, DownView::Processes),
+        "/process" => state.open_drawer(DownView::Processes, commands),
         "/usage" => state.open_usage_panel(commands),
         "/swarm" => swarm_command(state, commands, argument),
         "/quit" => state.should_quit = true,
@@ -264,24 +264,6 @@ fn open_onboarding(state: &mut AppState) {
         return;
     }
     state.begin_onboarding();
-}
-
-/// Open the drawer `↓` opens for the state on screen.
-///
-pub(super) fn open_down_view(
-    state: &mut AppState,
-    commands: &crate::bridge::TuiCommandSender,
-    view: DownView,
-) {
-    state.clear_notice();
-    match view {
-        DownView::Board => crate::board::open_board(state),
-        DownView::Agents | DownView::Tasks | DownView::Mcp => state.open_activity(view),
-        DownView::Processes => {
-            state.open_activity(view);
-            let _ = commands.send(TuiCommand::ProcessList);
-        }
-    }
 }
 
 fn select_model(state: &mut AppState, commands: &crate::bridge::TuiCommandSender, argument: &str) {
@@ -565,10 +547,7 @@ fn swarm_command(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
     };
 
     match parsed {
-        SwarmCommand::Board => {
-            state.board.pane = crate::board::Pane::Feed;
-            crate::board::open_board(state);
-        }
+        SwarmCommand::Board => state.open_drawer(DownView::Board, commands),
         SwarmCommand::Status => report_swarm(state),
         SwarmCommand::Start { task, budget_usd } => {
             start_swarm(state, commands, task, budget_usd.as_deref())

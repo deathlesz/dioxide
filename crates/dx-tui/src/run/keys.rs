@@ -231,17 +231,13 @@ pub(super) fn handle_key(
         }
     }
 
-    // ↓ that recall did not take opens the drawer for the state on screen: the
-    // swarm board while one is active, otherwise the small activity menu. A
-    // multi-line draft keeps the press, like the recall block above, so the only
-    // way down a line is not ctrl-n; with nothing to show, the editor keeps it
-    // too.
+    // Recall, completion and multiline editing take precedence over the drawer.
     if key.code == KeyCode::Down
         && !state.input().contains('\n')
         && !state.completion_visible()
         && let Some(view) = state.down_view()
     {
-        super::commands::open_down_view(state, commands, view);
+        state.open_drawer(view, commands);
 
         return;
     }
@@ -1062,6 +1058,49 @@ mod tests {
     }
 
     #[test]
+    fn drawer_tabs_drop_confirmation_when_processes_disappear() {
+        use crate::state::DownView::*;
+        let mut state = state();
+        let (commands, _) = crate::bridge::command_channel();
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
+        state.select_drawer(Processes, &commands);
+        state.activity.confirm = Some("gone".into());
+        state.reconcile_drawer(&commands);
+        assert_eq!(state.drawer_view(), Some(Board));
+        press(&mut state, &commands, KeyCode::Right);
+        assert_eq!(state.drawer_view(), Some(Agents));
+        state.swarm = None;
+        state.reconcile_drawer(&commands);
+        assert_eq!(state.drawer_view(), None);
+    }
+
+    #[test]
+    fn drawer_tabs_remember_selection_without_stealing_focus() {
+        use crate::state::DownView::*;
+        let mut state = state();
+        let (commands, _) = crate::bridge::command_channel();
+        sleeping_agent(&mut state);
+        press(&mut state, &commands, KeyCode::Down);
+        swarm(&mut state, dx_core::swarm::SwarmPhase::Finished);
+        state.reconcile_drawer(&commands);
+        assert_eq!(state.drawer_view(), Some(Agents));
+        assert_eq!(state.drawer_tabs(), [Board, Agents]);
+        press(&mut state, &commands, KeyCode::Left);
+        assert_eq!(state.drawer_view(), Some(Board));
+        press(&mut state, &commands, KeyCode::BackTab);
+        press(&mut state, &commands, KeyCode::Esc);
+        press(&mut state, &commands, KeyCode::Down);
+        assert_eq!(state.drawer_view(), Some(Agents));
+        press(&mut state, &commands, KeyCode::Esc);
+        run_command(&mut state, &commands, "/tasks");
+        assert_eq!(state.drawer_tabs(), [Board, Agents, Tasks]);
+        press(&mut state, &commands, KeyCode::Tab);
+        assert_eq!(state.drawer_view(), Some(Board));
+        press(&mut state, &commands, KeyCode::Esc);
+        assert_eq!(state.drawer_tabs(), [Board, Agents]);
+    }
+
+    #[test]
     fn the_down_press_opens_the_drawer_for_the_state_on_screen() {
         for (label, agents, phase, expected) in [
             ("nothing to show", false, None, Drawer::None),
@@ -1082,7 +1121,7 @@ mod tests {
                 "a finished swarm",
                 true,
                 Some(dx_core::swarm::SwarmPhase::Finished),
-                Drawer::Activity,
+                Drawer::Board,
             ),
         ] {
             let mut state = state();
@@ -1138,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn drawer_routes_are_independent() {
+    fn drawer_routes_select_the_requested_tab() {
         let mut state = state();
         let (commands, _) = crate::bridge::command_channel();
         state.processes.views.push(crate::bridge::ProcessView {
@@ -1157,12 +1196,7 @@ mod tests {
         });
 
         press(&mut state, &commands, KeyCode::Down);
-        assert!(
-            !state.activity.open && !state.board.open,
-            "a process-only session has no Down destination: activity={} board={}",
-            state.activity.open,
-            state.board.open
-        );
+        assert_eq!(drawer(&state), Drawer::Activity);
         assert!(!draw_screen(&mut state, 48, 14).contains("No subagents"));
         press(&mut state, &commands, KeyCode::Esc);
         sleeping_agent(&mut state);
@@ -1172,8 +1206,7 @@ mod tests {
             ("/process", "process-1", "worker"),
         ] {
             run_command(&mut state, &commands, command);
-            press(&mut state, &commands, KeyCode::Right);
-            let screen = draw_screen(&mut state, 80, 20);
+            let screen = draw_screen(&mut state, 80, 24);
             assert!(
                 screen.contains(shown) && !screen.contains(hidden),
                 "{screen}"
@@ -6079,9 +6112,12 @@ mod tests {
                 output_incomplete: false,
                 cleanup_error: None,
             });
-        assert!(process_only.down_view().is_none());
+        assert_eq!(
+            process_only.down_view(),
+            Some(crate::state::DownView::Processes)
+        );
         press(&mut process_only, &commands, KeyCode::Down);
-        assert_eq!(drawer(&process_only), Drawer::None);
+        assert_eq!(drawer(&process_only), Drawer::Activity);
 
         let mut member_only = state();
         let (commands, _received) = crate::bridge::command_channel();

@@ -211,18 +211,47 @@ fn handle_active_view(
         return;
     }
 
-    match mouse.kind {
-        // A drawer on screen owns the wheel over its own rows: scrolling the
-        // transcript behind a panel the pointer is over is never what the user
-        // meant. Anywhere else the wheel stays with the transcript.
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-            if state.board.shown()
-                && state.board.area.is_some_and(|area| {
-                    area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                }) =>
-        {
-            crate::board::Board::wheel(state, mouse.kind == MouseEventKind::ScrollUp);
+    let drawer_area = if state.board.open {
+        state.board.area
+    } else {
+        state.activity.area
+    };
+    if state.drawer_view().is_some()
+        && let Some(area) = drawer_area
+        && area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
+    {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) if mouse.row == area.y => {
+                if let Some(&(_, view)) = state
+                    .activity
+                    .tab_hits
+                    .iter()
+                    .find(|(range, _)| range.contains(&(mouse.column - area.x)))
+                    && state.drawer_tabs().contains(&view)
+                {
+                    state.switch_drawer(view, commands);
+                }
+                return;
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                if state.board.open {
+                    crate::board::Board::wheel(state, up);
+                } else {
+                    use ratatui::crossterm::event::KeyCode;
+                    crate::activity::Activity::key(
+                        state,
+                        if up { KeyCode::Up } else { KeyCode::Down },
+                        commands,
+                    );
+                }
+                return;
+            }
+            _ => {}
         }
+    }
+
+    match mouse.kind {
         MouseEventKind::ScrollUp => {
             state.active_transcript_mut().selection = None;
             state.scroll_up(MOUSE_SCROLL_STEP);
@@ -728,6 +757,26 @@ mod tests {
             .board
             .selected_post(&state.board.posts(swarm))
             .map(|post| post.id)
+    }
+
+    #[test]
+    fn drawer_mouse_switches_tabs_without_moving_the_composer() {
+        let (mut state, _) = board_state();
+        let (rows, layout) = draw_screen(&mut state, 90, 30);
+        let before = state.board.area.unwrap();
+        let y = row_in_screen(&rows, "Subagents");
+        let (prefix, _) = rows[y as usize].split_once("Subagents").unwrap();
+        let x = ratatui::text::Span::raw(prefix).width() as u16;
+        let clipboard = RecordingClipboard::default();
+        state.board.filtering = true;
+        send_click(&mut state, &layout, &clipboard, x, y);
+        assert_eq!(state.drawer_view(), Some(crate::state::DownView::Board));
+        state.board.filtering = false;
+        send_click(&mut state, &layout, &clipboard, x, y);
+        assert_eq!(state.drawer_view(), Some(crate::state::DownView::Agents));
+        draw_screen(&mut state, 90, 30);
+        assert_eq!(state.board.area.unwrap(), before);
+        assert_eq!(before.height, 10);
     }
 
     #[test]

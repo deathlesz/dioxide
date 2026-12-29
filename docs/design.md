@@ -101,6 +101,10 @@ First match wins: project `.dx/skills`, project `.agents/skills`, user, system, 
 
 ## D13 — Tasks, members and swarms
 
+In the TUI, `↓` opens the activity drawer below the composer unless history, completion or multiline editing needs the key. Tabs appear in order: Board (swarm feed), Subagents (including the swarm roster), Tasks, Processes. Tabs remain available while the session retains their rows or swarm history. With nothing to show, `↓` stays in the editor. `/swarm board`, `/agents`, `/tasks` and `/process` open their tab even when empty. `/mcp` stays separate.
+
+Use `←`/`→`, `Shift+Tab`/`Tab` or click a tab to switch. The drawer remembers the last available tab and each list’s selection. `↑`/`↓` or the mouse wheel scroll the body. `Esc` backs out of details or closes the drawer. Switching tabs leaves details; confirmations and filter editing keep focus.
+
 Tasks track dependencies. Steering wakes a sleeping member; switching sessions pauses it. Children keep their starting mode. A configured role replaces the built-in role of the same name but can't exceed the parent's tools. Children can't delegate, manage members, question the user or present plans.
 
 Every member can read every board post. Addressing controls notification, not privacy. Notices truncate posts at 8,000 bytes. After a crash, a notice can repeat if its read cursor wasn't saved.

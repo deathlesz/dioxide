@@ -20,6 +20,9 @@ pub(crate) struct RowActions {
 pub(crate) struct Activity {
     pub open: bool,
     pub view: DownView,
+    pub last: Option<DownView>,
+    pub tab_hits: Vec<(std::ops::Range<u16>, DownView)>,
+    forced: Option<DownView>,
     pub area: Option<ratatui::layout::Rect>,
     selected: BTreeMap<DownView, String>,
     pub detail: Option<(u64, String)>,
@@ -40,6 +43,9 @@ impl Default for Activity {
         Self {
             open: false,
             view: DownView::Agents,
+            last: None,
+            tab_hits: Vec::new(),
+            forced: None,
             area: None,
             selected: BTreeMap::new(),
             detail: None,
@@ -109,6 +115,134 @@ fn process_meta(process: &crate::bridge::ProcessView) -> String {
     }
 
     parts.join(" · ")
+}
+
+impl AppState {
+    pub(crate) fn steer_agent(&mut self, address: &str) {
+        self.input.set_text(format!("@{address} {}", self.input()));
+        self.set_status(format!("steering @{address}"));
+        self.refresh_completions();
+    }
+
+    pub(crate) fn drawer_view(&self) -> Option<DownView> {
+        if self.board.open {
+            return Some(match self.board.pane {
+                crate::board::Pane::Feed => DownView::Board,
+                crate::board::Pane::Roster => DownView::Agents,
+            });
+        }
+        (self.activity.open && self.activity.view != DownView::Mcp).then_some(self.activity.view)
+    }
+
+    pub(crate) fn drawer_tabs(&self) -> Vec<DownView> {
+        let swarm = self.swarm.is_some();
+        let forced = self.drawer_view().and(self.activity.forced);
+        [
+            (DownView::Board, swarm),
+            (
+                DownView::Agents,
+                swarm || self.agents.live().next().is_some(),
+            ),
+            (DownView::Tasks, !self.agents.tasks.is_empty()),
+            (DownView::Processes, !self.processes.views.is_empty()),
+        ]
+        .into_iter()
+        .filter_map(|(view, available)| (available || forced == Some(view)).then_some(view))
+        .collect()
+    }
+
+    pub(crate) fn open_drawer(
+        &mut self,
+        view: DownView,
+        commands: &crate::bridge::TuiCommandSender,
+    ) {
+        self.clear_notice();
+        self.activity.forced = None;
+        if view == DownView::Mcp {
+            self.open_activity(view);
+            return;
+        }
+        if !self.drawer_tabs().contains(&view) {
+            self.activity.forced = Some(view);
+        }
+        self.select_drawer(view, commands);
+    }
+
+    pub(crate) fn select_drawer(
+        &mut self,
+        view: DownView,
+        commands: &crate::bridge::TuiCommandSender,
+    ) {
+        use crate::board::Pane;
+        self.activity.last = Some(view);
+        self.board.close_reader();
+        if view == DownView::Board || (view == DownView::Agents && self.swarm.is_some()) {
+            self.activity.detail = None;
+            self.activity.output = None;
+            self.board.pane = if view == DownView::Board {
+                Pane::Feed
+            } else {
+                Pane::Roster
+            };
+            crate::board::open_board(self);
+        } else {
+            self.open_activity(view);
+            if view == DownView::Processes {
+                let _ = commands.send(TuiCommand::ProcessList);
+            }
+        }
+    }
+
+    pub(crate) fn switch_drawer(
+        &mut self,
+        view: DownView,
+        commands: &crate::bridge::TuiCommandSender,
+    ) {
+        if self.activity.confirm.is_none()
+            && !self.board.filtering
+            && self.drawer_view() != Some(view)
+        {
+            self.select_drawer(view, commands);
+        }
+    }
+
+    pub(crate) fn reconcile_drawer(&mut self, commands: &crate::bridge::TuiCommandSender) {
+        let Some(view) = self.drawer_view() else {
+            return;
+        };
+        let tabs = self.drawer_tabs();
+        if !tabs.contains(&view) {
+            self.activity.confirm = None;
+            self.board.filtering = false;
+            if let Some(first) = tabs.first() {
+                self.select_drawer(*first, commands);
+            } else {
+                self.activity.open = false;
+                self.board.open = false;
+            }
+        } else if view == DownView::Agents && self.board.open != self.swarm.is_some() {
+            self.select_drawer(view, commands);
+        }
+    }
+
+    pub(crate) fn drawer_tab_key(
+        &mut self,
+        key: KeyCode,
+        commands: &crate::bridge::TuiCommandSender,
+    ) -> bool {
+        let Some(step) = crate::state::tab_step(key) else {
+            return false;
+        };
+        let Some(view) = self.drawer_view() else {
+            return false;
+        };
+        let tabs = self.drawer_tabs();
+        if let Some(i) = tabs.iter().position(|v| *v == view) {
+            let next = (i as isize + step).rem_euclid(tabs.len() as isize) as usize;
+            self.switch_drawer(tabs[next], commands);
+        }
+        true
+    }
 }
 
 impl Activity {
@@ -316,6 +450,9 @@ impl Activity {
     }
 
     pub fn key(state: &mut AppState, key: KeyCode, commands: &crate::bridge::TuiCommandSender) {
+        if state.drawer_tab_key(key, commands) {
+            return;
+        }
         let mut drawer = std::mem::take(&mut state.activity);
         // The rows borrow the state, so the actions below are collected and
         // applied once the drawer is back in place.
@@ -529,9 +666,7 @@ impl Activity {
         }
 
         if let Some(address) = prefill {
-            state.input.set_text(format!("@{address} "));
-            state.set_status(format!("steering @{address}"));
-            state.refresh_completions();
+            state.steer_agent(&address);
 
             return;
         }
@@ -742,6 +877,33 @@ mod tests {
         );
         assert_eq!(state.previous_views.len(), stack);
         assert!(received.try_recv().is_err(), "self member sent a request");
+    }
+
+    #[test]
+    fn drawer_tabs_include_retained_processes() {
+        let mut state = fixture();
+        state.processes.views[0].state = ProcessState::Exited;
+        assert_eq!(state.down_view(), Some(DownView::Processes));
+        state.processes.views.clear();
+        assert_eq!(state.down_view(), None);
+    }
+
+    #[test]
+    fn drawer_tabs_leave_details_but_not_confirmations() {
+        let mut state = fixture();
+        let (commands, _) = crate::bridge::command_channel();
+        state.open_drawer(DownView::Tasks, &commands);
+        Activity::key(&mut state, KeyCode::Right, &commands);
+        assert_eq!(state.drawer_view(), Some(DownView::Processes));
+        Activity::key(&mut state, KeyCode::Enter, &commands);
+        assert!(state.activity.detail.is_some());
+        Activity::key(&mut state, KeyCode::Char('s'), &commands);
+        Activity::key(&mut state, KeyCode::Left, &commands);
+        assert_eq!(state.drawer_view(), Some(DownView::Processes));
+        Activity::key(&mut state, KeyCode::Esc, &commands);
+        Activity::key(&mut state, KeyCode::Left, &commands);
+        assert_eq!(state.drawer_view(), Some(DownView::Tasks));
+        assert!(state.activity.detail.is_none());
     }
 
     #[test]

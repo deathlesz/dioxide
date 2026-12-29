@@ -720,19 +720,12 @@ impl AppState {
         crate::activity::Activity::open(self, view);
     }
 
-    /// The drawer `↓` opens for the state on screen: the board while a swarm is
-    /// live or done, subagents when an agent exists, and nothing at all
-    /// otherwise.
     pub fn down_view(&self) -> Option<DownView> {
-        if self.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
-            return Some(DownView::Board);
-        }
-
-        self.agents
-            .live()
-            .next()
-            .is_some()
-            .then_some(DownView::Agents)
+        let tabs = self.drawer_tabs();
+        self.activity
+            .last
+            .filter(|view| tabs.contains(view))
+            .or_else(|| tabs.first().copied())
     }
 
     /// The lock status a live swarm gives a mode change, if one is active.

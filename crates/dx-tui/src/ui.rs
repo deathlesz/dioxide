@@ -122,14 +122,12 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     // The panel slot above the composer shares the composer's horizontal
     // bounds, so the whole column reads as one inset block.
     let panel_width = composer_bounds.width;
-    // The board drawer sits under the composer instead, so the transcript above
-    // it stays readable while the swarm is steered; every other panel keeps the
-    // slot above the composer. A third of the screen is its share: the
-    // transcript is where the swarm's work is read.
-    let drawer_max = panel_max.min((area.height as usize / 3).max(4));
-    let drawer = (state.board.open && !menu_open && drawer_max >= 3)
-        .then(|| board_panel(state, panel_width, drawer_max));
-    let activity = state.activity.open && !menu_open && !state.board.open && panel_max >= 3;
+    // Reserve the same space below the composer for every activity tab.
+    let drawer_max = panel_max.min(area.height as usize / 3);
+    let drawer = (!menu_open && drawer_max >= 3 && state.drawer_view().is_some())
+        .then(|| drawer_panel(state, panel_width, drawer_max));
+    let activity =
+        state.activity.open && state.activity.view == DownView::Mcp && !menu_open && panel_max >= 3;
     let panel_theme = tinted_theme(state);
     let menu = if drawer.is_some() {
         None
@@ -286,7 +284,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     } else {
         Rect::default()
     });
-    state.activity.area = state.activity.open.then_some(if activity {
+    state.activity.area = state.activity.open.then_some(if drawer.is_some() {
+        composer_row(chunks[8])
+    } else if activity {
         composer_row(chunks[5])
     } else {
         Rect::default()
@@ -652,11 +652,40 @@ impl DrawerColumns {
     }
 }
 
+fn drawer_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
+    let views = state.drawer_tabs();
+    let labels: Vec<_> = views.iter().copied().map(view_title).collect();
+    let active = views
+        .iter()
+        .position(|v| Some(*v) == state.drawer_view())
+        .unwrap_or(0);
+    let (strip, start) = tabs::strip_with_start(
+        &tinted_theme(state),
+        &labels,
+        active,
+        width.saturating_sub(1) as usize,
+    );
+    // Hit ranges are relative to the drawer, after its left rail.
+    state.activity.tab_hits.clear();
+    let mut x = 1;
+    for (span, view) in strip.spans.iter().zip(&views[start..]) {
+        let end = x + span.width() as u16;
+        state.activity.tab_hits.push((x..end, *view));
+        x = end;
+    }
+    let mut panel = if state.board.open {
+        board_panel(state, width, max_rows - 1)
+    } else {
+        activity_panel(state, width, max_rows - 1)
+    };
+    panel.body.insert(0, strip);
+    panel.body.resize(max_rows - 1, Line::default());
+    panel
+}
+
 fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
     let theme = &tinted_theme(state);
     let width = width.saturating_sub(1).max(1) as usize;
-    let max_rows = max_rows.max(3);
-
     let Some(swarm) = state.swarm.as_ref() else {
         return MenuPanel {
             body: vec![Line::from("no swarm in this session")],
@@ -710,16 +739,9 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
 
     use crate::board::{Board, Pane};
     let board = &state.board;
-    if max_rows >= 10 {
-        body.push(Line::default());
-    }
-    body.push(tabs::strip(
-        theme,
-        &["Posts", "Members"],
-        usize::from(board.pane == Pane::Roster),
-        width,
-    ));
-    if max_rows >= 7 {
+    if max_rows < 4 {
+        body.clear();
+    } else if max_rows >= 7 {
         body.push(Line::default());
     }
     let height = max_rows.saturating_sub(body.len() + 1);
@@ -747,7 +769,7 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             }
             fitted_hint(
                 width,
-                "↑↓ select · Enter open · Tab posts · Esc close",
+                "↑↓ select · Enter open · m steer · Tab switch · Esc close",
                 "Enter open · Tab · Esc close",
             )
             .to_owned()
@@ -783,7 +805,7 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             } else {
                 fitted_hint(
                     width,
-                    "Enter read · Tab members · f follow · p filter · Esc close",
+                    "Enter read · Tab switch · f follow · p filter · Esc close",
                     "Enter read · Tab · Esc close",
                 )
                 .to_owned()
@@ -1166,11 +1188,13 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
             DownView::Agents | DownView::Board => (id.to_owned(), Vec::new()),
         };
         let capacity = max_rows.saturating_sub(1).saturating_sub(reserve_notice);
-        body.push(Line::styled(
-            elide(&header, width),
-            Style::default().fg(theme.title).bold(),
-        ));
-        let lines_capacity = capacity.saturating_sub(1);
+        if capacity > 1 || lines.is_empty() && capacity > 0 {
+            body.push(Line::styled(
+                elide(&header, width),
+                Style::default().fg(theme.title).bold(),
+            ));
+        }
+        let lines_capacity = capacity.saturating_sub(body.len());
         let first = drawer
             .detail_scroll
             .min(lines.len().saturating_sub(lines_capacity));
@@ -1183,10 +1207,12 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
             detail_hint(drawer.view, detail_target, pending.is_some(), width)
         }
     } else {
-        body.push(Line::styled(
-            view_title(drawer.view),
-            Style::default().fg(theme.title).bold(),
-        ));
+        if drawer.view == DownView::Mcp {
+            body.push(Line::styled(
+                view_title(drawer.view),
+                Style::default().fg(theme.title).bold(),
+            ));
+        }
         if max_rows >= 6 {
             body.push(Line::default());
         }
@@ -3632,10 +3658,8 @@ const FOCUS_FOOTER_HINT_COMPACT: &str = "↑↓ move · enter toggle · esc";
 
 /// The Down navigation hint, when there is a destination on screen.
 ///
-/// The hint follows the same destination `↓` opens: the board in a live swarm,
-/// otherwise the agent picker when the roster has members.
 fn footer_navigation(state: &AppState) -> Option<&'static str> {
-    state.down_view().map(|_| "↓ subagents")
+    state.down_view().map(|_| "↓ activity")
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &AppState) {
@@ -4544,7 +4568,11 @@ mod tests {
 
         // The rect is exactly the block on screen: the drawer header is its first
         // row and its hint the last.
-        assert!(drawer[0].contains("swarm · live"), "{screen}");
+        assert!(
+            drawer[0].contains("Board") && drawer[0].contains("Subagents"),
+            "{screen}"
+        );
+        assert!(drawer[1].contains("swarm · live"), "{screen}");
         assert!(drawer[drawer.len() - 1].contains("Enter read"), "{screen}");
         assert!(state.board.shown(), "the drawn drawer took no keys");
 
@@ -4657,35 +4685,36 @@ mod tests {
             state.processes.views = vec![process("proc-id", "cargo test")];
             state.swarm.as_mut().unwrap().posts = vec![post(1, "TOKEN")];
             crate::board::open_board(&mut state);
-            for key in [
-                KeyCode::Char('p'),
-                KeyCode::Right,
-                KeyCode::Esc,
-                KeyCode::Enter,
-                KeyCode::Tab,
-                KeyCode::Esc,
-            ] {
+            for key in [KeyCode::Char('p'), KeyCode::Right, KeyCode::Esc] {
                 crate::board::Board::key(&mut state, key, &commands);
             }
-            for key in [KeyCode::Tab, KeyCode::Left] {
-                let posts = draw_board(&mut state, width, 40);
-                assert!(
-                    posts.contains("TOKEN")
-                        && !posts.contains("@coordinator")
-                        && !posts.contains("proc-id"),
-                    "{posts}"
-                );
-                crate::board::Board::key(&mut state, key, &commands);
-                let members = draw_board(&mut state, width, 40);
-                assert!(
-                    !members.contains("TOKEN")
-                        && members.contains("@coordinator")
-                        && !members.contains("proc-id"),
-                    "{members}"
-                );
-                crate::board::Board::key(&mut state, KeyCode::Char('s'), &commands);
-                crate::board::Board::key(&mut state, KeyCode::Right, &commands);
-            }
+            let posts = draw_board(&mut state, width, 40);
+            assert!(
+                posts.contains("TOKEN") && !posts.contains("@coordinator"),
+                "{posts}"
+            );
+            let area = state.board.area;
+            crate::board::Board::key(&mut state, KeyCode::Enter, &commands);
+            assert_eq!(state.board.reader, Some(1));
+            crate::board::Board::key(&mut state, KeyCode::Tab, &commands);
+            assert!(state.board.reader.is_none());
+            let members = draw_board(&mut state, width, 40);
+            assert!(
+                !members.contains("TOKEN") && members.contains("@coordinator"),
+                "{members}"
+            );
+            assert_eq!(state.board.area, area);
+            crate::board::Board::key(&mut state, KeyCode::Right, &commands);
+            let processes = draw_board(&mut state, width, 40);
+            assert!(
+                processes.contains("cargo test") && !processes.contains("@coordinator"),
+                "{processes}"
+            );
+            assert_eq!(state.activity.area, area);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::bridge::TuiCommand::ProcessList)
+            ));
             assert!(rx.try_recv().is_err());
         }
     }
@@ -5797,7 +5826,7 @@ mod tests {
             empty.header.mode = mode;
             empty.swarm = swarm.clone();
             empty.agents.views.clear();
-            Activity::open(&mut empty, DownView::Agents);
+            empty.open_drawer(DownView::Agents, &commands);
             drawer_rail_color(
                 &mut empty,
                 expected,

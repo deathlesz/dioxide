@@ -3844,7 +3844,7 @@ fn board_tabs_show_header_and_posts_first() {
         screen.contains("swarm · live · 2 posts · $0.25 of $5.00"),
         "{screen}"
     );
-    assert!(screen.contains("Members"), "{screen}");
+    assert!(screen.contains("Subagents"), "{screen}");
     assert!(!screen.contains("◆ @coordinator"), "{screen}");
     // A post's row is its sender and its time: every member reads every post,
     // so a route would name the whole swarm.
@@ -7056,13 +7056,13 @@ fn member_destination_prefix_and_suggestion_alignment() {
     root.agents.views = vec![roster_agent.clone()];
     let idle = footer_text_from_screen(&draw(&mut root, 110, 24));
     assert!(
-        idle.contains("/work/project/sub (main) \u{00b7} \u{2193} subagents"),
+        idle.contains("/work/project/sub (main) \u{00b7} \u{2193} activity"),
         "{idle}"
     );
     root.apply_event(AgentEvent::TurnStarted { turn: 1 });
     let busy = footer_text_from_screen(&draw(&mut root, 110, 24));
     assert!(
-        busy.contains("esc interrupt \u{00b7} \u{2193} subagents"),
+        busy.contains("esc interrupt \u{00b7} \u{2193} activity"),
         "{busy}"
     );
     assert!(!busy.contains("/work/project/sub"), "{busy}");
@@ -7070,26 +7070,24 @@ fn member_destination_prefix_and_suggestion_alignment() {
     finish_member_history(&mut root, "a-ui");
     let member_hint = footer_text_from_screen(&draw(&mut root, 110, 24));
     assert!(
-        member_hint.contains("esc back \u{00b7} \u{2193} subagents"),
+        member_hint.contains("esc back \u{00b7} \u{2193} activity"),
         "{member_hint}"
     );
     assert!(!member_hint.contains("esc interrupt"), "{member_hint}");
 
     let mut empty = state();
     let empty_idle = footer_text_from_screen(&draw(&mut empty, 110, 24));
-    assert!(!empty_idle.contains("\u{2193} subagents"), "{empty_idle}");
+    assert!(!empty_idle.contains("\u{2193} activity"), "{empty_idle}");
     assert!(
         empty_idle.contains("/work/project/sub (main)"),
         "{empty_idle}"
     );
     empty.apply_event(AgentEvent::TurnStarted { turn: 1 });
     let empty_busy = footer_text_from_screen(&draw(&mut empty, 110, 24));
-    assert!(!empty_busy.contains("\u{2193} subagents"), "{empty_busy}");
+    assert!(!empty_busy.contains("\u{2193} activity"), "{empty_busy}");
     assert!(empty_busy.contains("esc interrupt"), "{empty_busy}");
 
-    // Process-only sessions have no Down destination and no navigation hint;
-    // adding an agent restores both. A member without a roster entry has no
-    // picker either.
+    // A process notice without a managed-process snapshot is not a selectable row.
     let mut process_only = state();
     process_only.apply_event(UiControl::ProcessSnapshot {
         entries: vec!["process-1 running watch".to_owned()],
@@ -7097,16 +7095,13 @@ fn member_destination_prefix_and_suggestion_alignment() {
     assert!(process_only.down_view().is_none());
     let process_footer = footer_text_from_screen(&draw(&mut process_only, 110, 24));
     assert!(
-        !process_footer.contains("\u{2193} subagents"),
+        !process_footer.contains("\u{2193} activity"),
         "{process_footer}"
     );
     process_only.agents.views = vec![roster_agent.clone()];
     assert!(process_only.down_view().is_some());
     let agent_footer = footer_text_from_screen(&draw(&mut process_only, 110, 24));
-    assert!(
-        agent_footer.contains("\u{2193} subagents"),
-        "{agent_footer}"
-    );
+    assert!(agent_footer.contains("\u{2193} activity"), "{agent_footer}");
 
     let mut member_only = state();
     member_only.open_member(&roster_agent);
@@ -7117,7 +7112,7 @@ fn member_destination_prefix_and_suggestion_alignment() {
         "{member_only_footer}"
     );
     assert!(
-        !member_only_footer.contains("\u{2193} subagents"),
+        !member_only_footer.contains("\u{2193} activity"),
         "{member_only_footer}"
     );
 
@@ -7128,7 +7123,7 @@ fn member_destination_prefix_and_suggestion_alignment() {
     narrow.apply_event(AgentEvent::TurnStarted { turn: 1 });
     let narrow_busy = footer_text_from_screen(&draw(&mut narrow, 28, 24));
     assert!(narrow_busy.contains("esc interrupt"), "{narrow_busy}");
-    assert!(!narrow_busy.contains("\u{2193} subagents"), "{narrow_busy}");
+    assert!(!narrow_busy.contains("\u{2193} activity"), "{narrow_busy}");
     assert!(narrow_busy.contains("2.0%/400k"), "{narrow_busy}");
     narrow.open_member(&roster_agent);
     finish_member_history(&mut narrow, "a-ui");
@@ -7143,7 +7138,7 @@ fn member_destination_prefix_and_suggestion_alignment() {
     let narrow_member = footer_text_from_screen(&draw(&mut narrow, 28, 24));
     assert!(narrow_member.contains("esc back"), "{narrow_member}");
     assert!(
-        !narrow_member.contains("\u{2193} subagents"),
+        !narrow_member.contains("\u{2193} activity"),
         "{narrow_member}"
     );
     assert!(narrow_member.contains("2.0%/400k"), "{narrow_member}");
@@ -7517,7 +7512,7 @@ fn drawer_accents_follow_composer_tint() {
         }
     }
 
-    // Board Posts/Members tabs use the swarm tint in both swarm modes.
+    // Board/Subagents tabs use the swarm tint in both swarm modes.
     for mode in [dx_core::policy::Mode::Coding, dx_core::policy::Mode::Plan] {
         let mut app = state();
         app.header.mode = mode;
@@ -7536,21 +7531,21 @@ fn drawer_accents_follow_composer_tint() {
         });
         dx_tui::open_board(&mut app);
         let buffer = draw_buffer(&mut app, 120, 40);
-        let tabs = find_row(&buffer, "Members");
+        let tabs = find_row(&buffer, "Subagents");
         let posts = buffer
-            .cell((row_col_of(&buffer, tabs, "Posts"), tabs))
+            .cell((row_col_of(&buffer, tabs, "Board"), tabs))
             .expect("posts tab");
-        assert_eq!(posts.fg, theme.title, "{mode:?}: Posts active");
-        assert_eq!(posts.bg, theme.element, "{mode:?}: Posts bg");
+        assert_eq!(posts.fg, theme.title, "{mode:?}: Board active");
+        assert_eq!(posts.bg, theme.element, "{mode:?}: Board bg");
         assert!(
             posts.modifier.contains(Modifier::BOLD),
-            "{mode:?}: Posts bold"
+            "{mode:?}: Board bold"
         );
         let members = buffer
-            .cell((row_col_of(&buffer, tabs, "Members"), tabs))
+            .cell((row_col_of(&buffer, tabs, "Subagents"), tabs))
             .expect("members tab");
-        assert_eq!(members.fg, theme.dim, "{mode:?}: Members inactive");
-        assert_eq!(members.bg, theme.raised, "{mode:?}: Members bg");
+        assert_eq!(members.fg, theme.dim, "{mode:?}: Subagents inactive");
+        assert_eq!(members.bg, theme.raised, "{mode:?}: Subagents bg");
     }
 
     // `/model ` suggestions follow catalog updates without a keystroke.

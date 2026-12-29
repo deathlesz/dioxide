@@ -5,13 +5,22 @@ use ratatui::{
 };
 
 pub(super) fn strip(theme: &Theme, labels: &[&str], active: usize, width: usize) -> Line<'static> {
+    strip_with_start(theme, labels, active, width).0
+}
+
+pub(super) fn strip_with_start(
+    theme: &Theme,
+    labels: &[&str],
+    active: usize,
+    width: usize,
+) -> (Line<'static>, usize) {
     let Some(label) = labels.get(active) else {
-        return Line::default();
+        return (Line::default(), 0);
     };
     let selected = Style::default().fg(theme.accent).bg(theme.element).bold();
     let mut room = width.saturating_sub(Span::raw(*label).width() + 2);
     if width < Span::raw(*label).width() + 2 {
-        return Line::styled(elide(label, width), selected);
+        return (Line::styled(elide(label, width), selected), active);
     }
     let mut start = active;
     let mut end = active + 1;
@@ -29,18 +38,21 @@ pub(super) fn strip(theme: &Theme, labels: &[&str], active: usize, width: usize)
             break;
         }
     }
-    Line::from(
-        (start..end)
-            .map(|i| {
-                Span::styled(
-                    format!(" {} ", labels[i]),
-                    if i == active {
-                        selected
-                    } else {
-                        Style::default().fg(theme.dim).bg(theme.raised)
-                    },
-                )
-            })
-            .collect::<Vec<_>>(),
+    (
+        Line::from(
+            (start..end)
+                .map(|i| {
+                    Span::styled(
+                        format!(" {} ", labels[i]),
+                        if i == active {
+                            selected
+                        } else {
+                            Style::default().fg(theme.dim).bg(theme.raised)
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        ),
+        start,
     )
 }

@@ -445,6 +445,7 @@ async fn run_interface<S: Screen>(
         // the 16 ms blocking poll: content-driven redraws are coalesced here,
         // and the loop sleeps until the next one instead of spinning.
         if dirty && (urgent || !state.busy_indicator() || last_draw.elapsed() >= FRAME_INTERVAL) {
+            state.reconcile_drawer(&bridge.command_tx);
             screen.draw(&mut state, &mut layout)?;
             last_draw = Instant::now();
             dirty = false;

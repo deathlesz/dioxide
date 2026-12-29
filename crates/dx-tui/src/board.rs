@@ -126,10 +126,9 @@ pub fn open_board(state: &mut AppState) {
 
     board.open = true;
     board.filtering = false;
-    // The pane the user left the drawer in comes back, so reopening the board is a
-    // return to where they were rather than a reset; the feed reattaches to the
-    // newest post while the roster keeps its row.
-    board.follow = true;
+    if board.post.is_none() {
+        board.follow = true;
+    }
     board.area = None;
     state.set_status("swarm board".to_owned());
 }
@@ -311,6 +310,9 @@ impl Board {
     /// here refuses the key outright; the actions that need a swarm are the ones
     /// that check for it.
     pub fn key(state: &mut AppState, key: KeyCode, commands: &crate::bridge::TuiCommandSender) {
+        if state.drawer_tab_key(key, commands) {
+            return;
+        }
         let mut board = std::mem::take(&mut state.board);
         board.handle(state, key, commands);
         state.board = board;
@@ -395,18 +397,11 @@ impl Board {
             return;
         }
 
-        if crate::state::tab_step(key).is_some() {
-            self.pane = match self.pane {
-                Pane::Feed => Pane::Roster,
-                Pane::Roster => Pane::Feed,
-            };
-            return;
-        }
         match key {
             // A filter is the first thing Escape gives up; `q` closes whatever
             // else is set, because it only ever means "close".
             KeyCode::Esc => {
-                if self.filter.is_empty() {
+                if self.pane == Pane::Roster || self.filter.is_empty() {
                     self.close();
                 } else {
                     self.filter.clear();
@@ -426,6 +421,14 @@ impl Board {
             KeyCode::Char('g') => self.select_first(state),
             KeyCode::Char('G') => self.select_last(state),
             KeyCode::Enter => self.enter(state, commands),
+            KeyCode::Char('m') if self.pane == Pane::Roster => {
+                if let Some(row) = self.selected_row(&Self::roster(state))
+                    && row.agent.is_some()
+                {
+                    self.close();
+                    state.steer_agent(&row.key);
+                }
+            }
 
             _ => {}
         }
@@ -516,7 +519,7 @@ impl Board {
     }
 
     /// Close the reader and leave the feed on the post it was showing.
-    fn close_reader(&mut self) {
+    pub(crate) fn close_reader(&mut self) {
         if let Some(id) = self.reader {
             self.post = Some(id);
             self.follow = false;
@@ -681,6 +684,17 @@ mod tests {
         let posts = state.board.posts(swarm);
 
         state.board.selected_post(&posts).map(|post| post.id)
+    }
+
+    #[test]
+    fn drawer_roster_preserves_agent_steering() {
+        let mut state = swarm_state();
+        let (commands, _) = crate::bridge::command_channel();
+        state.open_drawer(crate::state::DownView::Agents, &commands);
+        press(&mut state, &commands, KeyCode::Down);
+        press(&mut state, &commands, KeyCode::Char('m'));
+        assert_eq!(state.input(), "@verifier ");
+        assert!(!state.board.open);
     }
 
     #[test]
@@ -1112,9 +1126,8 @@ mod tests {
             assert!(state.board.open, "{key:?} closed an empty board");
         }
 
-        // The one row it lists is the coordinator, and Enter on it closes.
-        press(&mut state, &commands, KeyCode::Enter);
-        assert!(!state.board.open, "enter on the coordinator left the board");
+        press(&mut state, &commands, KeyCode::Esc);
+        assert!(!state.board.open);
         assert!(state.member.is_none());
 
         open_board(&mut state);
