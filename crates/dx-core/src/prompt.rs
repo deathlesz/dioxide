@@ -101,8 +101,6 @@ pub struct SkillRef<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct PromptInputs<'a> {
     pub extra: &'a str,
-    pub model: &'a str,
-    pub model_name: &'a str,
     pub project_root: &'a Path,
     pub launch_dir: &'a Path,
     pub user_instructions: Option<InstructionRef<'a>>,
@@ -343,18 +341,6 @@ fn push_environment_section(prompt: &mut String, inputs: &PromptInputs<'_>, mode
 
     prompt.push_str("\n\n<environment>\nMode: ");
     prompt.push_str(mode.label());
-    if !inputs.model.is_empty() {
-        prompt.push_str("\nModel: ");
-        let name = inputs.model_name.trim();
-        if name.is_empty() || name == inputs.model {
-            prompt.push_str(inputs.model);
-        } else {
-            prompt.push_str(name);
-            prompt.push_str(" (");
-            prompt.push_str(inputs.model);
-            prompt.push(')');
-        }
-    }
     prompt.push_str("\nRun policy: ");
     prompt.push_str(policy);
     prompt.push_str("\nProject root: ");
