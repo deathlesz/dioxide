@@ -35,14 +35,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         Some(member) => member.loading,
         None => state.banner_pending && state.transcript.entries.is_empty(),
     };
-    let member_compacting = state
-        .member
-        .as_ref()
-        .is_some_and(|member| member.compacting.is_some());
-    let busy_spacing = u16::from(
-        ((state.busy_indicator() && state.member.is_none()) || member_compacting)
-            && !state.detached(),
-    );
     let jump_height = u16::from(state.detached() || history_loading);
     let menu_open = state.overlays.question.is_some() || state.overlays.plan_choice.is_some();
     if state.help && menu_open {
@@ -86,8 +78,6 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
         queue_notice(state, row_width)
     };
     let follow_ups = follow_up_lines(state, row_width);
-    let gap = busy_spacing;
-
     // Wrap the draft and locate the cursor once per frame. A visible member
     // target is chrome beside the text, so the draft wraps in the narrower
     // column after it.
@@ -107,8 +97,10 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     let bottom_padding = u16::from(area.height >= 8 && !compact_drawer);
     let notice_height = u16::from(notice.is_some());
     let follow_up_height = follow_ups.len() as u16;
+    // Loading history has no transcript text to pad.
+    let margins = if history_loading { 0 } else { 2 };
     let reserved = 1_u16
-        .saturating_add(gap)
+        .saturating_add(margins)
         .saturating_add(jump_height)
         .saturating_add(notice_height)
         .saturating_add(follow_up_height)
@@ -182,26 +174,17 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
     allocate(8, drawer_height);
     rows[0] += remaining;
 
-    // Keep the spinner as the last transcript row, with a blank page row
-    // beneath it when following the tail. Don't squeeze out a focused panel.
-    let gap = gap.min(rows[0].saturating_sub(1));
-    rows[0] -= gap;
-    let mut y = area.y;
+    // Keep at least one readable line on tiny terminals, prioritizing the composer gap.
+    rows[1] = rows[0].saturating_sub(1).min(1);
+    let top = rows[0].saturating_sub(2).min(1);
+    rows[0] -= top + rows[1];
+    let mut y = area.y + top;
     let chunks = std::array::from_fn::<_, 10, _>(|index| {
         let height = rows[index];
         let section = Rect { y, height, ..area };
         y += height;
-        if index == 0 {
-            y += gap;
-        }
         section
     });
-
-    // Only the transcript knows whether its last visible row is a raised band.
-    // Ask it to leave a separator if other dashboard rows don't already do so.
-    let separate_tail = gap == 0
-        && rows[1..5].iter().all(|height| *height == 0)
-        && rows[5..8].iter().any(|height| *height != 0);
 
     // One renderer for both views: a member's conversation is a transcript of its
     // own, with its own layout cache, so switching views never rebuilds the
@@ -217,19 +200,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout: &mut TranscriptLa
             let mut view = member.view(theme, show_reasoning, session_id, spinner_phase);
             view.focus_accent = focus_accent;
 
-            render_transcript(
-                frame,
-                chunks[0],
-                &mut view,
-                &mut member_layout,
-                separate_tail,
-            );
+            render_transcript(frame, chunks[0], &mut view, &mut member_layout);
             member.layout = member_layout;
         }
         None => {
             let mut view = state.view();
 
-            render_transcript(frame, chunks[0], &mut view, layout, separate_tail);
+            render_transcript(frame, chunks[0], &mut view, layout);
         }
     }
 

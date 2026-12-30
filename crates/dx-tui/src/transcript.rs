@@ -107,7 +107,6 @@ pub(crate) fn render_transcript(
     area: Rect,
     view: &mut TranscriptView<'_>,
     layout: &mut TranscriptLayout,
-    separate_tail: bool,
 ) {
     view.transcript.area = area;
     if area.height == 0 || area.width == 0 {
@@ -154,17 +153,6 @@ pub(crate) fn render_transcript(
     view.transcript.dirty_entries.clear();
 
     let total = layout.total_lines();
-    let mut area = area;
-    if separate_tail
-        && !view.transcript.detached()
-        && area.height > 1
-        && total >= area.height as usize
-        && layout.tail_has_band()
-    {
-        area.height -= 1;
-        view.transcript.area = area;
-    }
-
     let height = area.height as usize;
     let max_scroll = total.saturating_sub(height);
 
@@ -6470,9 +6458,7 @@ mod tests {
         let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
 
         terminal
-            .draw(|frame| {
-                super::render_transcript(frame, frame.area(), &mut state.view(), layout, false)
-            })
+            .draw(|frame| super::render_transcript(frame, frame.area(), &mut state.view(), layout))
             .expect("draw succeeds");
     }
 
@@ -7100,7 +7086,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             .expect("test terminal");
         let frame = terminal
             .draw(|frame| {
-                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout, false)
+                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout)
             })
             .expect("draw transcript");
 
@@ -11472,26 +11458,14 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
             terminal
                 .draw(|frame| {
-                    super::render_transcript(
-                        frame,
-                        frame.area(),
-                        &mut state.view(),
-                        &mut layout,
-                        false,
-                    )
+                    super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout)
                 })
                 .expect("unfocused draw");
             let key = layout.row_key_at(0).expect("summary action");
             state.active_transcript_mut().focus = Some(key);
             terminal
                 .draw(|frame| {
-                    super::render_transcript(
-                        frame,
-                        frame.area(),
-                        &mut state.view(),
-                        &mut layout,
-                        false,
-                    )
+                    super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout)
                 })
                 .expect("focused draw");
             let buffer = terminal.backend().buffer();
@@ -11750,7 +11724,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
 
         terminal
             .draw(|frame| {
-                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout, false)
+                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout)
             })
             .expect("first draw");
         for _ in 0..200 {
@@ -11761,7 +11735,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         }
         terminal
             .draw(|frame| {
-                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout, false)
+                super::render_transcript(frame, frame.area(), &mut state.view(), &mut layout)
             })
             .expect("second draw");
 
@@ -11819,7 +11793,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
             terminal
                 .draw(|frame| {
-                    super::render_transcript(frame, frame.area(), &mut state.view(), layout, false)
+                    super::render_transcript(frame, frame.area(), &mut state.view(), layout)
                 })
                 .expect("focused draw");
             let buffer = terminal.backend().buffer();

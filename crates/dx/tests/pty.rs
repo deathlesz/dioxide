@@ -6210,8 +6210,8 @@ async fn dragging_over_the_transcript_copies_the_selection() {
         session.screen
     );
 
-    // Press on the first transcript row, drag across the user line, release.
-    session.send(b"\x1b[<0;3;1M\x1b[<32;15;1M\x1b[<0;15;1m");
+    let row = session.row_of("copy this line").expect("user row");
+    session.send(format!("\x1b[<0;6;{row}M\x1b[<32;19;{row}M\x1b[<0;19;{row}m").as_bytes());
 
     assert!(
         session.wait_for_raw("\u{1b}]52;", Duration::from_secs(20)),

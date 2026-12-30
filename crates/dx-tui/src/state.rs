@@ -1573,7 +1573,16 @@ impl AppState {
         self.transcript.dirty_entries.clear();
         self.transcript.jump_to_latest();
         let restored = entries.len();
-        let (entries, keys) = keyed_entries_from_history(entries, self.header.mode);
+        let show_banner = if std::mem::take(&mut self.banner_pending) {
+            restored == 0
+        } else {
+            matches!(self.transcript.entries.first(), Some(Entry::Startup { .. }))
+        };
+        let (entries, keys) = keyed_entries_from_history(
+            entries,
+            self.header.mode,
+            show_banner.then(|| self.header.version.clone()),
+        );
         self.transcript.replace_rows(entries, keys);
 
         // Catalog discovery can fail before the driver's history event
@@ -1582,19 +1591,6 @@ impl AppState {
         if let Some(message) = &self.catalog.warning {
             self.transcript
                 .push_row(catalog_warning_entry(message), None);
-        }
-
-        if self.banner_pending {
-            self.banner_pending = false;
-
-            if restored == 0 {
-                self.transcript.push_row(
-                    Entry::Startup {
-                        version: self.header.version.clone(),
-                    },
-                    None,
-                );
-            }
         }
 
         restored
@@ -1730,11 +1726,17 @@ fn entries_from_history(
 fn keyed_entries_from_history(
     entries: Vec<dx_core::event::HistoryEntry>,
     mode: dx_core::policy::Mode,
+    startup_version: Option<String>,
 ) -> (Vec<Entry>, Vec<RowKey>) {
     let mut converted = Vec::new();
     let mut keys = Vec::new();
 
     let mut next_local = 0u64;
+    if let Some(version) = startup_version {
+        converted.push(Entry::Startup { version });
+        keys.push(RowKey::Local(next_local));
+        next_local += 1;
+    }
 
     for entry in entries {
         let key = row_key_for_history_entry(&entry);
@@ -3216,13 +3218,16 @@ mod tests {
         assert_eq!(banners(&state), 1);
         assert!(!state.banner_pending);
 
-        // A second history replacement for the same session is not a new
-        // session and must not seed the banner again.
+        // Refreshing a short conversation keeps the original heading above its messages.
         state.apply_event(UiControl::HistoryRestored {
-            entries: Vec::new(),
+            entries: vec![history_entry(HistoryRole::Assistant, "short answer")],
         });
 
-        assert_eq!(banners(&state), 0);
+        assert_eq!(banners(&state), 1);
+        assert!(matches!(
+            state.transcript.entries.first(),
+            Some(Entry::Startup { .. })
+        ));
 
         // `/new` announces a different session id first, so the banner returns.
         state.apply_event(UiControl::SessionChanged {

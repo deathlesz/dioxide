@@ -6438,7 +6438,7 @@ mod tests {
             clipped_entries.push(Entry::Assistant(format!("gap {index}")));
         }
         focus_fixture_set(&mut clipped, clipped_entries);
-        let _ = focus_fixture_draw(&mut clipped, &mut clipped_layout, 50, 15);
+        let _ = focus_fixture_draw(&mut clipped, &mut clipped_layout, 50, 17);
         let targets = clipped.active_transcript().focus_targets();
         assert!(
             (2..8).contains(&targets.len()),

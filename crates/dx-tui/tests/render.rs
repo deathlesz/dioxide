@@ -69,11 +69,34 @@ fn assistant_text_starts_at_the_five_column_inset() {
     assert!(
         screen
             .lines()
-            .next()
+            .nth(1)
             .unwrap()
             .starts_with("     answer starts here"),
         "{screen}"
     );
+}
+
+#[test]
+fn a_full_transcript_has_a_blank_row_at_both_edges() {
+    let mut app = state();
+    app.apply_event(UiControl::HistoryRestored {
+        entries: Vec::new(),
+    });
+    app.transcript.entries.push(Entry::Assistant(
+        (0..40).map(|i| format!("answer {i}  \n")).collect(),
+    ));
+    let screen = draw(&mut app, 80, 24);
+    let rows: Vec<_> = screen.lines().collect();
+    let composer = rows
+        .iter()
+        .position(|row| row.trim_start().starts_with('┃'))
+        .unwrap();
+    assert!(
+        rows[0].trim().is_empty() && rows[1].contains("answer"),
+        "{screen}"
+    );
+    assert!(rows[composer - 1].trim().is_empty(), "{screen}");
+    assert!(rows[composer - 2].contains("answer 39"), "{screen}");
 }
 
 #[test]
@@ -263,7 +286,7 @@ fn a_plan_prompt_band_is_inset_on_both_sides() {
     let mut layout = TranscriptLayout::default();
     let buffer = draw_buffer_with_layout(&mut app, &mut layout, 80, 24);
 
-    for y in 0..3 {
+    for y in 1..4 {
         for x in 0..80 {
             let cell = buffer.cell((x, y)).unwrap();
             let background = if (2..78).contains(&x) {
@@ -277,7 +300,7 @@ fn a_plan_prompt_band_is_inset_on_both_sides() {
         assert_eq!(ruler.symbol(), "┃");
         assert_eq!(ruler.fg, app.theme.warning);
     }
-    assert!(row_text(&buffer, 1).starts_with("  ┃  my plan request"));
+    assert!(row_text(&buffer, 2).starts_with("  ┃  my plan request"));
 }
 
 #[test]
@@ -300,20 +323,20 @@ fn a_measured_inline_result_expands_at_the_label_column() {
     }];
     let collapsed = draw(&mut app, 80, 24);
     assert_eq!(
-        collapsed.lines().next().unwrap().trim_end(),
+        collapsed.lines().nth(1).unwrap().trim_end(),
         "     ✓ Read 1 file"
     );
     assert!(!collapsed.contains("one detail"));
     app.toggle_expanded();
     let expanded = draw(&mut app, 80, 24);
     assert_eq!(
-        expanded.lines().next().unwrap().trim_end(),
+        expanded.lines().nth(1).unwrap().trim_end(),
         "  ┃  ✓ Read notes.txt"
     );
     assert!(
         expanded
             .lines()
-            .nth(1)
+            .nth(2)
             .unwrap()
             .starts_with("  ┃    one detail")
     );
@@ -323,14 +346,14 @@ fn a_measured_inline_result_expands_at_the_label_column() {
     }
     let collapsed = draw(&mut app, 80, 24);
     assert_eq!(
-        collapsed.lines().next().unwrap().trim_end(),
+        collapsed.lines().nth(1).unwrap().trim_end(),
         "     ✗ Read 1 file"
     );
     app.toggle_expanded();
     let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 80, 24);
-    assert!(row_text(&buffer, 0).starts_with("  ┃  ✗ Read notes.txt"));
-    assert_eq!(buffer.cell((5, 0)).unwrap().fg, app.theme.error);
-    assert!(row_text(&buffer, 1).starts_with("  ┃    one detail"));
+    assert!(row_text(&buffer, 1).starts_with("  ┃  ✗ Read notes.txt"));
+    assert_eq!(buffer.cell((5, 1)).unwrap().fg, app.theme.error);
+    assert!(row_text(&buffer, 2).starts_with("  ┃    one detail"));
 }
 
 #[test]
@@ -351,13 +374,13 @@ fn captured_shell_text_is_clean_and_dim() {
         facts: None,
     }];
     let buffer = draw_buffer_with_layout(&mut app, &mut TranscriptLayout::default(), 80, 24);
-    assert!(row_text(&buffer, 0).starts_with("  ┃  ✓ Ran printf green"));
-    assert_eq!(row_text(&buffer, 1).trim_end(), "  ┃    green");
+    assert!(row_text(&buffer, 1).starts_with("  ┃  ✓ Ran printf green"));
+    assert_eq!(row_text(&buffer, 2).trim_end(), "  ┃    green");
     assert_eq!(
-        buffer.cell((7, 1)).unwrap().fg,
+        buffer.cell((7, 2)).unwrap().fg,
         ratatui::style::Color::Green
     );
-    assert!(row_text(&buffer, 2).starts_with("  ┃    (capture truncated)"));
+    assert!(row_text(&buffer, 3).starts_with("  ┃    (capture truncated)"));
 }
 
 #[test]
@@ -669,9 +692,12 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
 
     let screen = draw(&mut app, 100, 30);
 
-    assert!(screen.contains("dx v0.1.0"), "{screen}");
     assert!(
-        screen.lines().nth(1).unwrap().contains("Breathe out code."),
+        screen.lines().nth(1).unwrap().contains("dx v0.1.0"),
+        "{screen}"
+    );
+    assert!(
+        screen.lines().nth(2).unwrap().contains("Breathe out code."),
         "{screen}"
     );
     assert!(!screen.contains("ctrl+o expand tool output"), "{screen}");
@@ -2432,7 +2458,7 @@ fn a_divider_narrower_than_its_label_still_renders() {
 
     let screen = draw(&mut app, 12, 20);
 
-    assert!(screen.lines().next().unwrap().contains("codi…"), "{screen}");
+    assert!(screen.lines().nth(1).unwrap().contains("codi…"), "{screen}");
 }
 
 fn summary(id: &str, title: &str, last_message_at: u64) -> dx_tui::bridge::SessionSummary {
