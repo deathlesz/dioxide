@@ -308,7 +308,7 @@ impl TotalsAcc {
 
         let legacy = crate::usage::request_totals(&fact.billing);
         self.charges.merge(&legacy.charges);
-        self.input_tokens.record(fact.billing.input_tokens);
+        self.input_tokens.record(legacy.input_tokens);
         self.output_tokens.record(fact.billing.output_tokens);
         self.cache_read_tokens.record(fact.cache_read_tokens);
         self.cache_write_tokens.record(fact.cache_write_tokens);
@@ -1864,6 +1864,6 @@ mod tests {
         assert_eq!(snapshot.totals.cache_read_tokens.eligible(), 2);
         assert_eq!(snapshot.totals.cache_write_tokens.value(), Some(16));
         assert!(snapshot.totals.cache_write_tokens.is_partial());
-        assert_eq!(snapshot.totals.input_tokens.value(), Some(160));
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(80));
     }
 }

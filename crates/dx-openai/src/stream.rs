@@ -644,6 +644,10 @@ struct UsagePayload {
     #[serde(default)]
     cache_write_tokens: Option<u64>,
     #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
@@ -670,11 +674,15 @@ impl UsagePayload {
         let mut usage = Usage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
-            cache_read_tokens: self.cache_read_tokens.or_else(|| {
-                self.prompt_tokens_details
-                    .as_ref()
-                    .and_then(|details| details.cached_tokens)
-            }),
+            cache_read_tokens: self
+                .cache_read_tokens
+                .or_else(|| {
+                    self.prompt_tokens_details
+                        .as_ref()
+                        .and_then(|details| details.cached_tokens)
+                })
+                .or(self.prompt_cache_hit_tokens)
+                .or(self.cached_tokens),
             cache_write_tokens: self.cache_write_tokens.or_else(|| {
                 self.prompt_tokens_details
                     .as_ref()
@@ -1543,6 +1551,33 @@ mod tests {
             assert!(
                 error.to_string().contains("the key was rejected"),
                 "the provider message must survive: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_read_aliases_are_fallbacks_not_additional_hits() {
+        use serde_json::json;
+
+        for (usage, expected) in [
+            (json!({"prompt_cache_hit_tokens": 7}), 7),
+            (json!({"cached_tokens": 9}), 9),
+            (json!({"prompt_cache_hit_tokens": 7, "cached_tokens": 9}), 7),
+            (
+                json!({"prompt_tokens_details": {"cached_tokens": 0}, "prompt_cache_hit_tokens": 7}),
+                0,
+            ),
+            (
+                json!({"cache_read_tokens": 3, "prompt_tokens_details": {"cached_tokens": 4}, "cached_tokens": 9}),
+                3,
+            ),
+        ] {
+            let frame = event(json!({"choices": [], "usage": usage}));
+            let events = Assembler::new().on_sse(&frame).unwrap();
+            assert!(
+                events.iter().any(|e| matches!(e, ProviderEvent::Usage(u)
+                if u.cache_read_tokens == Some(expected))),
+                "{usage}"
             );
         }
     }

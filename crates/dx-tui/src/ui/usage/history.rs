@@ -56,11 +56,7 @@ impl Day {
         let counts = [&t.input_tokens, &t.output_tokens];
         Self {
             known: counts.iter().any(|t| t.value().is_some()),
-            tokens: counts
-                .iter()
-                .filter_map(|t| t.value())
-                .map(u128::from)
-                .sum(),
+            tokens: super::tokens(t),
             partial: counts.iter().any(|t| t.is_partial() || t.value().is_none()),
             today,
             cells,

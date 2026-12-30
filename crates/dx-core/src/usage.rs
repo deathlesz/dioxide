@@ -43,6 +43,20 @@ pub struct Usage {
     pub generation_id: Option<GenerationId>,
 }
 
+/// Input shown in usage summaries. Subtract per request, before summing, so
+/// inconsistent cache counters cannot erase another request's input.
+pub fn uncached_input_tokens(
+    input: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+) -> Option<u64> {
+    Some(
+        input?
+            .saturating_sub(cache_read.unwrap_or_default())
+            .saturating_sub(cache_write.unwrap_or_default()),
+    )
+}
+
 impl Usage {
     pub fn is_empty(&self) -> bool {
         self.input_tokens.is_none()

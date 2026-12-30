@@ -3586,7 +3586,7 @@ fn usage_summary(state: &AppState, width: usize, compact: bool) -> String {
 
     let usage = state.active_usage();
     let field = |prefix: &str, total: &dx_core::usage::Total<u64>| -> String {
-        let Some(count) = total.value().filter(|tokens| *tokens > 0) else {
+        let Some(count) = total.value().filter(|tokens| *tokens > 0 || prefix == "↑") else {
             return String::new();
         };
         let marker = partial_marker(total.is_partial());

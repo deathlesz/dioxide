@@ -870,7 +870,12 @@ impl AgentReport {
         }
 
         if !self.usage.is_empty() {
-            let input = self.usage.input_tokens.unwrap_or(0);
+            let input = crate::usage::uncached_input_tokens(
+                self.usage.input_tokens,
+                self.usage.cache_read_tokens,
+                self.usage.cache_write_tokens,
+            )
+            .map_or_else(|| "?".to_owned(), |tokens| tokens.to_string());
             let output = self.usage.output_tokens.unwrap_or(0);
             let mut line = format!("usage: {input} in / {output} out");
 
@@ -5397,6 +5402,15 @@ mod tests {
         for text in ["", "Working", " working", "timed_out"] {
             assert_eq!(ChildStatus::parse(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn agent_report_excludes_cache_reads_and_writes_from_input() {
+        let mut report = report("a1", ChildStatus::Sleeping);
+        report.usage.cache_read_tokens = Some(64);
+        report.usage.cache_write_tokens = Some(16);
+        assert!(report.render().contains("usage: 40 in / 30 out"));
+        assert_eq!(report.usage.context_tokens(), Some(150));
     }
 
     #[test]

@@ -621,7 +621,11 @@ pub fn summarize(entries: &[LedgerEntry]) -> UsageSummary {
 pub(crate) fn request_totals(entry: &LedgerEntry) -> UsageTotals {
     let mut totals = UsageTotals {
         requests: 1,
-        input_tokens: entry.input_tokens,
+        input_tokens: dx_core::usage::uncached_input_tokens(
+            entry.input_tokens,
+            entry.cache_read_tokens,
+            entry.cache_write_tokens,
+        ),
         output_tokens: entry.output_tokens,
         cache_read_tokens: entry.cache_read_tokens,
         cache_write_tokens: entry.cache_write_tokens,
@@ -1371,6 +1375,7 @@ mod tests {
         assert_eq!(summary.totals.requests, 1);
         assert_eq!(summary.totals.cache_read_tokens, Some(64));
         assert_eq!(summary.totals.cache_write_tokens, Some(16));
+        assert_eq!(summary.totals.input_tokens, Some(40));
         assert_eq!(summary.totals.unknown_cache_read, 0);
         assert_eq!(summary.totals.unknown_cache_write, 0);
         assert_eq!(summary.totals.cache_read_label(), "64");

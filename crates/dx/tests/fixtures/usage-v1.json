@@ -89,7 +89,7 @@
       "eligible": 4
     },
     "input_tokens": {
-      "value": 197,
+      "value": 117,
       "partial": false,
       "known": 5,
       "eligible": 5
@@ -271,7 +271,7 @@
         "eligible": 2
       },
       "input_tokens": {
-        "value": 160,
+        "value": 80,
         "partial": false,
         "known": 2,
         "eligible": 2
@@ -453,7 +453,7 @@
         "eligible": 2
       },
       "input_tokens": {
-        "value": 137,
+        "value": 57,
         "partial": false,
         "known": 3,
         "eligible": 3
@@ -545,7 +545,7 @@
         "eligible": 4
       },
       "input_tokens": {
-        "value": 197,
+        "value": 117,
         "partial": false,
         "known": 5,
         "eligible": 5
@@ -776,7 +776,7 @@
           "eligible": 2
         },
         "input_tokens": {
-          "value": 160,
+          "value": 80,
           "partial": false,
           "known": 2,
           "eligible": 2
@@ -869,7 +869,7 @@
           "eligible": 2
         },
         "input_tokens": {
-          "value": 160,
+          "value": 80,
           "partial": false,
           "known": 2,
           "eligible": 2

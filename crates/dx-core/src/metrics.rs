@@ -1097,6 +1097,7 @@ pub struct UsageTotalsV1 {
     pub failures: Total<u64>,
     #[serde(default)]
     pub billable_generations: Total<u64>,
+    /// Prompt tokens excluding reported cache reads and writes.
     #[serde(default)]
     pub input_tokens: Total<u64>,
     #[serde(default)]

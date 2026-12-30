@@ -486,7 +486,12 @@ impl UsageTotals {
         cache_write: Option<u64>,
         cost: Option<&str>,
     ) {
-        self.input_tokens.record(input);
+        self.input_tokens
+            .record(dx_core::usage::uncached_input_tokens(
+                input,
+                cache_read,
+                cache_write,
+            ));
         self.output_tokens.record(output);
         self.cache_read_tokens.record(cache_read);
         self.cache_write_tokens.record(cache_write);
@@ -5373,7 +5378,7 @@ mod tests {
         totals.record(Some(10), None, None, None, Some("0.0005"));
         totals.record(Some(5), Some(2), Some(3), None, None);
 
-        assert_eq!(totals.input_tokens.value(), Some(15));
+        assert_eq!(totals.input_tokens.value(), Some(12));
         assert!(!totals.input_tokens.is_partial());
         // The second request reported no output count, so the output total is
         // partial rather than silently counting the unknown step as zero.
@@ -5424,7 +5429,7 @@ mod tests {
         ];
         let totals = UsageTotals::from_records(&records);
 
-        assert_eq!(totals.input_tokens.value(), Some(140));
+        assert_eq!(totals.input_tokens.value(), Some(70));
         assert_eq!(totals.output_tokens.value(), Some(15));
         assert_eq!(totals.cache_read_tokens.value(), Some(70));
         assert_eq!(
@@ -5510,7 +5515,7 @@ mod tests {
         for (request_id, input, output, read, write, cost) in records {
             state.apply_event(usage(request_id, input, output, read, write, cost));
         }
-        assert_eq!(state.usage.input_tokens.value(), Some(140));
+        assert_eq!(state.usage.input_tokens.value(), Some(40));
 
         // A same-id resume republishes the journal's usage records after
         // SessionChanged; totals start from zero again and count each one once.
@@ -5523,7 +5528,7 @@ mod tests {
             state.apply_event(usage(request_id, input, output, read, write, cost));
         }
 
-        assert_eq!(state.usage.input_tokens.value(), Some(140));
+        assert_eq!(state.usage.input_tokens.value(), Some(40));
         assert_eq!(state.usage.output_tokens.value(), Some(15));
         assert_eq!(state.usage.cache_read_tokens.value(), Some(100));
         assert_eq!(state.usage.cache_write_tokens.value(), Some(30));

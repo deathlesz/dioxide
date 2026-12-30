@@ -505,12 +505,7 @@ fn push_agents(
             None | Some("") => 2,
             _ => 1,
         };
-        let group = groups[index].get_or_insert_default();
-        let t = &row.totals;
-        group.logical_requests = group.logical_requests.saturating_add(t.logical_requests);
-        group.input_tokens.merge(&t.input_tokens);
-        group.output_tokens.merge(&t.output_tokens);
-        group.charges.reported_usd.merge(&t.charges.reported_usd);
+        groups[index].get_or_insert_default().merge(&row.totals);
     }
     let [root, children, unknown] = &groups;
     let mut rows = Vec::new();
@@ -552,6 +547,19 @@ impl<'a> TableRow<'a> {
     }
 }
 
+fn tokens(t: &UsageTotalsV1) -> u128 {
+    [
+        t.input_tokens.value(),
+        t.output_tokens.value(),
+        t.cache_read_tokens.value(),
+        t.cache_write_tokens.value(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(u128::from)
+    .sum()
+}
+
 fn push_table<'a>(
     lines: &mut Vec<Line<'static>>,
     theme: Theme,
@@ -567,13 +575,6 @@ fn push_table<'a>(
         ));
         return;
     }
-    let tokens = |t: &UsageTotalsV1| {
-        [t.input_tokens.value(), t.output_tokens.value()]
-            .into_iter()
-            .flatten()
-            .map(u128::from)
-            .sum::<u128>()
-    };
     let total = rows
         .iter()
         .filter(|row| !row.nested)

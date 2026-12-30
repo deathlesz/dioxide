@@ -543,7 +543,7 @@ fn the_usage_line_names_totals_cache_cost_and_context() {
             .lines()
             .last()
             .unwrap()
-            .contains("↑143k (R86k W14k) ↓1.7k CH60.4% 144.7k (14.5%) <$0.01 · ? commands"),
+            .contains("↑43k (R86k W14k) ↓1.7k CH60.4% 144.7k (14.5%) <$0.01 · ? commands"),
         "{screen}"
     );
     assert!(!screen.contains("reasoning 500"), "{screen}");
@@ -5611,7 +5611,9 @@ fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
     snapshot.coverage.generated_at = monday + 3 * 86_400;
     snapshot.trends.daily[0].starts_at = monday;
     snapshot.trends.daily[1].starts_at = monday + 2 * 86_400;
-    snapshot.trends.daily[1].totals.input_tokens = fixture_u64_total(&[Some(220)]);
+    snapshot.trends.daily[1].totals.input_tokens = fixture_u64_total(&[Some(140)]);
+    snapshot.trends.daily[1].totals.cache_read_tokens = fixture_u64_total(&[Some(64)]);
+    snapshot.trends.daily[1].totals.cache_write_tokens = fixture_u64_total(&[Some(16)]);
 
     app.apply_event(UiControl::UsageSnapshot {
         panel_generation,
@@ -5652,7 +5654,7 @@ fn usage_history_shows_daily_metrics_on_a_shared_week_scale() {
         if width >= 48 {
             for (name, first, third) in [
                 ("Requests", "1", "2"),
-                ("Input", "100", "220"),
+                ("Input", "100", "140"),
                 ("Output", "20", "20"),
             ] {
                 let row = screen.lines().find(|row| row.contains(name)).unwrap();
@@ -7938,7 +7940,7 @@ fn cache_stats_footer(app: &mut AppState, width: u16) -> String {
 }
 
 #[test]
-fn cache_stats_footer_shows_raw_input_and_separate_read_write() {
+fn cache_stats_footer_shows_uncached_input_and_separate_read_write() {
     let mut app = state();
 
     app.catalog.context_limit = Some(8_000_000);
@@ -7955,10 +7957,10 @@ fn cache_stats_footer_shows_raw_input_and_separate_read_write() {
     let footer = cache_stats_footer(&mut app, 180);
 
     assert!(
-        footer.contains("↑3.0M (R2.5M W500k) ↓1.0M CH83.3%"),
+        footer.contains("↑0 (R2.5M W500k) ↓1.0M CH83.3%"),
         "{footer}"
     );
-    assert!(!footer.contains("↑500k"), "input must stay raw: {footer}");
+    assert_eq!(app.usage.context_used, Some(4_000_000));
 }
 
 #[test]
@@ -7978,7 +7980,7 @@ fn cache_stats_footer_marks_partial_and_omits_unknown_or_zero_fields() {
     record_cache_usage(&mut app, "r2", Some(100), Some(10), None, None, None);
     let partial = cache_stats_footer(&mut app, 180);
 
-    assert!(partial.contains("↑200 (R60+ W20+) ↓20"), "{partial}");
+    assert!(partial.contains("↑120 (R60+ W20+) ↓20"), "{partial}");
 
     // Unknown cache totals stay absent; they never render as zero or `?`.
     let mut unknown = state();

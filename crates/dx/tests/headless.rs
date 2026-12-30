@@ -3276,7 +3276,7 @@ async fn metrics_export_reconciles_history() {
     assert_eq!(before["schema_version"], json!(1));
     assert_eq!(before["scope"], json!({"kind":"all_time"}));
     assert_eq!(before["totals"]["logical_requests"], json!(5));
-    assert_eq!(before["totals"]["input_tokens"]["value"], json!(277));
+    assert_eq!(before["totals"]["input_tokens"]["value"], json!(197));
     assert_eq!(before["totals"]["input_tokens"]["known"], json!(5));
     assert_eq!(before["totals"]["output_tokens"]["value"], json!(67));
     assert_eq!(before["totals"]["cache_read_tokens"]["value"], json!(64));
@@ -3329,7 +3329,7 @@ async fn metrics_export_reconciles_history() {
         .expect("new model row");
     assert_eq!(model["route"], json!("openrouter"));
     assert_eq!(model["logical_requests"], json!(2));
-    assert_eq!(model["input_tokens"]["value"], json!(160));
+    assert_eq!(model["input_tokens"]["value"], json!(80));
     assert_eq!(model["charges"]["reported_usd"]["value"], json!("0.00052"));
 
     let legacy_model = before["by_model"]
@@ -3518,7 +3518,7 @@ async fn metrics_export_reconciles_history() {
     let all_time_text = String::from_utf8_lossy(&all_time_text.stdout);
     assert!(
         all_time_text.contains(
-            "5 request(s): input 277 / output 67 tokens, cost reported_usd <$0.01 + legacy_unknown $0.75 (partial)"
+            "5 request(s): input 197 / output 67 tokens, cost reported_usd <$0.01 + legacy_unknown $0.75 (partial)"
         ),
         "{all_time_text}"
     );

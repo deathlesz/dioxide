@@ -89,6 +89,8 @@ Only one writer can hold a journal. Root and child journals have a 128 MiB load 
 
 Before dispatch, dx records intent. It records the outcome before returning the result. Missing outcomes stay unknown. Resume pauses interrupted members rather than replaying their work.
 
+Usage totals and the footer’s ↑ show prompt tokens minus reported cache reads and writes, floored at zero per request. A missing prompt count stays unknown. Provider events and stored records retain the full prompt count for context limits, billing and cache hit rates.
+
 Context estimates use reported usage and subsequent changes to messages, prompts and tool schemas. `agent.context_limit` overrides the catalog. Compaction reserves space for the reply. A per-model percentage overrides the global trigger and can only move compaction earlier. Summarizing costs a request, even if the turn later fails. A `Compacting…` status is shown while manual or automatic compaction runs.
 
 On context overflow, dx tries to compact at a safe boundary or halve the output budget, at most twice per turn. It doesn't replay completed tools. If the request still won't fit, the turn fails.

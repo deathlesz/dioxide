@@ -950,7 +950,7 @@ mod tests {
         let snapshot = load_snapshot(&paths, UsageScope::AllTime).expect("snapshot");
 
         assert_eq!(snapshot.totals.logical_requests, 2);
-        assert_eq!(snapshot.totals.input_tokens.value(), Some(10));
+        assert_eq!(snapshot.totals.input_tokens.value(), Some(0));
         assert_eq!(snapshot.totals.output_tokens.value(), Some(3));
         assert_eq!(snapshot.totals.cache_read_tokens.value(), Some(8));
         assert_eq!(snapshot.totals.cache_write_tokens.value(), Some(3));
