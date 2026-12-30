@@ -795,6 +795,12 @@ impl AppState {
             && let Some(index) = background_run
         {
             let run = &mut self.tools.runs[index];
+            // The launch receipt is for the model; the card already names the command.
+            let content = if status == ToolStatus::Ok {
+                String::new()
+            } else {
+                content
+            };
             run.process_id = Some(process_id.clone());
             run.result = Some(ToolRunResult {
                 status: status_label(status),

@@ -1134,12 +1134,12 @@ mod tests {
             (
                 "a task change shows its state and blockage",
                 vec![AgentEvent::TaskChanged {
-                    id: "task-1".to_owned(),
+                    id: "#1".to_owned(),
                     title: "schema".to_owned(),
                     state: TaskState::Pending,
                     blocked: true,
                 }],
-                "[task-1 pending: schema, blocked]\n",
+                "[#1 pending: schema, blocked]\n",
             ),
             (
                 "a terminal-safe line escapes what the tool name carries",

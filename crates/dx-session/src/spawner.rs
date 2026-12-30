@@ -1619,22 +1619,16 @@ mod tests {
         run(&create, &fixture.context, json!({ "title": "parser" })).await;
 
         fixture
-            .wait_for(&fixture.second, &updated("task-1", TaskState::Pending))
+            .wait_for(&fixture.second, &updated("#1", TaskState::Pending))
             .await;
 
         assert_eq!(
             fixture.journaled(&fixture.first),
-            vec![
-                created("task-1", "schema"),
-                updated("task-1", TaskState::Pending),
-            ]
+            vec![created("#1", "schema"), updated("#1", TaskState::Pending),]
         );
         assert_eq!(
             fixture.journaled(&fixture.second),
-            vec![
-                created("task-1", "parser"),
-                updated("task-1", TaskState::Pending),
-            ]
+            vec![created("#1", "parser"), updated("#1", TaskState::Pending),]
         );
     }
 
@@ -1656,19 +1650,19 @@ mod tests {
         run(
             child_update.as_ref(),
             &fixture.context,
-            json!({ "id": "task-1", "state": "in_progress" }),
+            json!({ "id": "#1", "state": "in_progress" }),
         )
         .await;
 
-        // The session switched to has its own, unrelated task-1.
-        fixture.switch_to_second(&[created("task-1", "unrelated")]);
+        // The session switched to has its own, unrelated #1.
+        fixture.switch_to_second(&[created("#1", "unrelated")]);
 
         let refused = child_update
             .execute(
                 &ToolCall::new(
                     "late",
                     "task_update",
-                    json!({ "id": "task-1", "state": "completed" }),
+                    json!({ "id": "#1", "state": "completed" }),
                 ),
                 &fixture.context,
             )
@@ -1678,19 +1672,16 @@ mod tests {
 
         run(&create, &fixture.context, json!({ "title": "marker" })).await;
         fixture
-            .wait_for(&fixture.second, &updated("task-2", TaskState::Pending))
+            .wait_for(&fixture.second, &updated("#2", TaskState::Pending))
             .await;
 
         assert_eq!(
             fixture.journaled(&fixture.second),
-            vec![
-                created("task-2", "marker"),
-                updated("task-2", TaskState::Pending),
-            ],
+            vec![created("#2", "marker"), updated("#2", TaskState::Pending),],
             "nothing from the abandoned child reached the new session"
         );
 
-        let unrelated = fixture.tasks.graph().get(&TaskId::new("task-1")).cloned();
+        let unrelated = fixture.tasks.graph().get(&TaskId::new("#1")).cloned();
 
         assert_eq!(
             unrelated.map(|task| (task.title, task.state)),
@@ -1701,9 +1692,9 @@ mod tests {
         assert_eq!(
             fixture.journaled(&fixture.first),
             vec![
-                created("task-1", "delegated"),
-                updated("task-1", TaskState::Pending),
-                updated("task-1", TaskState::InProgress),
+                created("#1", "delegated"),
+                updated("#1", TaskState::Pending),
+                updated("#1", TaskState::InProgress),
             ]
         );
     }
@@ -1726,19 +1717,19 @@ mod tests {
         run(
             &create,
             &fixture.context,
-            json!({ "title": "run tests", "deps": ["task-1"] }),
+            json!({ "title": "run tests", "deps": ["#1"] }),
         )
         .await;
         run(
             &create,
             &fixture.context,
-            json!({ "title": "land", "deps": ["task-1", "task-2"] }),
+            json!({ "title": "land", "deps": ["#1", "#2"] }),
         )
         .await;
         run(
             &update,
             &fixture.context,
-            json!({ "id": "task-1", "state": "in_progress" }),
+            json!({ "id": "#1", "state": "in_progress" }),
         )
         .await;
 
@@ -1756,12 +1747,12 @@ mod tests {
         assert_eq!(published.len(), 3, "the seeded graph is incomplete");
         assert_eq!(
             published[2].deps,
-            vec![TaskId::new("task-1"), TaskId::new("task-2")],
+            vec![TaskId::new("#1"), TaskId::new("#2")],
             "the seeded graph lost its link"
         );
         assert_eq!(
             recorded.last(),
-            Some(&updated("task-1", TaskState::InProgress)),
+            Some(&updated("#1", TaskState::InProgress)),
             "the last seeded record did not reach the journal"
         );
 
@@ -1956,7 +1947,7 @@ mod tests {
             .state
             .rebind(
                 Some(Arc::clone(&fixture.second)),
-                &[created("task-7", "restored")],
+                &[created("#7", "restored")],
                 Vec::new(),
                 None,
             )
@@ -1987,11 +1978,11 @@ mod tests {
         let graph = fixture.state.tasks.graph();
 
         assert!(
-            graph.get(&TaskId::new("task-7")).is_some(),
+            graph.get(&TaskId::new("#7")).is_some(),
             "the new session's graph is restored"
         );
         assert!(
-            graph.get(&TaskId::new("task-1")).is_none(),
+            graph.get(&TaskId::new("#1")).is_none(),
             "the graph of the session left behind is gone, not merged"
         );
 
@@ -2133,7 +2124,7 @@ mod tests {
                 .state
                 .tasks
                 .graph()
-                .get(&TaskId::new("task-1"))
+                .get(&TaskId::new("#1"))
                 .is_none(),
             "the graph of the session left behind is gone, not merged"
         );

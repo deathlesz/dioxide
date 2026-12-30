@@ -3633,13 +3633,13 @@ async fn task_watcher_tracks_live_changes_during_a_gated_turn() {
         tool_reply(
             "call-2",
             "task_update",
-            &json!({ "id": "task-1", "state": "in_progress" }),
+            &json!({ "id": "#1", "state": "in_progress" }),
         )
         .with_gate(Arc::clone(&in_progress_gate)),
         tool_reply(
             "call-3",
             "task_update",
-            &json!({ "id": "task-1", "state": "completed" }),
+            &json!({ "id": "#1", "state": "completed" }),
         )
         .with_gate(Arc::clone(&completed_gate)),
         text_reply("all done").with_gate(Arc::clone(&final_gate)),
@@ -3664,7 +3664,7 @@ async fn task_watcher_tracks_live_changes_during_a_gated_turn() {
         tasks
             .wait_for(|snapshot| {
                 snapshot.value.tasks.iter().any(|task| {
-                    task.id.as_str() == "task-1" && task.state == dx_core::task::TaskState::Pending
+                    task.id.as_str() == "#1" && task.state == dx_core::task::TaskState::Pending
                 })
             })
             .await
@@ -3682,8 +3682,7 @@ async fn task_watcher_tracks_live_changes_during_a_gated_turn() {
         tasks
             .wait_for(|snapshot| {
                 snapshot.value.tasks.iter().any(|task| {
-                    task.id.as_str() == "task-1"
-                        && task.state == dx_core::task::TaskState::InProgress
+                    task.id.as_str() == "#1" && task.state == dx_core::task::TaskState::InProgress
                 })
             })
             .await
@@ -3700,8 +3699,7 @@ async fn task_watcher_tracks_live_changes_during_a_gated_turn() {
         tasks
             .wait_for(|snapshot| {
                 snapshot.value.tasks.iter().any(|task| {
-                    task.id.as_str() == "task-1"
-                        && task.state == dx_core::task::TaskState::Completed
+                    task.id.as_str() == "#1" && task.state == dx_core::task::TaskState::Completed
                 })
             })
             .await

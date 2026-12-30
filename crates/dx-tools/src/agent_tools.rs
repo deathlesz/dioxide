@@ -3356,7 +3356,7 @@ mod tests {
         let output = SpawnAgentsTool::new(spawner.clone())
             .execute(
                 &call(json!({
-                    "agents": [{ "prompt": "read the parser", "task": "task-1" }]
+                    "agents": [{ "prompt": "read the parser", "task": "#1" }]
                 })),
                 &context(),
             )

@@ -251,6 +251,7 @@ pub use dx_session::runtime::subscriptions::{
 };
 pub trait AgentViewExt {
     fn address(&self) -> String;
+    fn drawer_label(&self) -> String;
     fn status_label(&self) -> &'static str;
 }
 impl AgentViewExt for AgentView {
@@ -258,6 +259,14 @@ impl AgentViewExt for AgentView {
     /// name, or its id when the spawn gave it none.
     fn address(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.id.clone())
+    }
+
+    fn drawer_label(&self) -> String {
+        match self.name.as_deref() {
+            Some(name) if !name.is_empty() && name != self.id => format!("@{name}"),
+            _ if !self.role.is_empty() => self.role.clone(),
+            _ => "Subagent".to_owned(),
+        }
     }
 
     /// The status a person reads, which distinguishes a queued turn from an idle

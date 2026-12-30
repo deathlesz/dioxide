@@ -1098,11 +1098,11 @@ impl AppState {
                 self.member_model_changed(&agent, &model);
             }
             AgentEvent::AgentNoticeDelivered { agent } => {
-                self.set_status(format!("{agent} reported"));
+                self.set_status(format!("{} reported", self.agent_label(&agent)));
             }
             AgentEvent::ProcessNoticeDelivered { process_id } => {
                 self.commit_process_run(&process_id);
-                self.set_status(format!("{process_id} finished"));
+                self.set_status("process finished".to_owned());
             }
             AgentEvent::TaskChanged {
                 id,
@@ -2463,7 +2463,7 @@ pub(super) fn notice_entry(text: &str) -> Option<Entry> {
 
     Some(match row {
         dx_core::notice::NoticeRow::Process(notice) => {
-            let mut title = format!("Process {} · {}", notice.process_id, notice.state);
+            let mut title = format!("Process · {}", notice.state);
 
             if let Some(code) = notice.exit_code {
                 title.push_str(&format!(" (code {code})"));
@@ -2506,8 +2506,12 @@ pub(super) fn notice_entry(text: &str) -> Option<Entry> {
             }
         }
         dx_core::notice::NoticeRow::Agent(notice) => Entry::Notice {
-            title: format!("Agent {} · {}", notice.agent, notice.status_text()),
-            body: notice.body,
+            title: format!("Agent · {}", notice.status_text()),
+            body: notice
+                .body
+                .strip_prefix(&format!("{} (", notice.agent))
+                .map(|report| format!("Agent ({report}"))
+                .unwrap_or(notice.body),
             status: match notice.status {
                 Some(ChildStatus::Sleeping) => "ok",
                 Some(ChildStatus::Failed | ChildStatus::Removed) => "error",
@@ -3107,7 +3111,7 @@ mod tests {
     fn a_session_scoped_snapshot_from_the_previous_session_is_ignored() {
         let mut state = state();
         let before_switch = TasksSnapshot {
-            tasks: vec![task_row("task-1")],
+            tasks: vec![task_row("#1")],
         };
 
         state.apply_tasks(Versioned::new(0, before_switch));
@@ -3120,12 +3124,12 @@ mod tests {
         // Computed before the switch, delivered after it: this must not replace
         // the rows of the session now on screen with the one it left.
         let stale = TasksSnapshot {
-            tasks: vec![task_row("task-2")],
+            tasks: vec![task_row("#2")],
         };
 
         state.apply_tasks(Versioned::new(0, stale));
 
-        assert_eq!(state.agents.tasks, vec![task_row("task-1")]);
+        assert_eq!(state.agents.tasks, vec![task_row("#1")]);
     }
 
     #[test]
@@ -3580,7 +3584,7 @@ mod tests {
         };
 
         assert_eq!(status, "ok");
-        assert!(title.contains("process-1"), "{title}");
+        assert!(!title.contains("process-1"), "{title}");
         assert!(title.contains("exited"), "{title}");
         assert!(title.contains("code 0"), "{title}");
         assert!(title.contains("431 B"), "{title}");
@@ -3643,10 +3647,10 @@ mod tests {
             };
 
             assert_eq!(status, expected, "{reported}");
-            assert_eq!(title, &format!("Agent a1 · {reported}"));
+            assert_eq!(title, &format!("Agent · {reported}"));
             assert_eq!(
                 body,
-                &format!("a1 (researcher) {reported} after 1 step in 5 ms")
+                &format!("Agent (researcher) {reported} after 1 step in 5 ms")
             );
         }
     }
@@ -4413,7 +4417,7 @@ mod tests {
         };
 
         assert_eq!(status, "ok");
-        assert!(content.contains("started process-1"), "{content}");
+        assert!(!content.contains("process-1"), "{content}");
         assert!(content.contains("early\nlater\n"), "{content}");
     }
 

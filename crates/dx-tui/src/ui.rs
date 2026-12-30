@@ -586,7 +586,7 @@ impl DrawerColumns {
     fn for_width(width: usize) -> Self {
         let width = width.max(1);
         let gap = if width >= 48 { 2 } else { 1 };
-        let status = if width >= 48 { 18 } else { 12 };
+        let status = 11;
         let elapsed = if width >= 44 { 6 } else { 0 };
         let show_meta = width >= 60;
         let mut fixed = Span::raw(Self::MARKER).width() + gap + status;
@@ -600,8 +600,7 @@ impl DrawerColumns {
 
         let room = width.saturating_sub(fixed);
         let name = if show_meta {
-            let target = (width / 3).clamp(14, 26);
-            target.min(room.saturating_sub(8)).max(1)
+            room.saturating_sub((width / 5).clamp(16, 24)).max(1)
         } else {
             room.max(1)
         };
@@ -636,6 +635,11 @@ impl DrawerColumns {
         line.push_str(marker);
         line.push_str(&padded_cell(name, self.name));
         line.push_str(&gap);
+        let status = if status == "sleeping (queued)" {
+            "queued"
+        } else {
+            status
+        };
         line.push_str(&padded_cell(status, self.status));
         if self.elapsed > 0 {
             let time = elapsed
@@ -753,14 +757,14 @@ fn board_panel(state: &mut AppState, width: u16, max_rows: usize) -> MenuPanel {
             let first = (selected + 1).saturating_sub(height);
             for (i, row) in rows.iter().enumerate().skip(first).take(height) {
                 let model = state.model_display_name(&row.model);
-                let label = row.label();
+                let label = &row.label;
                 let with_glyph = format!("{} {}", row.glyph(), label);
                 // Keep the member address readable first: a narrow name column
                 // drops the glyph before it elides the name itself.
                 let name = if Span::raw(&with_glyph).width() <= columns.name {
                     with_glyph
                 } else {
-                    label
+                    label.clone()
                 };
                 body.push(Line::styled(
                     columns.row(i == selected, &name, &row.status, row.elapsed_ms, &model),
@@ -1021,7 +1025,7 @@ fn process_detail_content(
     width: usize,
 ) -> (String, Vec<String>) {
     let header = rows.iter().find(|row| row.id == id).map_or_else(
-        || id.to_owned(),
+        || "process".to_owned(),
         |row| match row.elapsed_ms {
             Some(elapsed) => format!(
                 "{} · {} · {}",
@@ -1047,12 +1051,12 @@ fn process_detail_content(
 fn task_detail_content(state: &AppState, id: &str, width: usize) -> (String, Vec<String>) {
     let Some(task) = state.agents.tasks.iter().find(|task| task.id == id) else {
         return (
-            format!("#{id}"),
+            id.to_owned(),
             vec!["task is no longer available".to_owned()],
         );
     };
     let header = format!(
-        "#{} · {}",
+        "{} · {}",
         task.id,
         crate::activity::task_status_label(task.state)
     );
@@ -1080,7 +1084,7 @@ fn task_detail_content(state: &AppState, id: &str, width: usize) -> (String, Vec
                 .iter()
                 .find(|candidate| candidate.id == *dep)
                 .map_or("missing task", |candidate| candidate.title.as_str());
-            let text = format!("{label} #{dep} · {title}");
+            let text = format!("{label} {dep} · {title}");
             lines.extend(composer_lines(&text, width));
         }
     }
@@ -1162,9 +1166,17 @@ fn activity_panel(state: &AppState, width: u16, max_rows: usize) -> MenuPanel {
         drawer.pending.as_deref()
     };
     let display_name = |id: &str| {
-        rows.iter()
-            .find(|row| row.id == id)
-            .map_or_else(|| id.to_owned(), |row| row.name.clone())
+        rows.iter().find(|row| row.id == id).map_or_else(
+            || {
+                if drawer.view == DownView::Processes {
+                    "process"
+                } else {
+                    id
+                }
+                .to_owned()
+            },
+            |row| row.name.clone(),
+        )
     };
     let notice = if let Some(id) = &drawer.confirm {
         Some(format!("Stop {}?", display_name(id)))
@@ -4226,7 +4238,7 @@ mod tests {
             state
                 .agents
                 .views
-                .push(member(&id, &id, ChildStatus::Working, 12000));
+                .push(member(&format!("a{i}"), &id, ChildStatus::Working, 12000));
         }
         for view in [DownView::Agents, DownView::Processes] {
             let processes = view == DownView::Processes;
@@ -5838,7 +5850,7 @@ mod tests {
             detail.header.mode = mode;
             detail.swarm = swarm.clone();
             detail.agents.tasks = vec![TaskView {
-                id: "t1".to_owned(),
+                id: "#1".to_owned(),
                 title: "Inspect the drawer".to_owned(),
                 state: dx_core::task::TaskState::Pending,
                 blocked: false,
@@ -5849,7 +5861,7 @@ mod tests {
             drawer_rail_color(
                 &mut detail,
                 expected,
-                "#t1",
+                "#1",
                 &format!("{label} task details"),
             );
 

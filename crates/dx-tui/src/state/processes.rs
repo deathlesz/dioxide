@@ -86,10 +86,16 @@ impl AppState {
 
         self.processes.pending_stop = None;
 
+        let name = self
+            .processes
+            .views
+            .iter()
+            .find(|row| row.id == id)
+            .map_or("process", crate::activity::process_name);
         let message = match (stopped, error) {
-            (Some(stopped), _) => format!("{id} stopped ({})", stopped.as_str()),
-            (None, Some(error)) => format!("could not stop {id}: {error}"),
-            (None, None) => format!("could not stop {id}"),
+            (Some(stopped), _) => format!("{name} stopped ({})", stopped.as_str()),
+            (None, Some(error)) => format!("could not stop {name}: {error}"),
+            (None, None) => format!("could not stop {name}"),
         };
 
         self.transcript.push_row(Entry::Info(message), None);

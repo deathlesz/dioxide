@@ -20,7 +20,7 @@ use dx_core::subagent::ChildStatus;
 use dx_core::tool::ToolStatus;
 use dx_session::runtime::requests::MemberHistoryContext;
 
-use crate::bridge::TuiCommand;
+use crate::bridge::{AgentViewExt, TuiCommand};
 use crate::state::{BusyTurn, ViewKey};
 use crate::transcript::TranscriptLayout;
 
@@ -379,7 +379,11 @@ fn normalize_context_limit(limit: Option<u64>) -> Option<u64> {
 
 impl MemberView {
     pub fn destination(&self) -> String {
-        format!("@{} ", self.name)
+        if self.name == self.agent {
+            "Subagent ".to_owned()
+        } else {
+            format!("@{} ", self.name)
+        }
     }
 
     pub fn view<'a>(
@@ -1075,12 +1079,12 @@ impl AppState {
             .find(|view| view.id == agent)
             .cloned()
         else {
-            self.set_status(format!("{agent} is not on the roster"));
+            self.set_status("Agent is not on the roster".to_owned());
 
             return;
         };
         if view.status.is_removed() {
-            self.set_status(format!("{agent} was removed"));
+            self.set_status(format!("{} was removed", view.drawer_label()));
 
             return;
         }
@@ -1098,7 +1102,7 @@ impl AppState {
 
     pub fn open_member(&mut self, agent: &crate::bridge::AgentView) {
         if self.member_stale_removed(agent) {
-            self.set_status(format!("{} was removed", agent.id));
+            self.set_status(format!("{} was removed", agent.drawer_label()));
 
             return;
         }
@@ -1132,7 +1136,7 @@ impl AppState {
             return;
         }
         if self.member_stale_removed(agent) {
-            self.set_status(format!("{} was removed", agent.id));
+            self.set_status(format!("{} was removed", agent.drawer_label()));
 
             return;
         }
@@ -1231,7 +1235,7 @@ impl AppState {
         } else {
             self.jump_to_latest();
         }
-        self.set_status(format!("viewing @{}", agent.id));
+        self.set_status(format!("viewing {}", agent.drawer_label()));
 
         if let Some(commands) = commands {
             let _ = commands.send(TuiCommand::OpenMember {
@@ -2505,8 +2509,8 @@ mod tests {
         );
         assert_eq!(
             state.member.as_ref().expect("a member view").destination(),
-            "@a2 ",
-            "a member without a name is addressed by its id"
+            "Subagent ",
+            "a member without a name keeps its id private"
         );
     }
 
@@ -4054,7 +4058,7 @@ mod tests {
         assert_eq!(
             root_failures,
             vec![(
-                "a2".to_owned(),
+                "worker".to_owned(),
                 "provider request timed out while waiting for the model response".to_owned()
             )],
             "root did not show one short safe reason: {:?}",
@@ -4476,7 +4480,7 @@ mod tests {
                 _ => None,
             })
             .expect("root reason");
-        assert_eq!(root_failure.0, "a3");
+        assert_eq!(root_failure.0, "Subagent");
         assert_eq!(root_failure.1.chars().count(), 160);
         assert!(root_failure.1.ends_with('…'));
         assert!(

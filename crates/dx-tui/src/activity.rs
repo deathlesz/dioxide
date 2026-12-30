@@ -99,8 +99,19 @@ pub(crate) fn mcp_actions(actions: crate::bridge::McpActions) -> RowActions {
     }
 }
 
+pub(crate) fn process_name(process: &crate::bridge::ProcessView) -> &str {
+    process
+        .name
+        .as_deref()
+        .into_iter()
+        .chain([process.command.as_str()])
+        .map(str::trim)
+        .find(|name| !name.is_empty() && *name != process.id)
+        .unwrap_or("process")
+}
+
 fn process_meta(process: &crate::bridge::ProcessView) -> String {
-    let mut parts = vec![process.id.clone()];
+    let mut parts = Vec::new();
 
     if process.total_bytes > 0 {
         parts.push(format!("{} B", process.total_bytes));
@@ -118,7 +129,20 @@ fn process_meta(process: &crate::bridge::ProcessView) -> String {
 }
 
 impl AppState {
-    pub(crate) fn steer_agent(&mut self, address: &str) {
+    pub(crate) fn steer_agent(
+        &mut self,
+        address: &str,
+        commands: &crate::bridge::TuiCommandSender,
+    ) {
+        if self
+            .agents
+            .live()
+            .any(|agent| agent.id == address && agent.name.is_none())
+        {
+            self.show_member(address, commands);
+            return;
+        }
+
         self.input.set_text(format!("@{address} {}", self.input()));
         self.set_status(format!("steering @{address}"));
         self.refresh_completions();
@@ -291,12 +315,7 @@ impl Activity {
                 .iter()
                 .map(|process| {
                     let running = process.state == ProcessState::Running;
-                    let command = process.name.as_deref().unwrap_or(&process.command).trim();
-                    let name = if command.is_empty() {
-                        process.id.clone()
-                    } else {
-                        command.to_owned()
-                    };
+                    let name = process_name(process).to_owned();
 
                     Row {
                         id: &process.id,
@@ -320,14 +339,14 @@ impl Activity {
                 .map(|task| {
                     let title = task.title.trim();
                     let name = if title.is_empty() {
-                        format!("#{}", task.id)
+                        task.id.clone()
                     } else {
-                        title.to_owned()
+                        format!("{} {title}", task.id)
                     };
                     let meta = if task.deps.is_empty() {
-                        format!("#{}", task.id)
+                        String::new()
                     } else {
-                        format!("#{} · after {}", task.id, task.deps.join(", "))
+                        format!("↳ {}", task.deps.join(", "))
                     };
 
                     Row {
@@ -384,11 +403,15 @@ impl Activity {
 
                     Row {
                         id,
-                        name: format!("@{id}"),
+                        name: agent.drawer_label(),
                         status: agent.status_label().to_owned(),
                         running: agent.status.is_working(),
                         elapsed_ms: Some(state.agent_elapsed(agent).as_millis()),
-                        meta: agent.role.clone(),
+                        meta: if agent.name.is_some() {
+                            agent.role.clone()
+                        } else {
+                            String::new()
+                        },
                         actions: RowActions::default(),
                         generation: 0,
                     }
@@ -433,7 +456,8 @@ impl Activity {
             ProcessReply::Stop { id, error, .. } => {
                 if self.pending.as_deref() == Some(&id) {
                     self.pending = None;
-                    self.stop_message = error.map(|error| format!("Could not stop {id}: {error}"));
+                    self.stop_message =
+                        error.map(|error| format!("Could not stop process: {error}"));
                 }
                 return;
             }
@@ -503,7 +527,8 @@ impl Activity {
                                 drawer.pending_generation = 0;
                                 expected_stop = Some(id);
                             } else {
-                                drawer.stop_message = Some(format!("{id} is no longer running"));
+                                drawer.stop_message =
+                                    Some("Process is no longer running".to_owned());
                             }
                         }
                         DownView::Mcp => {
@@ -523,10 +548,11 @@ impl Activity {
                                     drawer.pending_generation = drawer.confirm_generation;
                                 } else {
                                     drawer.stop_message =
-                                        Some(format!("could not request stop for {id}"));
+                                        Some("Could not request process stop".to_owned());
                                 }
                             } else {
-                                drawer.stop_message = Some(format!("{id} is no longer running"));
+                                drawer.stop_message =
+                                    Some("Process is no longer running".to_owned());
                             }
                         }
                         _ => {}
@@ -666,7 +692,7 @@ impl Activity {
         }
 
         if let Some(address) = prefill {
-            state.steer_agent(&address);
+            state.steer_agent(&address, commands);
 
             return;
         }
@@ -762,18 +788,19 @@ mod tests {
 
     #[test]
     fn drawer_stop_confirms_through_reply() {
+        assert!(!screen(&mut fixture(), 80, 24).contains("process-1"));
         for (name, stopped, error, expected) in [
             (
                 "a confirmed stop",
                 Some(ProcessState::Exited),
                 None,
-                "process-1 stopped (exited)",
+                "cargo test stopped (exited)",
             ),
             (
                 "a failed stop",
                 None,
                 Some("no such process"),
-                "could not stop process-1: no such process",
+                "could not stop cargo test: no such process",
             ),
         ] {
             let mut state = fixture();
@@ -1297,18 +1324,18 @@ mod tests {
         let mut state = fixture();
         state.agents.tasks = vec![
             TaskView {
-                id: "t1".to_owned(),
+                id: "#1".to_owned(),
                 title: "Write parser".to_owned(),
                 state: TaskState::Completed,
                 blocked: false,
                 deps: Vec::new(),
             },
             TaskView {
-                id: "t2".to_owned(),
+                id: "#2".to_owned(),
                 title: "Test rendering on narrow terminals".to_owned(),
                 state: TaskState::Pending,
                 blocked: true,
-                deps: vec!["t1".to_owned()],
+                deps: vec!["#1".to_owned()],
             },
         ];
         Activity::open(&mut state, DownView::Tasks);
@@ -1317,7 +1344,9 @@ mod tests {
         assert!(
             list.contains("Tasks") && (list.contains("in progress") || list.contains("pending"))
         );
-        assert!(list.contains("Test rendering"));
+        assert!(list.contains("#2 Test rendering on narrow"), "{list}");
+        assert!(list.contains("↳ #1"), "{list}");
+        assert!(screen(&mut state, 40, 24).contains("#2 Test"));
         assert!(list.contains("Enter details"));
         assert!(!list.contains("s stop") && !list.contains("r resume"));
 
@@ -1329,7 +1358,7 @@ mod tests {
         for expected in [
             "pending",
             "Test rendering on narrow terminals",
-            "Blocked by #t1",
+            "Blocked by #1",
             "Write parser",
             "Esc back",
         ] {

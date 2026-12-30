@@ -57,7 +57,14 @@ impl PostView {
     /// A post is for everyone, so who it went to is not part of its heading: a
     /// reader who has to know the sender only has to look at the first column.
     pub fn sender(&self) -> String {
-        format!("@{}", self.from)
+        if dx_core::subagent::AgentId::from(self.from.as_str())
+            .sequence()
+            .is_some()
+        {
+            "Subagent".to_owned()
+        } else {
+            format!("@{}", self.from)
+        }
     }
 
     /// The post's clock time as `hh:mm:ss`.
@@ -170,7 +177,7 @@ impl SwarmView {
             } else {
                 members
                     .iter()
-                    .map(|(name, state)| format!("@{name} {state}"))
+                    .map(|(name, state)| format!("{name} {state}"))
                     .collect::<Vec<_>>()
                     .join(", ")
             }
@@ -369,6 +376,7 @@ mod tests {
         assert_eq!(swarm.phase, SwarmPhase::Live);
         assert_eq!(swarm.header(), "swarm · live · 1 post · $0.25 of $5.00");
         assert_eq!(swarm.posts[0].sender(), "@coordinator");
+        assert_eq!(post(42, "a7", &[], "hello").sender(), "Subagent");
 
         state.apply_event(dx_core::event::AgentEvent::SwarmDone {
             name: "audit".to_owned(),

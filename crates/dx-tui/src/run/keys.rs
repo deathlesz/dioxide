@@ -1202,8 +1202,8 @@ mod tests {
         sleeping_agent(&mut state);
         swarm(&mut state, dx_core::swarm::SwarmPhase::Live);
         for (command, shown, hidden) in [
-            ("/agents", "worker", "process-1"),
-            ("/process", "process-1", "worker"),
+            ("/agents", "worker", "watch"),
+            ("/process", "watch", "worker"),
         ] {
             run_command(&mut state, &commands, command);
             let screen = draw_screen(&mut state, 80, 24);

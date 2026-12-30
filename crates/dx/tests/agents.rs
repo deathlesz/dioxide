@@ -579,7 +579,7 @@ async fn the_task_graph_is_recorded_and_visible() {
             tool_stream(
                 "call-second",
                 "task_create",
-                &json!({ "title": "test the parser", "deps": ["task-1"] }),
+                &json!({ "title": "test the parser", "deps": ["#1"] }),
             ),
             5,
         )),
@@ -587,7 +587,7 @@ async fn the_task_graph_is_recorded_and_visible() {
             tool_stream(
                 "call-done",
                 "task_update",
-                &json!({ "id": "task-1", "state": "completed" }),
+                &json!({ "id": "#1", "state": "completed" }),
             ),
             5,
         )),
@@ -616,14 +616,14 @@ async fn the_task_graph_is_recorded_and_visible() {
     assert!(
         changes
             .iter()
-            .any(|change| change["event"]["id"] == json!("task-2")
+            .any(|change| change["event"]["id"] == json!("#2")
                 && change["event"]["blocked"] == json!(true)),
         "a dependent task starts blocked: {changes:?}"
     );
     assert!(
         changes
             .iter()
-            .any(|change| change["event"]["id"] == json!("task-1")
+            .any(|change| change["event"]["id"] == json!("#1")
                 && change["event"]["state"] == json!("completed")),
         "{changes:?}"
     );
@@ -640,7 +640,7 @@ async fn a_cancelled_dependency_cycle_is_reported_to_the_model() {
             tool_stream(
                 "call-b",
                 "task_create",
-                &json!({ "title": "b", "deps": ["task-1"] }),
+                &json!({ "title": "b", "deps": ["#1"] }),
             ),
             5,
         )),
@@ -648,7 +648,7 @@ async fn a_cancelled_dependency_cycle_is_reported_to_the_model() {
             tool_stream(
                 "call-cycle",
                 "task_update",
-                &json!({ "id": "task-1", "add_deps": ["task-2"] }),
+                &json!({ "id": "#1", "add_deps": ["#2"] }),
             ),
             5,
         )),
@@ -1430,7 +1430,7 @@ async fn a_finished_child_leaves_its_makers_task_alone() {
     let tasks = listed["event"]["content"].as_str().expect("content");
 
     assert!(
-        tasks.contains("task-1 pending delegate the work"),
+        tasks.contains("#1 pending delegate the work"),
         "the model's task is still pending after the member reported: {tasks}"
     );
     assert!(
@@ -1472,7 +1472,7 @@ async fn tasks_and_dependencies_survive_resume() {
             tool_stream(
                 "call-b",
                 "task_create",
-                &json!({ "title": "parser", "deps": ["task-1"] }),
+                &json!({ "title": "parser", "deps": ["#1"] }),
             ),
             5,
         )),
@@ -1527,9 +1527,9 @@ async fn tasks_and_dependencies_survive_resume() {
         .expect("task_list ran");
     let content = listed["event"]["content"].as_str().expect("content");
 
-    assert!(content.contains("task-1 pending schema"), "{content}");
+    assert!(content.contains("#1 pending schema"), "{content}");
     assert!(
-        content.contains("task-2 pending parser after task-1 [blocked]"),
+        content.contains("#2 pending parser after #1 [blocked]"),
         "dependencies survive too: {content}"
     );
 }

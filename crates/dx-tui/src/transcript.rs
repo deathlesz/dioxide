@@ -1783,12 +1783,7 @@ impl TranscriptLayout {
                     .unwrap_or("running");
                 let running_process = status == "ok" && run.process_id.is_some();
                 let effective_status = if running_process { "running" } else { status };
-                let title = if let Some(id) = run.process_id.as_deref().filter(|_| running_process)
-                {
-                    format!("{} · {id}", run.title)
-                } else {
-                    run.title.clone()
-                };
+                let title = run.title.clone();
                 let truncated =
                     run.truncated || run.result.as_ref().is_some_and(|result| result.truncated);
 
@@ -4409,7 +4404,7 @@ fn build_entry_with_images(
             (member_card_entry(heading, body, width, theme), Vec::new())
         }
         Entry::Agent {
-            id,
+            id: _,
             role,
             status,
             isolation,
@@ -4420,7 +4415,6 @@ fn build_entry_with_images(
         } => (
             agent_entry(
                 AgentCard {
-                    id,
                     role,
                     status: *status,
                     isolation,
@@ -4440,7 +4434,6 @@ fn build_entry_with_images(
 
 /// Everything an agent card draws.
 struct AgentCard<'a> {
-    id: &'a str,
     role: &'a str,
     status: ChildStatus,
     isolation: &'a str,
@@ -4461,12 +4454,7 @@ fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool)
         ChildStatus::Failed => theme.error,
         ChildStatus::Removed => theme.dim,
     };
-    let mut heading = format!(
-        "Agent {} · {} · {}",
-        card.id,
-        card.role,
-        card.status.as_str()
-    );
+    let mut heading = format!("Agent · {} · {}", card.role, card.status.as_str());
     if card.isolation == "worktree" {
         heading.push_str(" · worktree");
     }
@@ -4504,7 +4492,7 @@ fn agent_entry(card: AgentCard<'_>, width: usize, theme: &Theme, expanded: bool)
 /// transcript width) that is its own segment, so the shared segment gap puts
 /// exactly one blank row between it and a preceding tool group.
 fn member_failure_entry(agent: &str, message: &str, width: usize, theme: &Theme) -> EntryLayout {
-    let text = if agent.is_empty() {
+    let text = if agent.is_empty() || dx_core::subagent::AgentId::from(agent).sequence().is_some() {
         format!("failed · {message}")
     } else {
         format!("@{agent} failed · {message}")
@@ -6623,7 +6611,7 @@ mod tests {
         assert!(
             after
                 .iter()
-                .any(|line| line.contains("Agent a2 · worker · sleeping · /agents")),
+                .any(|line| line.contains("Agent · worker · sleeping · /agents")),
             "the card did not take its report: {after:?}"
         );
     }
@@ -7695,7 +7683,8 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         layout.sync_root(&mut state, 60);
 
         let text = plain(&layout).join("\n");
-        let card = text.find("make · process-1").expect("the live card");
+        assert!(!text.contains("process-1"), "{text}");
+        let card = text.find("make").expect("the live card");
         let later = text.find("LATER-TEXT").expect("the committed text");
 
         assert!(card < later, "the card moved to the tail: {text}");
@@ -11147,7 +11136,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         state.toggle_row(key);
         layout.sync_root(&mut state, 80);
         let live = plain(&layout).join("\n");
-        assert!(live.contains("started process-1"), "{live}");
+        assert!(!live.contains("process-1"), "{live}");
         assert!(
             live.lines()
                 .any(|line| { line.trim_end().ends_with("process") && !line.contains("started") }),
@@ -11161,11 +11150,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         });
         layout.sync_root(&mut state, 80);
         let committed = plain(&layout).join("\n");
-        assert_eq!(
-            committed.matches("started process-1").count(),
-            1,
-            "{committed}"
-        );
+        assert_eq!(committed.matches("process-1").count(), 0, "{committed}");
         assert!(
             committed
                 .lines()

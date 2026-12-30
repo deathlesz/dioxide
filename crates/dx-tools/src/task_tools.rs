@@ -351,7 +351,7 @@ impl Tool for TaskCreateTool {
                     "deps": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Task ids that must complete before this one"
+                        "description": "Task ids (e.g. #1) that must complete before this one"
                     }
                 },
                 "required": ["title"],
@@ -441,7 +441,7 @@ impl Tool for TaskUpdateTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Task id, such as task-1" },
+                    "id": { "type": "string", "description": "Task id, such as #1" },
                     "state": {
                         "type": "string",
                         "enum": ["pending", "in_progress", "completed", "cancelled"],
@@ -450,7 +450,7 @@ impl Tool for TaskUpdateTool {
                     "add_deps": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Task ids to add as dependencies"
+                        "description": "Task ids (e.g. #1) to add as dependencies"
                     }
                 },
                 "required": ["id"],
@@ -577,7 +577,7 @@ impl Tool for TaskListTool {
                 "properties": {
                     "id": {
                         "type": "string",
-                        "description": "Show one task in detail instead of the whole graph"
+                        "description": "Show one task by id (e.g. #1) instead of the whole graph"
                     }
                 },
                 "additionalProperties": false
@@ -670,8 +670,33 @@ mod tests {
             .await
             .expect("created");
 
-        assert!(output.content.starts_with("task-1 created"));
-        assert!(output.content.contains("task-1 pending write the parser"));
+        assert!(output.content.starts_with("#1 created"));
+        assert!(output.content.contains("#1 pending write the parser"));
+
+        let legacy = json!({ "id": "task-1" });
+        assert!(
+            TaskListTool::new(Arc::clone(&tasks))
+                .execute(&call("task_list", legacy), &context())
+                .await
+                .is_err()
+        );
+        assert!(
+            TaskUpdateTool::new(Arc::clone(&tasks))
+                .execute(
+                    &call("task_update", json!({"id":"task-1", "state":"completed"})),
+                    &context()
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            tool.execute(
+                &call("task_create", json!({"title":"test", "deps":["task-1"]})),
+                &context()
+            )
+            .await
+            .is_err()
+        );
         assert_eq!(tasks.graph().len(), 1);
     }
 
@@ -693,10 +718,7 @@ mod tests {
 
         let output = TaskCreateTool::new(Arc::clone(&tasks))
             .execute(
-                &call(
-                    "task_create",
-                    json!({ "title": "parser", "deps": ["task-1"] }),
-                ),
+                &call("task_create", json!({ "title": "parser", "deps": ["#1"] })),
                 &context(),
             )
             .await
@@ -705,7 +727,7 @@ mod tests {
         assert!(
             output
                 .content
-                .contains("task-2 pending parser after task-1 [blocked]")
+                .contains("#2 pending parser after #1 [blocked]")
         );
     }
 
@@ -759,10 +781,7 @@ mod tests {
             .expect("first");
         TaskCreateTool::new(tasks)
             .execute(
-                &call(
-                    "task_create",
-                    json!({ "title": "parser", "deps": ["task-1"] }),
-                ),
+                &call("task_create", json!({ "title": "parser", "deps": ["#1"] })),
                 &context(),
             )
             .await
@@ -775,7 +794,7 @@ mod tests {
 
         assert_eq!(created.len(), 2);
         assert_eq!(created[1].0, "parser");
-        assert_eq!(created[1].1, vec![TaskId::new("task-1")]);
+        assert_eq!(created[1].1, vec![TaskId::new("#1")]);
     }
 
     #[tokio::test]
@@ -787,16 +806,13 @@ mod tests {
         ));
         let error = TaskCreateTool::new(tasks)
             .execute(
-                &call(
-                    "task_create",
-                    json!({ "title": "parser", "deps": ["task-9"] }),
-                ),
+                &call("task_create", json!({ "title": "parser", "deps": ["#9"] })),
                 &context(),
             )
             .await
             .expect_err("rejected");
 
-        assert!(error.to_string().contains("unknown task `task-9`"));
+        assert!(error.to_string().contains("unknown task `#9`"));
     }
 
     #[tokio::test]
@@ -816,10 +832,7 @@ mod tests {
             .expect("first");
         TaskCreateTool::new(Arc::clone(&tasks))
             .execute(
-                &call(
-                    "task_create",
-                    json!({ "title": "parser", "deps": ["task-1"] }),
-                ),
+                &call("task_create", json!({ "title": "parser", "deps": ["#1"] })),
                 &context(),
             )
             .await
@@ -827,16 +840,13 @@ mod tests {
 
         let output = TaskUpdateTool::new(Arc::clone(&tasks))
             .execute(
-                &call(
-                    "task_update",
-                    json!({ "id": "task-1", "state": "completed" }),
-                ),
+                &call("task_update", json!({ "id": "#1", "state": "completed" })),
                 &context(),
             )
             .await
             .expect("updated");
 
-        assert!(output.content.contains("task-1 completed schema"));
+        assert!(output.content.contains("#1 completed schema"));
         assert!(!output.content.contains("[blocked]"));
         assert_eq!(tasks.graph().completed(), 1);
     }
@@ -855,20 +865,13 @@ mod tests {
             .expect("created");
         TaskUpdateTool::new(Arc::clone(&tasks))
             .execute(
-                &call(
-                    "task_update",
-                    json!({ "id": "task-1", "state": "in_progress" }),
-                ),
+                &call("task_update", json!({ "id": "#1", "state": "in_progress" })),
                 &context(),
             )
             .await
             .expect("updated");
 
-        let state = tasks
-            .graph()
-            .get(&TaskId::new("task-1"))
-            .expect("task")
-            .state;
+        let state = tasks.graph().get(&TaskId::new("#1")).expect("task").state;
 
         assert_eq!(state.as_str(), "in_progress");
     }
@@ -890,13 +893,13 @@ mod tests {
 
         let output = TaskUpdateTool::new(Arc::clone(&tasks))
             .execute(
-                &call("task_update", json!({ "id": "task-1", "owner": "a1" })),
+                &call("task_update", json!({ "id": "#1", "owner": "a1" })),
                 &context(),
             )
             .await
             .expect("the extra field is ignored, not an error");
 
-        assert_eq!(output.content, "task-1 updated\ntask-1 pending work");
+        assert_eq!(output.content, "#1 updated\n#1 pending work");
     }
 
     #[tokio::test]
@@ -914,7 +917,7 @@ mod tests {
 
         let error = TaskUpdateTool::new(tasks)
             .execute(
-                &call("task_update", json!({ "id": "task-1", "state": "blocked" })),
+                &call("task_update", json!({ "id": "#1", "state": "blocked" })),
                 &context(),
             )
             .await
@@ -957,9 +960,9 @@ mod tests {
                 &call(
                     "task_update",
                     json!({
-                        "id": "task-1",
+                        "id": "#1",
                         "state": "completed",
-                        "add_deps": ["task-9"],
+                        "add_deps": ["#9"],
                     }),
                 ),
                 &context(),
@@ -967,10 +970,10 @@ mod tests {
             .await
             .expect_err("rejected");
 
-        assert!(error.to_string().contains("unknown task `task-9`"));
+        assert!(error.to_string().contains("unknown task `#9`"));
 
         let graph = tasks.graph();
-        let task = graph.get(&TaskId::new("task-1")).expect("task");
+        let task = graph.get(&TaskId::new("#1")).expect("task");
 
         assert_eq!(task.state.as_str(), "pending");
         assert!(task.deps.is_empty());
@@ -1016,35 +1019,24 @@ mod tests {
             .expect("first");
         TaskCreateTool::new(Arc::clone(&tasks))
             .execute(
-                &call(
-                    "task_create",
-                    json!({ "title": "parser", "deps": ["task-1"] }),
-                ),
+                &call("task_create", json!({ "title": "parser", "deps": ["#1"] })),
                 &context(),
             )
             .await
             .expect("second");
 
         let output = TaskListTool::new(tasks)
-            .execute(&call("task_list", json!({ "id": "task-2" })), &context())
+            .execute(&call("task_list", json!({ "id": "#2" })), &context())
             .await
             .expect("listed");
 
-        assert!(
-            output.content.contains("task-2 pending"),
-            "{}",
-            output.content
-        );
+        assert!(output.content.contains("#2 pending"), "{}", output.content);
         assert!(
             output.content.contains("blocked: true"),
             "{}",
             output.content
         );
-        assert!(
-            output.content.contains("deps: task-1"),
-            "{}",
-            output.content
-        );
+        assert!(output.content.contains("deps: #1"), "{}", output.content);
     }
 
     #[test]

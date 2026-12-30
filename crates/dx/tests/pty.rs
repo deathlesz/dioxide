@@ -5368,8 +5368,8 @@ async fn process_reports_list_view_and_kill_a_background_command() {
         session.text()
     );
     assert!(
-        session.wait_for_visible("process-1", Duration::from_secs(20)),
-        "the process drawer did not list process-1: {:?}",
+        !session.text().contains("process-1"),
+        "the process drawer exposed its internal id: {:?}",
         session.text()
     );
     assert!(
@@ -5414,7 +5414,7 @@ async fn process_reports_list_view_and_kill_a_background_command() {
     session.send(b"\r");
 
     assert!(
-        session.wait_for("Process-1 stopped", Duration::from_secs(20)),
+        session.wait_for("30 stopped", Duration::from_secs(20)),
         "the stop was never reported: {:?}",
         session.screen
     );
@@ -5425,7 +5425,7 @@ async fn process_reports_list_view_and_kill_a_background_command() {
 
         if let Some(word) = ["exited", "signalled", "failed"].into_iter().find(|word| {
             text.lines()
-                .any(|line| line.contains("process-1") && line.contains(word))
+                .any(|line| line.contains("sleep 30") && line.contains(word))
         }) {
             break word;
         }
@@ -6118,7 +6118,7 @@ async fn a_stopped_process_produces_no_notice() {
         session.text()
     );
     assert!(
-        session.wait_for_visible("process-1", Duration::from_secs(20)),
+        session.wait_for_visible("sleep 30", Duration::from_secs(20)),
         "the process row was missing: {:?}",
         session.text()
     );
@@ -6136,7 +6136,7 @@ async fn a_stopped_process_produces_no_notice() {
     session.send(b"\r");
 
     assert!(
-        session.wait_for("Process-1 stopped", Duration::from_secs(20)),
+        session.wait_for("30 stopped", Duration::from_secs(20)),
         "{:?}",
         session.screen
     );
@@ -6149,7 +6149,7 @@ async fn a_stopped_process_produces_no_notice() {
 
         if let Some(word) = ["exited", "signalled", "failed"].into_iter().find(|word| {
             text.lines()
-                .any(|line| line.contains("process-1") && line.contains(word))
+                .any(|line| line.contains("sleep 30") && line.contains(word))
         }) {
             break word;
         }
@@ -6681,19 +6681,7 @@ async fn a_finished_background_process_leaves_the_notice() {
         "the finished background card lost its output: {:?}",
         session.screen
     );
-    assert!(
-        session.wait_for_visible("process-1", Duration::from_secs(20)),
-        "the finished background card lost its process identity: {:?}",
-        session.screen
-    );
-    assert!(
-        session.wait_for_visible(
-            "started process-1 in the background",
-            Duration::from_secs(20)
-        ),
-        "the finished background card lost its result: {:?}",
-        session.screen
-    );
+    assert!(!session.text().contains("process-1"), "{}", session.text());
     assert!(
         !session.text().contains("1 process running") && !session.text().contains("Running printf"),
         "a finished process still occupied live state: {:?}",
@@ -7449,7 +7437,7 @@ async fn cancel_stops_children_a_parent_is_waiting_on() {
     // The agent card is what persists; the tool result scrolls away once more
     // output arrives, so the card is the stable signal that the child started.
     assert!(
-        session.wait_for("Agent a1", Duration::from_secs(20)),
+        session.wait_for("Agent ·", Duration::from_secs(20)),
         "the child never started: {:?}",
         session.screen
     );
@@ -7548,7 +7536,7 @@ async fn sigterm_restores_the_terminal_pauses_members_and_releases_the_session()
     );
     session.send(b"delegate and wait\r");
     assert!(
-        session.wait_for("Agent a1", Duration::from_secs(20)),
+        session.wait_for("Agent ·", Duration::from_secs(20)),
         "the child never started: {:?}",
         session.screen
     );
@@ -7648,7 +7636,7 @@ async fn esc_leaves_the_children_a_parent_was_waiting_on_working() {
     session.send(b"delegate and wait\r");
 
     assert!(
-        session.wait_for("Agent a1", Duration::from_secs(20)),
+        session.wait_for("Agent ·", Duration::from_secs(20)),
         "the child never started: {:?}",
         session.screen
     );

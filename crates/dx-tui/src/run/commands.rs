@@ -571,7 +571,7 @@ fn report_swarm(state: &mut AppState) {
         .views
         .iter()
         .filter(|agent| agent.swarm.as_deref() == Some(swarm.name.as_str()))
-        .map(|agent| (agent.address(), agent.status_label().to_owned()))
+        .map(|agent| (agent.drawer_label(), agent.status_label().to_owned()))
         .collect::<Vec<_>>();
     let report = swarm.status_report(&members);
     let status = format!("swarm · {}", swarm.phase_label());
@@ -1547,13 +1547,13 @@ mod tests {
                 "a confirmed stop",
                 Some(ProcessState::Exited),
                 None,
-                "process-1 stopped (exited)",
+                "process stopped (exited)",
             ),
             (
                 "a failed stop",
                 None,
                 Some("no such process"),
-                "could not stop process-1: no such process",
+                "could not stop process: no such process",
             ),
         ];
 
@@ -1640,14 +1640,14 @@ mod tests {
 
         state.agents.tasks = vec![
             TaskView {
-                id: "t4".to_owned(),
+                id: "#4".to_owned(),
                 title: "Run tests".to_owned(),
                 state: TaskState::Pending,
                 blocked: true,
-                deps: vec!["t2".to_owned(), "t3".to_owned()],
+                deps: vec!["#2".to_owned(), "#3".to_owned()],
             },
             TaskView {
-                id: "t1".to_owned(),
+                id: "#1".to_owned(),
                 title: "Write parser".to_owned(),
                 state: TaskState::InProgress,
                 blocked: false,

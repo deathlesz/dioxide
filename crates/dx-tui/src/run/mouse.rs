@@ -2725,7 +2725,7 @@ mod tests {
             launch: false,
         });
         state.apply_event(AgentEvent::TaskChanged {
-            id: "1".to_owned(),
+            id: "#1".to_owned(),
             title: "Check footer".to_owned(),
             state: TaskState::InProgress,
             blocked: false,
@@ -2780,7 +2780,10 @@ mod tests {
                 && mixed.contains("e\u{301}"),
             "{mixed}"
         );
-        assert!(mixed.contains("@a1 failed"), "{mixed}");
+        assert!(
+            mixed.contains("@worker failed") && !mixed.contains("Agent a1"),
+            "{mixed}"
+        );
         assert!(!mixed.contains("DIAGNOSTI"), "{mixed}");
 
         // Clipboard drag over the user row.
@@ -2934,7 +2937,10 @@ mod tests {
         });
         let member = assert_frame(&mut screen, &mut state, 120, 40, "failed member");
         assert!(member.contains("DIAGNOSTI"), "{member}");
-        assert!(member.contains("@a1 failed"), "{member}");
+        assert!(
+            member.contains("failed") && !member.contains("@a1"),
+            "{member}"
+        );
         assert!(!member.contains("Streaming answer preface"), "{member}");
         assert_eq!(state.input(), draft);
 
@@ -2962,7 +2968,7 @@ mod tests {
         assert!(!state.help);
 
         for (command, view, title, needle) in [
-            ("/agents", DownView::Agents, "Subagents", "@a1"),
+            ("/agents", DownView::Agents, "Subagents", "worker"),
             ("/process", DownView::Processes, "Processes", "sleep 30"),
             ("/tasks", DownView::Tasks, "Tasks", "Check footer"),
             ("/mcp", DownView::Mcp, "MCP servers", "docs"),

@@ -39,6 +39,7 @@ pub enum Group {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RosterRow {
     pub key: String,
+    pub label: String,
     /// The registry id behind an agent row, which is how the driver finds the
     /// member whose journal the member view shows.
     pub agent: Option<String>,
@@ -61,10 +62,6 @@ impl RosterRow {
             Group::Removed => "✕",
             Group::Subagent => "◇",
         }
-    }
-
-    pub fn label(&self) -> String {
-        format!("@{}", self.key)
     }
 }
 
@@ -165,6 +162,7 @@ impl Board {
         let swarm = state.swarm.as_ref();
         let mut rows = vec![RosterRow {
             key: "coordinator".to_owned(),
+            label: "@coordinator".to_owned(),
             agent: None,
             group: Group::Coordinator,
             status: if state.busy { "working" } else { "idle" }.to_owned(),
@@ -186,7 +184,8 @@ impl Board {
                             .is_some_and(|group| swarm.mentions(group))
                 });
             rows.push(RosterRow {
-                key: key.clone(),
+                key,
+                label: agent.drawer_label(),
                 agent: Some(agent.id.clone()),
                 group: if member {
                     group_of(agent.status)
@@ -426,7 +425,7 @@ impl Board {
                     && row.agent.is_some()
                 {
                     self.close();
-                    state.steer_agent(&row.key);
+                    state.steer_agent(&row.key, commands);
                 }
             }
 
@@ -723,6 +722,10 @@ mod tests {
         post(&mut state, 6, "coordinator", &["a5"], "check the docs");
 
         let rows = Board::roster(&state);
+        assert!(
+            rows.iter()
+                .any(|row| row.key == "a4" && row.label == "worker")
+        );
         let order: Vec<_> = rows
             .iter()
             .map(|row| (row.group, row.key.as_str()))

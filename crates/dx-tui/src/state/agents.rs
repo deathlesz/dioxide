@@ -245,8 +245,8 @@ impl AppState {
             .views
             .iter()
             .find(|view| view.id == agent)
-            .map(|view| view.name.clone().unwrap_or_else(|| view.id.clone()))
-            .unwrap_or_else(|| agent.to_owned())
+            .map(|view| view.name.clone().unwrap_or_else(|| view.role.clone()))
+            .unwrap_or_else(|| "Subagent".to_owned())
     }
 
     /// The live elapsed time of the roster row for `agent`, if it has one.
@@ -280,7 +280,7 @@ impl AppState {
         isolation: String,
         worktree: Option<String>,
     ) {
-        self.set_status(format!("{agent} started ({role})"));
+        self.set_status(format!("{role} started"));
         self.agents.measured.insert(agent.clone(), Instant::now());
         self.agents.steps.remove(&agent);
         self.agents.views.push(crate::bridge::AgentView {
@@ -408,7 +408,7 @@ impl AppState {
                 let label = friendly_tool_name(&tool).into_owned();
 
                 self.agents.current.insert(agent.clone(), label.clone());
-                self.set_status(format!("{agent} running {label}"));
+                self.set_status(format!("{} running {label}", self.agent_label(&agent)));
             }
             // One model request is one step, the same count the registry
             // publishes, so the column moves while the member works.
@@ -461,7 +461,7 @@ impl AppState {
         self.agents.live_reasoning.remove(&agent);
         self.forget_agent_view(&agent);
 
-        self.set_status(format!("{agent} removed"));
+        self.set_status(format!("{} removed", self.agent_label(&agent)));
     }
 
     /// One task graph row changed: upsert by id.

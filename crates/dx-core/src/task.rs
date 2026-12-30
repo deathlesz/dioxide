@@ -28,9 +28,14 @@ impl TaskId {
         &self.0
     }
 
-    /// The number in a generated `task-N` id, or `None` for any other id.
+    /// The number in a generated `#N` id, or `None` for any other id.
     fn sequence(&self) -> Option<u64> {
-        self.0.strip_prefix("task-")?.parse().ok()
+        let digits = self.0.strip_prefix('#')?;
+        if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+
+        digits.parse().ok()
     }
 }
 
@@ -149,7 +154,7 @@ impl TaskGraph {
 
         self.next += 1;
 
-        let id = TaskId::new(format!("task-{}", self.next));
+        let id = TaskId::new(format!("#{}", self.next));
 
         self.tasks.push(Task {
             id: id.clone(),
@@ -279,40 +284,22 @@ impl TaskGraph {
 
     /// Rebuild the graph from journal records in append order.
     ///
-    /// A creation record carries the id `create` assigned, so a missing or
-    /// misrouted record cannot shift the ids of the tasks after it. Records
-    /// written before ids were journaled fall back to the next positional id,
-    /// which is exactly what `create` assigned when the journal recorded every
-    /// creation in order. A record repeating an id that already exists is
-    /// dropped rather than creating a second task with the same id.
-    ///
-    /// A dependency naming a task that never existed is kept: it counts as
-    /// incomplete, so a dangling reference cannot make a task look ready.
-    ///
-    /// A record written by an older build restores as an ordinary task. That
-    /// build created a task per spawn and recorded an owner; neither is a
-    /// property of a task any more, so the task comes back as the plain todo it
-    /// looks like and the owner is dropped.
+    /// Skip missing, duplicate or noncanonical IDs and malformed dependencies.
+    /// Keep dangling canonical dependencies: a missing task is not complete.
     pub fn restore(records: impl IntoIterator<Item = TaskRecord>) -> Self {
         let mut graph = Self::new();
 
         for record in records {
             match record {
                 TaskRecord::Created { id, title, deps } => {
-                    let id = match id {
-                        Some(id) => id,
-                        None => TaskId::new(format!("task-{}", graph.next + 1)),
-                    };
-
-                    if graph.get(&id).is_some() {
+                    let Some(id) = id else { continue };
+                    if graph.get(&id).is_some() || deps.iter().any(|dep| dep.sequence().is_none()) {
                         continue;
                     }
-
-                    // Later positional and live ids continue after the highest
-                    // generated id seen, so they never collide with a restored one.
-                    if let Some(number) = id.sequence() {
-                        graph.next = graph.next.max(number);
-                    }
+                    let Some(number) = id.sequence() else {
+                        continue;
+                    };
+                    graph.next = graph.next.max(number);
 
                     graph.tasks.push(Task {
                         id,
@@ -371,8 +358,7 @@ fn dedup(deps: Vec<TaskId>) -> Vec<TaskId> {
 #[serde(rename_all = "snake_case", tag = "action")]
 pub enum TaskRecord {
     Created {
-        /// The id `create` assigned. Absent in records written before ids were
-        /// journaled, which restore by position instead.
+        /// Missing IDs are decoded so replay can skip the invalid record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<TaskId>,
         title: String,
@@ -404,7 +390,7 @@ mod tests {
         let mut graph = TaskGraph::new();
         let task = graph.create("write the parser", []).expect("created");
 
-        assert_eq!(task.as_str(), "task-1");
+        assert_eq!(task.as_str(), "#1");
         assert_eq!(graph.get(&task).expect("task").state, TaskState::Pending);
         assert!(!graph.blocked(&task));
     }
@@ -459,11 +445,9 @@ mod tests {
     #[test]
     fn an_unknown_dependency_is_rejected_on_creation() {
         let mut graph = TaskGraph::new();
-        let error = graph
-            .create("parser", [id("task-99")])
-            .expect_err("rejected");
+        let error = graph.create("parser", [id("#99")]).expect_err("rejected");
 
-        assert_eq!(error, TaskError::Unknown("task-99".to_owned()));
+        assert_eq!(error, TaskError::Unknown("#99".to_owned()));
         assert!(graph.is_empty(), "a rejected task is not added");
     }
 
@@ -481,8 +465,8 @@ mod tests {
         assert_eq!(
             error,
             TaskError::Cycle {
-                task: "task-1".to_owned(),
-                dep: "task-2".to_owned(),
+                task: "#1".to_owned(),
+                dep: "#2".to_owned(),
             }
         );
         assert!(graph.get(&first).expect("task").deps.is_empty());
@@ -548,7 +532,7 @@ mod tests {
         let first = graph.create("a", []).expect("created");
         let second = graph.create("b", [first]).expect("created");
 
-        graph.tasks.retain(|task| task.id != id("task-1"));
+        graph.tasks.retain(|task| task.id != id("#1"));
 
         assert!(graph.blocked(&second), "a missing dependency is not done");
     }
@@ -570,8 +554,21 @@ mod tests {
         assert_eq!(rows[0].title, "schema");
         assert!(rows[1].blocked);
         assert_eq!(rows[1].state, TaskState::InProgress);
-        assert_eq!(rows[1].deps, vec![id("task-1")]);
+        assert_eq!(rows[1].deps, vec![id("#1")]);
         assert_eq!(graph.completed(), 0);
+    }
+
+    #[test]
+    fn restore_only_accepts_canonical_task_ids() {
+        let mut graph =
+            TaskGraph::restore(["task-1", "1", "#01", "#7"].map(|raw| TaskRecord::Created {
+                id: Some(id(raw)),
+                title: "work".to_owned(),
+                deps: vec![],
+            }));
+
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph.create("next", []).unwrap(), id("#8"));
     }
 
     #[test]
@@ -593,7 +590,7 @@ mod tests {
             TaskRecord::Created {
                 id: Some(second.clone()),
                 title: "parser".to_owned(),
-                deps: vec![id("task-1")],
+                deps: vec![id("#1")],
             },
             TaskRecord::Updated {
                 id: first.clone(),
@@ -617,39 +614,36 @@ mod tests {
     #[test]
     fn restoring_keeps_a_dependency_on_a_missing_task() {
         let restored = TaskGraph::restore(vec![TaskRecord::Created {
-            id: None,
+            id: Some(id("#1")),
             title: "parser".to_owned(),
-            deps: vec![id("task-42")],
+            deps: vec![id("#42")],
         }]);
 
         assert_eq!(restored.len(), 1);
         assert!(
-            restored.blocked(&id("task-1")),
+            restored.blocked(&id("#1")),
             "a missing dependency is incomplete"
         );
-        assert_eq!(
-            restored.get(&id("task-1")).expect("task").deps,
-            vec![id("task-42")]
-        );
+        assert_eq!(restored.get(&id("#1")).expect("task").deps, vec![id("#42")]);
     }
 
     #[test]
     fn a_missing_creation_record_does_not_shift_later_ids() {
-        // task-2's creation never reached this journal; task-3 must still be
-        // task-3, and the update naming it must land on it.
+        // #2's creation never reached this journal; #3 must still be
+        // #3, and the update naming it must land on it.
         let mut restored = TaskGraph::restore(vec![
             TaskRecord::Created {
-                id: Some(id("task-1")),
+                id: Some(id("#1")),
                 title: "schema".to_owned(),
                 deps: Vec::new(),
             },
             TaskRecord::Created {
-                id: Some(id("task-3")),
+                id: Some(id("#3")),
                 title: "docs".to_owned(),
-                deps: vec![id("task-2")],
+                deps: vec![id("#2")],
             },
             TaskRecord::Updated {
-                id: id("task-3"),
+                id: id("#3"),
                 state: TaskState::InProgress,
             },
         ]);
@@ -657,7 +651,7 @@ mod tests {
 
         assert_eq!(
             rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
-            vec!["task-1", "task-3"]
+            vec!["#1", "#3"]
         );
         assert_eq!(rows[1].title, "docs");
         assert_eq!(rows[1].state, TaskState::InProgress);
@@ -665,62 +659,30 @@ mod tests {
 
         let next = restored.create("tests", []).expect("created");
 
-        assert_eq!(
-            next.as_str(),
-            "task-4",
-            "a new id never reuses a restored one"
-        );
+        assert_eq!(next.as_str(), "#4", "a new id never reuses a restored one");
     }
 
     #[test]
-    fn records_without_ids_restore_by_position_alongside_new_ones() {
-        // Journals written before ids were recorded hold only titles. They
-        // must restore exactly as before, and a later record with an id must
-        // continue from them.
-        let old: Vec<TaskRecord> = [
-            r#"{"action":"created","title":"schema"}"#,
-            r#"{"action":"created","title":"parser","deps":["task-1"]}"#,
-            r#"{"action":"updated","id":"task-2","state":"completed"}"#,
-        ]
-        .iter()
-        .map(|line| serde_json::from_str(line).expect("old record parses"))
-        .collect();
-
-        let mut records = old;
-
-        records.push(TaskRecord::Created {
-            id: Some(id("task-3")),
-            title: "docs".to_owned(),
-            deps: Vec::new(),
-        });
-        records.push(TaskRecord::Created {
-            id: None,
-            title: "bench".to_owned(),
-            deps: Vec::new(),
-        });
-
-        let restored = TaskGraph::restore(records);
-        let rows = restored.rows();
-
-        assert_eq!(
-            rows.iter()
-                .map(|row| (row.id.as_str(), row.title.as_str()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("task-1", "schema"),
-                ("task-2", "parser"),
-                ("task-3", "docs"),
-                ("task-4", "bench"),
-            ]
-        );
-        assert_eq!(rows[1].state, TaskState::Completed);
-        assert_eq!(rows[1].deps, vec![id("task-1")]);
+    fn restore_skips_missing_ids_and_legacy_dependencies() {
+        let restored = TaskGraph::restore([
+            TaskRecord::Created {
+                id: None,
+                title: "missing".into(),
+                deps: vec![],
+            },
+            TaskRecord::Created {
+                id: Some(id("#2")),
+                title: "legacy".into(),
+                deps: vec![id("task-1")],
+            },
+        ]);
+        assert!(restored.rows().is_empty());
     }
 
     #[test]
     fn a_created_record_round_trips_its_id_and_a_duplicate_is_dropped() {
         let record = TaskRecord::Created {
-            id: Some(id("task-7")),
+            id: Some(id("#7")),
             title: "schema".to_owned(),
             deps: Vec::new(),
         };
@@ -730,14 +692,14 @@ mod tests {
         assert_eq!(parsed, record);
 
         let duplicate = TaskRecord::Created {
-            id: Some(id("task-7")),
+            id: Some(id("#7")),
             title: "other".to_owned(),
             deps: Vec::new(),
         };
         let restored = TaskGraph::restore(vec![parsed, duplicate]);
 
         assert_eq!(restored.len(), 1);
-        assert_eq!(restored.get(&id("task-7")).expect("task").title, "schema");
+        assert_eq!(restored.get(&id("#7")).expect("task").title, "schema");
     }
 
     /// A journal written before tasks and agents were separated records one
@@ -746,9 +708,9 @@ mod tests {
     #[test]
     fn an_old_record_with_an_owner_restores_as_a_plain_task() {
         let old: Vec<TaskRecord> = [
-            r#"{"action":"created","id":"task-1","title":"You are `core-model`","deps":[]}"#,
-            r#"{"action":"created","id":"task-2","title":"write the parser","deps":["task-1"]}"#,
-            r#"{"action":"updated","id":"task-2","state":"completed","owner":"a1"}"#,
+            r##"{"action":"created","id":"#1","title":"You are `core-model`","deps":[]}"##,
+            r##"{"action":"created","id":"#2","title":"write the parser","deps":["#1"]}"##,
+            r##"{"action":"updated","id":"#2","state":"completed","owner":"a1"}"##,
         ]
         .iter()
         .map(|line| serde_json::from_str(line).expect("old record parses"))
@@ -760,10 +722,10 @@ mod tests {
         assert_eq!(restored.len(), 2);
         assert_eq!(rows[1].title, "write the parser");
         assert_eq!(rows[1].state, TaskState::Completed);
-        assert_eq!(rows[1].deps, vec![id("task-1")]);
+        assert_eq!(rows[1].deps, vec![id("#1")]);
         assert_eq!(
             restored.create("tests", []).expect("created").as_str(),
-            "task-3",
+            "#3",
             "a task created after the restore never reuses an old id"
         );
     }

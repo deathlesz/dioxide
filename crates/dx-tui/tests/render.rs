@@ -2589,7 +2589,10 @@ fn a_working_child_agent_draws_one_card_with_its_role_and_isolation() {
 
     let screen = draw(&mut app, 100, 24);
 
-    assert!(screen.contains("Agent a1 · researcher"), "{screen}");
+    assert!(
+        screen.contains("Agent · researcher") && !screen.contains("Agent a1"),
+        "{screen}"
+    );
     assert!(screen.contains("working"), "{screen}");
     assert!(screen.contains("worktree"), "{screen}");
     assert!(
@@ -2650,13 +2653,13 @@ fn the_notice_counts_running_agents() {
         worktree: None,
     });
     app.apply_event(AgentEvent::TaskChanged {
-        id: "task-1".to_owned(),
+        id: "#1".to_owned(),
         title: "schema".to_owned(),
         state: TaskState::Completed,
         blocked: false,
     });
     app.apply_event(AgentEvent::TaskChanged {
-        id: "task-2".to_owned(),
+        id: "#2".to_owned(),
         title: "parser".to_owned(),
         state: TaskState::InProgress,
         blocked: false,
@@ -2745,7 +2748,7 @@ fn narrow_layout_keeps_task_titles_out_of_the_composer() {
     let mut app = state();
 
     app.apply_event(AgentEvent::TaskChanged {
-        id: "task-1".to_owned(),
+        id: "#1".to_owned(),
         title: "the only task".to_owned(),
         state: TaskState::Completed,
         blocked: false,
@@ -3254,7 +3257,7 @@ fn a_resumed_notice_draws_a_card_not_an_envelope() {
 
     let screen = draw(&mut app, 120, 30);
 
-    assert!(screen.contains("process-1"), "{screen}");
+    assert!(!screen.contains("process-1"), "{screen}");
     assert!(screen.contains("cargo fmt --all"), "{screen}");
     assert!(!screen.contains("<process_notice"), "{screen}");
     assert!(!screen.contains("</process_notice>"), "{screen}");
@@ -3315,7 +3318,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
         .expect("the first card");
     let notice = rows
         .iter()
-        .position(|row| row.contains("process-1"))
+        .position(|row| row.contains("cargo fmt --all"))
         .expect("the notice card");
     let second = rows
         .iter()
@@ -3768,7 +3771,10 @@ fn the_transcript_needs_no_blank_row_for_a_swarm_or_banner() {
     let screen = draw(&mut app, 80, 24);
 
     assert!(!screen.contains("viewing @"), "{screen}");
-    assert!(screen.contains("@a1 "), "{screen}");
+    assert!(
+        screen.contains("Subagent ") && !screen.contains("@a1 "),
+        "{screen}"
+    );
     assert!(!screen.contains("swarm · "), "{screen}");
     assert!(!screen.contains("@a1 · "), "{screen}");
 }
@@ -4168,7 +4174,10 @@ fn a_member_view_replaces_the_transcript_without_a_banner() {
     let screen = draw(&mut app, 110, 24);
 
     assert!(!screen.contains("viewing @"), "{screen}");
-    assert!(screen.contains("@a1 "), "{screen}");
+    assert!(
+        screen.contains("Subagent ") && !screen.contains("@a1 "),
+        "{screen}"
+    );
     assert!(screen.contains("esc back"), "{screen}");
     assert!(screen.contains("the member's own answer"), "{screen}");
     assert!(
@@ -6085,18 +6094,18 @@ fn sidebar_removed_from_layout_commands_and_suggestions() {
 
     let tasks = vec![
         TaskView {
-            id: "t1".to_owned(),
+            id: "#1".to_owned(),
             title: "SIDEBAR-SENTINEL-TASK".to_owned(),
             state: TaskState::InProgress,
             blocked: false,
             deps: Vec::new(),
         },
         TaskView {
-            id: "t2".to_owned(),
+            id: "#2".to_owned(),
             title: "SIDEBAR-DONE-TASK".to_owned(),
             state: TaskState::Completed,
             blocked: false,
-            deps: vec!["t1".to_owned()],
+            deps: vec!["#1".to_owned()],
         },
     ];
 
@@ -6112,7 +6121,7 @@ fn sidebar_removed_from_layout_commands_and_suggestions() {
             },
         ));
         app.apply_event(AgentEvent::TaskChanged {
-            id: "t3".to_owned(),
+            id: "#3".to_owned(),
             title: "SIDEBAR-LIVE-TASK".to_owned(),
             state: TaskState::Pending,
             blocked: true,
@@ -6142,9 +6151,9 @@ fn sidebar_removed_from_layout_commands_and_suggestions() {
                 .iter()
                 .map(|task| task.id.as_str())
                 .collect::<Vec<_>>(),
-            ["t1", "t2", "t3"]
+            ["#1", "#2", "#3"]
         );
-        assert_eq!(app.agents.tasks[1].deps, ["t1"]);
+        assert_eq!(app.agents.tasks[1].deps, ["#1"]);
 
         app.set_input("/side".to_owned());
         app.refresh_completions();
@@ -6246,28 +6255,28 @@ fn drawer_fixture() -> AppState {
         TasksSnapshot {
             tasks: vec![
                 TaskView {
-                    id: "t1".to_owned(),
+                    id: "#1".to_owned(),
                     title: "Short task".to_owned(),
                     state: TaskState::InProgress,
                     blocked: false,
                     deps: Vec::new(),
                 },
                 TaskView {
-                    id: "t2".to_owned(),
+                    id: "#2".to_owned(),
                     title: "很長的任務標題測試".to_owned(),
                     state: TaskState::Pending,
                     blocked: true,
-                    deps: vec!["t1".to_owned()],
+                    deps: vec!["#1".to_owned()],
                 },
                 TaskView {
-                    id: "t3".to_owned(),
+                    id: "#3".to_owned(),
                     title: "a very long task title that must elide at narrow widths".to_owned(),
                     state: TaskState::Completed,
                     blocked: false,
                     deps: Vec::new(),
                 },
                 TaskView {
-                    id: "t4".to_owned(),
+                    id: "#4".to_owned(),
                     title: "Cancelled task".to_owned(),
                     state: TaskState::Cancelled,
                     blocked: false,
@@ -6408,7 +6417,7 @@ fn drawer_tables_share_columns_and_show_hints() {
         (
             Some(DownView::Tasks),
             &["in progress", "pending", "completed", "cancelled"][..],
-            &["after t1"][..],
+            &["↳ #1"][..],
             &["Enter details", "Esc"][..],
         ),
         (
@@ -6549,28 +6558,28 @@ fn render_tasks_and_mcp_drawer_rows() {
         TasksSnapshot {
             tasks: vec![
                 TaskView {
-                    id: "t1".to_owned(),
+                    id: "#1".to_owned(),
                     title: "Write parser".to_owned(),
                     state: TaskState::InProgress,
                     blocked: false,
                     deps: Vec::new(),
                 },
                 TaskView {
-                    id: "t2".to_owned(),
+                    id: "#2".to_owned(),
                     title: "Test rendering".to_owned(),
                     state: TaskState::Pending,
                     blocked: true,
-                    deps: vec!["t1".to_owned()],
+                    deps: vec!["#1".to_owned()],
                 },
                 TaskView {
-                    id: "t3".to_owned(),
+                    id: "#3".to_owned(),
                     title: "Ship it".to_owned(),
                     state: TaskState::Completed,
                     blocked: false,
                     deps: Vec::new(),
                 },
                 TaskView {
-                    id: "t4".to_owned(),
+                    id: "#4".to_owned(),
                     title: "Drop old path".to_owned(),
                     state: TaskState::Cancelled,
                     blocked: false,
@@ -6591,8 +6600,8 @@ fn render_tasks_and_mcp_drawer_rows() {
         "completed",
         "Drop old path",
         "cancelled",
-        "#t1",
-        "after t1",
+        "#1",
+        "↳ #1",
         "Enter details",
     ] {
         assert!(screen.contains(expected), "missing {expected}: {screen}");

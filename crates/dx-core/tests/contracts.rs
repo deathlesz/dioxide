@@ -382,39 +382,39 @@ fn typed_status_fields_keep_the_published_jsonl_schema() {
         ),
         (
             AgentEvent::TaskChanged {
-                id: "task-1".to_owned(),
+                id: "#1".to_owned(),
                 title: "work".to_owned(),
                 state: TaskState::Pending,
                 blocked: false,
             },
-            r#"{"type":"task_changed","id":"task-1","title":"work","state":"pending","blocked":false}"#,
+            r##"{"type":"task_changed","id":"#1","title":"work","state":"pending","blocked":false}"##,
         ),
         (
             AgentEvent::TaskChanged {
-                id: "task-1".to_owned(),
+                id: "#1".to_owned(),
                 title: "work".to_owned(),
                 state: TaskState::InProgress,
                 blocked: false,
             },
-            r#"{"type":"task_changed","id":"task-1","title":"work","state":"in_progress","blocked":false}"#,
+            r##"{"type":"task_changed","id":"#1","title":"work","state":"in_progress","blocked":false}"##,
         ),
         (
             AgentEvent::TaskChanged {
-                id: "task-1".to_owned(),
+                id: "#1".to_owned(),
                 title: "work".to_owned(),
                 state: TaskState::Completed,
                 blocked: false,
             },
-            r#"{"type":"task_changed","id":"task-1","title":"work","state":"completed","blocked":false}"#,
+            r##"{"type":"task_changed","id":"#1","title":"work","state":"completed","blocked":false}"##,
         ),
         (
             AgentEvent::TaskChanged {
-                id: "task-1".to_owned(),
+                id: "#1".to_owned(),
                 title: "work".to_owned(),
                 state: TaskState::Cancelled,
                 blocked: false,
             },
-            r#"{"type":"task_changed","id":"task-1","title":"work","state":"cancelled","blocked":false}"#,
+            r##"{"type":"task_changed","id":"#1","title":"work","state":"cancelled","blocked":false}"##,
         ),
         (
             AgentEvent::ProcessStatus {
