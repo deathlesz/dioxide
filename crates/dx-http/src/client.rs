@@ -1,6 +1,7 @@
 //! HTTP clients, their per-route policy, and capped response bodies.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use dx_core::error::ProviderError;
@@ -129,9 +130,13 @@ pub fn tls_client_builder() -> reqwest::ClientBuilder {
 
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-    let tls = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the bundled TLS provider supports the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
 
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
