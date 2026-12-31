@@ -390,7 +390,7 @@ pub(crate) fn parse_answers(
 
         let selected = match content.get(&select_key) {
             None => Vec::new(),
-            Some(AnswerValue::String(value)) if question.multi_select => {
+            Some(AnswerValue::String(_)) if question.multi_select => {
                 return Err(format!(
                     "the client returned an invalid selection for question {number}"
                 ));

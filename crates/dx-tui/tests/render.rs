@@ -6821,7 +6821,10 @@ fn member_footer_uses_member_limits_and_totals() {
     let member_footer = footer_text_from_screen(&draw(&mut app, 110, 24));
     assert!(member_footer.contains("2.0%"), "{member_footer}");
     assert!(member_footer.contains("8.0k (2.0%)"), "{member_footer}");
-    assert!(member_footer.contains("\u{2191}16k"), "{member_footer}");
+    assert!(
+        member_footer.contains("\u{2191}8.0k (R8.0k)"),
+        "{member_footer}"
+    );
     assert!(member_footer.contains("\u{2193}20"), "{member_footer}");
     assert!(member_footer.contains("CH50.0%"), "{member_footer}");
     assert!(member_footer.contains("$0.20+"), "{member_footer}");
