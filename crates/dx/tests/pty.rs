@@ -5984,9 +5984,11 @@ async fn a_process_from_the_previous_session_neither_notifies_nor_wakes_the_new_
     // The process cannot exit before the test opens the gate, which happens only
     // after `/new` has switched sessions. The marker is assembled at run time so
     // the command echoed on its card never matches it.
+    let finished = gate_dir.path().join("finished");
     let command = format!(
-        "while [ ! -e '{}' ]; do sleep 0.05; done; printf 'OLD-%s' SESSION-EXIT",
-        gate.display()
+        "while [ ! -e '{}' ]; do sleep 0.05; done; printf 'OLD-%s' SESSION-EXIT; echo $$ > '{}'",
+        gate.display(),
+        finished.display()
     );
     let server = FakeServer::start(vec![
         Reply::body(tool_stream(
@@ -6029,28 +6031,22 @@ async fn a_process_from_the_previous_session_neither_notifies_nor_wakes_the_new_
 
     std::fs::write(&gate, "").expect("open the gate");
 
-    // The registry records the exit before it publishes it, so a listing that
-    // shows the process exited means the driver has the exit event in hand.
+    // The drawer is session-scoped. Wait for the old shell to pass the gate
+    // and be reaped without consuming its notice through process_wait.
+    let pid = wait_for_file_contains(&finished, "\n").await;
+    let process = std::path::Path::new("/proc").join(pid.trim());
     let deadline = Instant::now() + Duration::from_secs(20);
-    let mut exited = false;
 
-    while Instant::now() < deadline {
-        session.send(b"/process\r");
-
-        if session.wait_for_visible("exit 0", Duration::from_millis(700)) {
-            exited = true;
-
-            break;
-        }
-
-        session.send(b"\x1b");
-        let _ = session.wait_for_gone("Processes", Duration::from_millis(300));
+    while process.try_exists().expect("check old shell pid") {
+        assert!(Instant::now() < deadline, "old process {pid} never exited");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    session.send(b"/process\r");
     assert!(
-        exited,
-        "the old process never finished: {:?}",
-        session.screen
+        session.wait_for_visible("No processes", Duration::from_secs(5)),
+        "the previous session's process is visible: {}",
+        session.text()
     );
     session.send(b"\x1b");
     let _ = session.wait_for_gone("Processes", Duration::from_secs(2));
