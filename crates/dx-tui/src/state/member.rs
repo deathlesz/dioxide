@@ -120,7 +120,8 @@ enum PendingKind {
     },
     CompactionFinished {
         covered_messages: usize,
-        summary_chars: usize,
+        summary: String,
+        estimated_tokens: u64,
     },
     CompactionFailed {
         message: String,
@@ -169,10 +170,13 @@ impl PendingEvent {
             },
             AgentEvent::CompactionFinished {
                 covered_messages,
-                summary_chars,
+                summary,
+                estimated_tokens,
+                ..
             } => PendingKind::CompactionFinished {
                 covered_messages: *covered_messages,
-                summary_chars: *summary_chars,
+                summary: summary.clone(),
+                estimated_tokens: *estimated_tokens,
             },
             AgentEvent::CompactionFailed { message } => PendingKind::CompactionFailed {
                 message: message.clone(),
@@ -462,15 +466,21 @@ impl MemberView {
         self.push(Entry::Warning(message), None);
     }
 
-    fn apply_compaction_finished(&mut self, covered_messages: usize, summary_chars: usize) {
+    fn apply_compaction_finished(
+        &mut self,
+        covered_messages: usize,
+        summary: String,
+        estimated_tokens: u64,
+    ) {
         self.compacting = None;
         self.push(
-            Entry::Info(format!(
-                "compacted {covered_messages} messages into a {summary_chars}-character summary"
-            )),
+            Entry::Compaction {
+                covered_messages,
+                summary,
+            },
             None,
         );
-        self.usage.reset_context();
+        self.usage.context_used = Some(estimated_tokens);
     }
 
     fn push_input(
@@ -1544,8 +1554,9 @@ impl AppState {
                 } => member.apply_compaction_started(estimated_tokens, context_limit),
                 PendingKind::CompactionFinished {
                     covered_messages,
-                    summary_chars,
-                } => member.apply_compaction_finished(covered_messages, summary_chars),
+                    summary,
+                    estimated_tokens,
+                } => member.apply_compaction_finished(covered_messages, summary, estimated_tokens),
                 PendingKind::CompactionFailed { message } => {
                     member.apply_compaction_failed(message)
                 }
@@ -1980,9 +1991,15 @@ impl AppState {
             }
             AgentEvent::CompactionFinished {
                 covered_messages,
-                summary_chars,
+                summary,
+                estimated_tokens,
+                ..
             } => {
-                member.apply_compaction_finished(*covered_messages, *summary_chars);
+                member.apply_compaction_finished(
+                    *covered_messages,
+                    summary.clone(),
+                    *estimated_tokens,
+                );
                 status_update = Some("context compacted".to_owned());
             }
             _ => {}
@@ -3551,7 +3568,9 @@ mod tests {
             "a2",
             AgentEvent::CompactionFinished {
                 covered_messages: 4,
-                summary_chars: 120,
+                summary_chars: 12,
+                summary: "kept context".to_owned(),
+                estimated_tokens: 42,
             },
         ));
 
@@ -3559,10 +3578,9 @@ mod tests {
         assert!(member.compacting.is_none());
         assert!(member.transcript.entries.iter().any(|entry| matches!(
             entry,
-            Entry::Info(text)
-                if text == "compacted 4 messages into a 120-character summary"
+            Entry::Compaction { covered_messages: 4, summary } if summary == "kept context"
         )));
-        assert_eq!(member.usage.context_used, None);
+        assert_eq!(member.usage.context_used, Some(42));
         assert_eq!(state.status, "context compacted");
         assert!(
             state
@@ -3612,7 +3630,9 @@ mod tests {
             "a2",
             AgentEvent::CompactionFinished {
                 covered_messages: 8,
-                summary_chars: 200,
+                summary_chars: 12,
+                summary: "kept context".to_owned(),
+                estimated_tokens: 42,
             },
         ));
 

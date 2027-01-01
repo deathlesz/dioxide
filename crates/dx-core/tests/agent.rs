@@ -2556,19 +2556,27 @@ async fn manual_compaction_compacts_below_the_automatic_threshold() {
         1,
         "{observed:?}"
     );
-    assert!(observed.iter().any(|event| matches!(
-        event,
-        AgentEvent::CompactionStarted {
-            estimated_tokens,
-            context_limit,
-        } if *estimated_tokens > 0 && *context_limit == TEST_CONTEXT_LIMIT
-    )));
+    let previous_tokens = observed
+        .iter()
+        .find_map(|event| match event {
+            AgentEvent::CompactionStarted {
+                estimated_tokens,
+                context_limit: TEST_CONTEXT_LIMIT,
+            } => Some(*estimated_tokens),
+            _ => None,
+        })
+        .expect("initial estimate for the configured limit");
+
     assert!(observed.iter().any(|event| matches!(
         event,
         AgentEvent::CompactionFinished {
             covered_messages,
             summary_chars,
-        } if *covered_messages == projection.covered_messages
+            summary,
+            estimated_tokens,
+        } if summary == &projection.summary
+            && (1..previous_tokens).contains(estimated_tokens)
+            && *covered_messages == projection.covered_messages
             && *summary_chars == "manual summary".chars().count()
     )));
     assert!(!observed.iter().any(|event| matches!(

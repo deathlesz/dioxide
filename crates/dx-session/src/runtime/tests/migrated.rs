@@ -1429,6 +1429,7 @@ async fn manual_compaction_compacts_and_persists_without_starting_a_turn() {
             AgentEvent::CompactionFinished {
                 covered_messages,
                 summary_chars,
+                ..
             } => Some((*covered_messages, *summary_chars)),
             _ => None,
         })
@@ -4079,6 +4080,7 @@ async fn manual_compaction_targets_a_member_and_persists_without_starting_a_turn
             AgentEvent::CompactionFinished {
                 covered_messages,
                 summary_chars,
+                ..
             } => Some((*covered_messages, *summary_chars)),
             _ => None,
         })

@@ -279,6 +279,10 @@ impl Default for CardPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     User(String, dx_core::policy::Mode),
+    Compaction {
+        covered_messages: usize,
+        summary: String,
+    },
     /// A compact user skill invocation with expandable instructions.
     Skill {
         invocation: dx_core::event::SkillInvocation,
@@ -392,6 +396,7 @@ impl Entry {
         match self {
             Self::User(..) => "you",
             Self::Skill { .. } => "skill",
+            Self::Compaction { .. } => "compaction",
             Self::Images(_) => "images",
             Self::Assistant(_) => "dx",
             Self::Startup { .. } => "startup",
@@ -419,6 +424,7 @@ impl Entry {
             | Self::Info(text)
             | Self::Reasoning { text, .. } => text,
             Self::Skill { content, .. } => content,
+            Self::Compaction { summary, .. } => summary,
             Self::MemberFailure { message, .. } => message,
             Self::Startup { .. } | Self::TurnSummary { .. } => "",
             Self::Images(_) => "",
@@ -472,7 +478,7 @@ pub struct UsageTotals {
     pub cache_write_tokens: Total<u64>,
     /// Hit rate of the latest request, not of the whole session.
     pub cache_hit_rate: Option<f64>,
-    /// Context tokens of the latest request; cleared by a compaction.
+    /// Latest request context tokens or the estimate after compaction.
     pub context_used: Option<u64>,
     pub cost_usd: Total<Decimal>,
 }
@@ -512,12 +518,6 @@ impl UsageTotals {
             _ => None,
         };
         self.context_used = input.map(|input| input.saturating_add(output.unwrap_or(0)));
-    }
-
-    /// A compaction replaced the conversation, so the last request's context
-    /// size no longer describes what the next one will send.
-    fn reset_context(&mut self) {
-        self.context_used = None;
     }
 
     /// Replay journaled records into the totals a resumed session shows.
@@ -1023,16 +1023,19 @@ impl AppState {
             }
             AgentEvent::CompactionFinished {
                 covered_messages,
-                summary_chars,
+                summary,
+                estimated_tokens,
+                ..
             } => {
                 self.turn.compacting = None;
                 self.transcript.push_row(
-                    Entry::Info(format!(
-                        "compacted {covered_messages} messages into a {summary_chars}-character summary"
-                    )),
+                    Entry::Compaction {
+                        covered_messages,
+                        summary,
+                    },
                     None,
                 );
-                self.usage.reset_context();
+                self.usage.context_used = Some(estimated_tokens);
                 self.set_status("context compacted".to_owned());
             }
             AgentEvent::PlanPresented { .. } => {
@@ -5400,9 +5403,6 @@ mod tests {
         // `Usage::context_tokens` counts it for compaction.
         assert_eq!(totals.cache_hit_rate, Some(3.0 / 5.0));
         assert_eq!(totals.context_used, Some(7));
-
-        totals.reset_context();
-        assert!(totals.context_used.is_none());
     }
 
     fn usage_record(
@@ -6105,21 +6105,22 @@ mod tests {
     }
 
     #[test]
-    fn compaction_finished_reports_the_summary_and_resets_context_usage() {
+    fn compaction_finished_reports_the_summary_and_updates_context_usage() {
         let mut state = state();
 
         state.usage.context_used = Some(123);
         state.apply_event(AgentEvent::CompactionFinished {
             covered_messages: 4,
-            summary_chars: 120,
+            summary_chars: 12,
+            summary: "kept context".to_owned(),
+            estimated_tokens: 42,
         });
 
         assert!(state.transcript.entries.iter().any(|entry| matches!(
             entry,
-            Entry::Info(text)
-                if text == "compacted 4 messages into a 120-character summary"
+            Entry::Compaction { covered_messages: 4, summary } if summary == "kept context"
         )));
-        assert_eq!(state.usage.context_used, None);
+        assert_eq!(state.usage.context_used, Some(42));
         assert_eq!(state.status, "context compacted");
     }
 
@@ -6139,7 +6140,9 @@ mod tests {
 
         state.apply_event(AgentEvent::CompactionFinished {
             covered_messages: 4,
-            summary_chars: 120,
+            summary_chars: 12,
+            summary: "kept context".to_owned(),
+            estimated_tokens: 42,
         });
         assert!(state.view().busy.is_none());
         assert!(!state.busy_indicator());
@@ -6159,7 +6162,9 @@ mod tests {
         );
         state.apply_event(AgentEvent::CompactionFinished {
             covered_messages: 4,
-            summary_chars: 120,
+            summary_chars: 12,
+            summary: "kept context".to_owned(),
+            estimated_tokens: 42,
         });
         let turn = state.view().busy.expect("the turn still runs");
         assert!(!turn.compacting);

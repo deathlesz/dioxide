@@ -815,6 +815,8 @@ pub enum AgentEvent {
     CompactionFinished {
         covered_messages: usize,
         summary_chars: usize,
+        summary: String,
+        estimated_tokens: u64,
     },
     /// A compaction pass ended without replacing the existing projection.
     CompactionFailed {

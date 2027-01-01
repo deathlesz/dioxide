@@ -3115,6 +3115,12 @@ impl Agent {
             .send(AgentEvent::CompactionFinished {
                 covered_messages: cut_index,
                 summary_chars: output.summary.chars().count(),
+                summary: output.summary,
+                estimated_tokens: self.estimated_context_tokens(
+                    conversation,
+                    tool_tokens,
+                    system_tokens,
+                ),
             })
             .await;
 

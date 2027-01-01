@@ -1213,7 +1213,10 @@ impl TranscriptLayout {
                 let Some(entry) = view.transcript.entries.get(index) else {
                     continue;
                 };
-                if !matches!(entry, Entry::Tool { .. } | Entry::Skill { .. }) {
+                if !matches!(
+                    entry,
+                    Entry::Tool { .. } | Entry::Skill { .. } | Entry::Compaction { .. }
+                ) {
                     continue;
                 }
                 let Some(key) = self.entry_keys.get(index) else {
@@ -4220,26 +4223,23 @@ fn build_entry_with_images(
             invocation,
             content,
             truncated,
-        } => {
-            let detail_open =
-                expanded || (key.is_some_and(|key| open_rows.contains(key)) && !ctx.detail_hidden);
-            (
-                skill_entry(
-                    SkillCard {
-                        invocation,
-                        content,
-                        truncated: *truncated,
-                        width,
-                        theme,
-                        detail_open,
-                        key: key.cloned(),
-                    },
-                    ctx.ansi,
-                    ctx.tick,
-                ),
-                Vec::new(),
-            )
-        }
+        } => (
+            detail_entry(invocation.label(), content, *truncated, key, ctx),
+            Vec::new(),
+        ),
+        Entry::Compaction {
+            covered_messages,
+            summary,
+        } => (
+            detail_entry(
+                format!("Compacted {covered_messages} messages"),
+                summary,
+                false,
+                key,
+                ctx,
+            ),
+            Vec::new(),
+        ),
         Entry::Images(images) => images_layout(images, width, theme, previews),
         Entry::Assistant(text) => (markdown_entry(text, width, theme), Vec::new()),
         Entry::Reasoning { text, duration } => (
@@ -4509,35 +4509,24 @@ fn member_card_entry(heading: &str, body: &str, width: usize, theme: &Theme) -> 
     block_entry(lines, theme, theme.accent, true)
 }
 
-/// One explicit user skill invocation: compact while closed, with its safely
-/// retained instructions and truncation marker beneath when opened.
-struct SkillCard<'a> {
-    invocation: &'a dx_core::event::SkillInvocation,
-    content: &'a str,
+/// A skill invocation or compaction summary with an expandable body.
+fn detail_entry(
+    label: String,
+    content: &str,
     truncated: bool,
-    width: usize,
-    theme: &'a Theme,
-    detail_open: bool,
-    key: Option<RowKey>,
-}
-
-fn skill_entry(
-    card: SkillCard<'_>,
-    ansi: &mut HashMap<RowKey, AnsiCache>,
-    tick: u64,
+    key: Option<&RowKey>,
+    ctx: &mut EntryBuildCtx<'_>,
 ) -> EntryLayout {
-    let SkillCard {
-        invocation,
-        content,
-        truncated,
-        width,
-        theme,
-        detail_open,
-        key,
-    } = card;
+    let detail_open =
+        ctx.expanded || (key.is_some_and(|key| ctx.open_rows.contains(key)) && !ctx.detail_hidden);
+    let key = key.cloned();
+    let width = ctx.width;
+    let theme = ctx.theme;
+    let ansi = &mut *ctx.ansi;
+    let tick = ctx.tick;
     let dim = Style::default().fg(theme.dim);
     let inner = width.saturating_sub(2).max(1);
-    let label = ansi::display_safe(&invocation.label()).replace(['\n', '\r', '\t'], " ");
+    let label = ansi::display_safe(&label).replace(['\n', '\r', '\t'], " ");
     let mut lines = vec![Line::from(vec![
         Span::styled("› ", dim),
         Span::styled(
@@ -4825,12 +4814,12 @@ fn shell_failed(facts: Option<&dx_core::tool::ToolDisplayFacts>) -> bool {
 
 /// Whether the expand toggle can change how this entry renders.
 ///
-/// Agent, tool, and skill cards show expandable details; every other entry
+/// Agent, tool, skill, and compaction cards show expandable details; every other entry
 /// keeps its layout in both modes.
 fn expanded_affects(entry: &Entry) -> bool {
     matches!(
         entry,
-        Entry::Agent { .. } | Entry::Tool { .. } | Entry::Skill { .. }
+        Entry::Agent { .. } | Entry::Tool { .. } | Entry::Skill { .. } | Entry::Compaction { .. }
     )
 }
 
@@ -6336,7 +6325,9 @@ mod tests {
                 agent: "a1".to_owned(),
                 event: Box::new(dx_core::event::AgentEvent::CompactionFinished {
                     covered_messages: 4,
-                    summary_chars: 120,
+                    summary_chars: 12,
+                    summary: "kept context".to_owned(),
+                    estimated_tokens: 42,
                 }),
             },
         ));
@@ -11954,6 +11945,24 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             "/skill row",
             accent,
         );
+    }
+
+    #[test]
+    fn compaction_summary_toggles_like_tool_output() {
+        let mut state = state(vec![Entry::Compaction {
+            covered_messages: 4,
+            summary: "kept context".to_owned(),
+        }]);
+        let mut layout = TranscriptLayout::default();
+        layout.sync_root(&mut state, 80);
+        let key = layout.row_key_at(0).expect("compaction row action");
+        assert!(!plain(&layout).join("\n").contains("kept context"));
+
+        for visible in [true, false] {
+            state.toggle_row(key.clone());
+            layout.sync_root(&mut state, 80);
+            assert_eq!(plain(&layout).join("\n").contains("kept context"), visible);
+        }
     }
 
     #[test]
