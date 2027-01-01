@@ -2343,14 +2343,15 @@ pub(super) async fn open_with_capacity(
     let catalog = match &options.services.catalog {
         Some(catalog) => Arc::clone(catalog),
         None => {
-            let roots = options.settings.skill_roots.clone();
-            let discovered = tokio::task::spawn_blocking(move || SkillCatalog::discover(&roots))
-                .await
-                .map_err(|error| {
-                    SessionError::Storage(format!(
-                        "skill discovery task stopped unexpectedly: {error}"
-                    ))
-                })?;
+            let settings = options.settings.clone();
+            let discovered =
+                tokio::task::spawn_blocking(move || SkillCatalog::for_session(&settings))
+                    .await
+                    .map_err(|error| {
+                        SessionError::Storage(format!(
+                            "skill discovery task stopped unexpectedly: {error}"
+                        ))
+                    })?;
 
             Arc::new(discovered)
         }

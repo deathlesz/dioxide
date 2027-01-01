@@ -255,9 +255,9 @@ pub struct ToolsSection {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SkillsSection {
-    /// Extra trusted skill roots. Only user configuration and an explicitly
-    /// selected file may contribute these; project and system configuration
-    /// cannot widen the plan-mode shell mount set.
+    /// Ordered persistent instructions. An explicit empty list clears lower layers.
+    pub active: Option<Vec<String>>,
+    /// Extra trusted skill roots.
     pub paths: Vec<PathBuf>,
 }
 
@@ -406,6 +406,10 @@ impl FileConfig {
         self.ui.show_reasoning = higher.ui.show_reasoning.or(self.ui.show_reasoning);
         self.ui.notifications = higher.ui.notifications.or(self.ui.notifications);
         self.ui.notify_command = higher.ui.notify_command.or(self.ui.notify_command.take());
+        if higher.skills.active.is_some() {
+            self.skills.active = higher.skills.active;
+        }
+
         if !higher.skills.paths.is_empty() {
             self.skills.paths = higher.skills.paths;
         }
@@ -773,6 +777,8 @@ pub struct Settings {
     pub codemode_timeout: Duration,
     /// Skill roots in precedence order: project, user, system, extras.
     pub skill_roots: Vec<SkillRoot>,
+    pub active_skills: Vec<String>,
+    pub(crate) trusted_project_skills: bool,
     /// Configured MCP servers, resolved and credential-free.
     pub mcp_servers: Vec<dx_mcp::ServerConfig>,
     /// Per-server MCP startup deadline.
@@ -1537,6 +1543,10 @@ fn record_layer_sources(
             sources.insert(format!("agent.compaction.models.{pin}"), origin.clone());
         }
     }
+    if config.skills.active.is_some() {
+        put(sources, "skills.active");
+    }
+
     if !config.skills.paths.is_empty() {
         put(sources, "skills.paths");
     }
@@ -1581,6 +1591,10 @@ impl FileConfig {
 
         if self.provider.model.is_some() {
             keys.push("provider.model".to_owned());
+        }
+
+        if self.skills.active.is_some() {
+            keys.push("skills.active".to_owned());
         }
 
         if !self.skills.paths.is_empty() {
@@ -1757,6 +1771,16 @@ fn restrict_untrusted_layer(
         warming,
         mcp,
     } = config;
+
+    if skills.active.take().is_some() {
+        warnings.push(format!(
+            "ignoring `skills.active` from {} configuration {}: only user configuration, an \
+             explicitly selected --config file, or a trusted project may activate skills",
+            kind.description(),
+            path.display()
+        ));
+        restricted.push("skills.active".to_owned());
+    }
 
     if !skills.paths.is_empty() {
         warnings.push(format!(
@@ -2492,6 +2516,8 @@ fn resolve_inner<const REPORT: bool>(
         lazy_mcp,
         codemode_timeout: Duration::from_millis(codemode_timeout_ms),
         skill_roots,
+        active_skills: merged.skills.active.unwrap_or_default(),
+        trusted_project_skills: project.is_trusted(),
         mcp_servers,
         mcp_startup_timeout,
         config_sources,
@@ -2732,6 +2758,12 @@ fn build_setting_rows(
         } else {
             settings.notify_command.join(" ")
         },
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "skills.active",
+        format!("{:?}", settings.active_skills),
     );
     push_setting(
         &mut rows,
@@ -5615,6 +5647,59 @@ command = ["true"]
             assert_eq!(paths.project, root.join(".dx/config.toml"));
             assert_eq!(paths.explicit, Some(explicit));
         }
+    }
+
+    #[test]
+    fn active_skills_respect_trust_shadowing_and_explicit_clear() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        fixture.write(&paths.system[0], "[skills]\nactive = ['system']");
+        fixture.write(
+            &paths.user,
+            "[skills]\nactive = ['style', 'missing', 'style']",
+        );
+        fixture.write(&paths.project, "[skills]\nactive = ['style']");
+
+        for (file, body) in [(&paths.user, "user body"), (&paths.project, "project body")] {
+            fixture.write(
+                &file.parent().unwrap().join("skills/style/SKILL.md"),
+                &format!("---\ndescription: style\n---\n{body}"),
+            );
+        }
+
+        let resolve = |trust| {
+            resolve_with_trust(
+                &fixture,
+                CliOverrides::default(),
+                &fixture.env(),
+                false,
+                trust,
+            )
+            .unwrap()
+        };
+        let restricted = resolve(super::ProjectTrust::Restricted);
+        assert_eq!(restricted.active_skills, ["style", "missing", "style"]);
+        let catalog = crate::skills::SkillCatalog::for_session(&restricted);
+        assert_eq!(catalog.active_prompt.matches("user body").count(), 1);
+        assert!(!catalog.active_prompt.contains("project body"));
+        assert!(
+            catalog
+                .warnings()
+                .iter()
+                .any(|message| message.contains("missing"))
+        );
+
+        let trusted = resolve(super::ProjectTrust::Trusted);
+        assert_eq!(trusted.active_skills, ["style"]);
+        let catalog = crate::skills::SkillCatalog::for_session(&trusted);
+        assert!(catalog.active_prompt.contains("project body"));
+
+        fixture.write(&paths.project, "[skills]\nactive = []");
+        assert!(
+            resolve(super::ProjectTrust::Trusted)
+                .active_skills
+                .is_empty()
+        );
     }
 
     #[test]

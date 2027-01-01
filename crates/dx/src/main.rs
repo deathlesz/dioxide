@@ -1018,7 +1018,7 @@ fn headless_inputs(
 
     // Resolve every requested skill before creating a journal or contacting the
     // provider, so a typo leaves no partial session behind.
-    let catalog = Arc::new(skills::SkillCatalog::discover(&settings.skill_roots));
+    let catalog = Arc::new(skills::SkillCatalog::for_session(&settings));
 
     for warning in catalog.warnings() {
         eprintln!("dx: warning: {}", terminal_safe_line(warning));

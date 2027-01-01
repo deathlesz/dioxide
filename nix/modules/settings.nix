@@ -356,6 +356,10 @@ in
           Numeric Telegram user IDs allowed to control dx in private chats.
         '';
 
+        skills.active = optional (types.listOf types.str) ''
+          Ordered skill names to keep in the system prompt.
+        '';
+
         skills.paths = mkOption {
           type = types.listOf types.path;
           default = [ ];

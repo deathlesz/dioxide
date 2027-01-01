@@ -251,6 +251,10 @@ let
       message = "NixOS: network.proxy is accepted in the system scope";
     }
     {
+      failed = !systemRejects { skills.active = [ "demo" ]; };
+      message = "NixOS: skills.active is accepted in the system scope";
+    }
+    {
       failed = !systemRejects { skills.paths = [ "/srv/skills" ]; };
       message = "NixOS: skills.paths is accepted in the system scope";
     }

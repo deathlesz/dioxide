@@ -71,7 +71,7 @@ Under `programs.dx`: `enable` (default false), `package` (default `dx.packages.<
 
 The Nix options are a typed subset of the TOML schema and are rendered to `dx`'s config file with unset values omitted, so lower-priority layers keep their values. For types, ranges, defaults, and behavior, see [Configuration](configuration.md). TOML-only keys not exposed by the modules: `agent.models`, `shell.notify_on_exit`, `ui.notifications`, and `ui.notify_command`.
 
-Use Home Manager for model selection and coding mode. NixOS does not offer `provider.model` and accepts only `agent.mode = "plan"`; it sets a lower-priority default that user config, `--config`, the environment, or CLI can override. NixOS can tighten limits. Home Manager only: `network.proxy`, `skills.paths`, compaction, warming, MCP servers, `tools.lazy_mcp`, and `tools.codemode_timeout_ms`. `provider.litellm_base_url` is accepted in both scopes. Integers are positive unless noted.
+Use Home Manager for model selection and coding mode. NixOS does not offer `provider.model` and accepts only `agent.mode = "plan"`; it sets a lower-priority default that user config, `--config`, the environment, or CLI can override. NixOS can tighten limits. Home Manager only: `network.proxy`, `skills.paths`, `skills.active`, compaction, warming, MCP servers, `tools.lazy_mcp`, and `tools.codemode_timeout_ms`. `provider.litellm_base_url` is accepted in both scopes. Integers are positive unless noted.
 
 | Setting | Type | Meaning |
 | --- | --- | --- |
@@ -92,6 +92,7 @@ Use Home Manager for model selection and coding mode. NixOS does not offer `prov
 | `shell.deny_env` | strings | Variables removed from shells. |
 | `ui.max_image_encoded_bytes` | int | Attachment limit. |
 | `ui.mouse`, `ui.show_reasoning` | bool | Mouse capture and reasoning display. |
+| `skills.active` | strings | Ordered skill names to keep in the system prompt. |
 | `skills.paths` | paths | Extra discovery roots. |
 | `tools.disabled` | strings | Also withheld from children. |
 | `tools.lazy_mcp` | bool | Defer schemas until `tool_search` (default true). |

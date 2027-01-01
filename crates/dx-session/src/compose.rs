@@ -1302,6 +1302,8 @@ pub(crate) mod tests {
             lazy_mcp: true,
             codemode_timeout: std::time::Duration::from_secs(300),
             skill_roots: Vec::new(),
+            active_skills: Vec::new(),
+            trusted_project_skills: false,
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,
             config_sources: Vec::new(),
@@ -1419,6 +1421,38 @@ pub(crate) mod tests {
                 .contains("- review: Review a change."),
             "skills reach the initial system prompt"
         );
+    }
+
+    #[tokio::test]
+    async fn active_skills_persist_in_both_mode_prompts_in_config_order() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut settings = settings();
+        settings.skill_roots = vec![SkillRoot {
+            path: dir.path().to_owned(),
+            source: SkillSource::User,
+        }];
+        settings.active_skills = vec!["second".into(), "first".into()];
+
+        for name in ["first", "second", "lazy"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                format!("---\ndescription: example\n---\n{name} body $ARGUMENTS"),
+            )
+            .unwrap();
+        }
+
+        let mut session = built_session(&settings).await;
+        drop(dir);
+
+        for mode in [Mode::Plan, Mode::Coding] {
+            session.agent.switch_mode(mode);
+            let prompt = session.agent.system_prompt();
+            assert!(prompt.find("second body").unwrap() < prompt.find("first body").unwrap());
+            assert!(!prompt.contains("lazy body"));
+            assert!(!prompt.contains("$ARGUMENTS"));
+        }
     }
 
     #[tokio::test]

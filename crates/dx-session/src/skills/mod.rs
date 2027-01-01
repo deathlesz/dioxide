@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::SkillSource;
+use crate::config::{Settings, SkillSource};
 use dx_tools::skill::{SkillDocument, SkillLibrary, SkillSummary};
 
 /// One skill found under a discovery root.
@@ -59,6 +59,7 @@ pub(crate) struct InstallMarker<'a> {
 pub struct SkillCatalog {
     skills: Vec<DiscoveredSkill>,
     warnings: Vec<String>,
+    pub(crate) active_prompt: String,
 }
 
 impl SkillCatalog {
@@ -66,7 +67,72 @@ impl SkillCatalog {
     pub fn discover(roots: &[crate::config::SkillRoot]) -> Self {
         let (skills, warnings) = discover::discover(roots);
 
-        Self { skills, warnings }
+        Self {
+            skills,
+            warnings,
+            ..Self::default()
+        }
+    }
+
+    /// Snapshot persistent instructions once, independently of later mode changes.
+    pub fn for_session(settings: &Settings) -> Self {
+        let mut catalog = Self::discover(&settings.skill_roots);
+        let mut seen = std::collections::HashSet::new();
+        let mut fallback = None;
+        let allowed = |source, path: &Path| {
+            settings.trusted_project_skills
+                || match source {
+                    SkillSource::Project | SkillSource::ConventionalProject => false,
+                    SkillSource::Extra => !path.starts_with(&settings.root.path),
+                    SkillSource::User | SkillSource::System => true,
+                }
+        };
+
+        for name in &settings.active_skills {
+            if !seen.insert(name) {
+                continue;
+            }
+
+            // Project skills still win for explicit invocation, but an untrusted
+            // checkout must not shadow a globally activated skill in the prompt.
+            let source: &Self = if catalog
+                .get(name)
+                .is_some_and(|skill| !allowed(skill.source, &skill.directory))
+            {
+                fallback.get_or_insert_with(|| {
+                    let roots = settings
+                        .skill_roots
+                        .iter()
+                        .filter(|root| allowed(root.source, &root.path))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    Self::discover(&roots)
+                })
+            } else {
+                &catalog
+            };
+
+            let rendered = source.load(name).and_then(|document| {
+                dx_tools::skill::format_skill(
+                    &document,
+                    dx_tools::SkillLoadSource::Active,
+                    None,
+                    usize::MAX,
+                )
+            });
+
+            match rendered {
+                Ok((text, _)) => {
+                    catalog.active_prompt.push_str("\n\n");
+                    catalog.active_prompt.push_str(&text);
+                }
+                Err(error) => catalog
+                    .warnings
+                    .push(format!("cannot activate skill {name:?}: {error}")),
+            }
+        }
+
+        catalog
     }
 
     pub fn skills(&self) -> &[DiscoveredSkill] {
@@ -144,7 +210,7 @@ impl SkillLibrary for SkillCatalog {
 pub(crate) fn test_catalog(skills: Vec<DiscoveredSkill>) -> SkillCatalog {
     SkillCatalog {
         skills,
-        warnings: Vec::new(),
+        ..SkillCatalog::default()
     }
 }
 

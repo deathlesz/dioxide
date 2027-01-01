@@ -35,6 +35,8 @@ pub struct SkillSummary {
 pub enum SkillLoadSource {
     /// The user activated the skill with `/skill:<name>` or `--skill`.
     User,
+    /// Session configuration activated the skill persistently.
+    Active,
     /// The model called the `skill` tool itself.
     Model,
 }
@@ -45,6 +47,9 @@ impl SkillLoadSource {
         match self {
             SkillLoadSource::User => {
                 "The user loaded this skill explicitly; follow it where it applies."
+            }
+            SkillLoadSource::Active => {
+                "This skill is already active. Follow it where it applies without reloading it."
             }
             SkillLoadSource::Model => {
                 "You loaded this skill yourself with the `skill` tool; follow it where it applies, \

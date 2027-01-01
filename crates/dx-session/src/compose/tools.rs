@@ -54,8 +54,7 @@ impl ToolSet {
         } = inputs;
 
         let processes = Arc::new(ManagedProcesses::new(settings.max_output_bytes));
-        let skills =
-            skills.unwrap_or_else(|| Arc::new(SkillCatalog::discover(&settings.skill_roots)));
+        let skills = skills.unwrap_or_else(|| Arc::new(SkillCatalog::for_session(settings)));
         let skill_library: Arc<dyn dx_tools::skill::SkillLibrary> = skills.clone();
 
         // Tool-returned images land in the live session's attachment directory. The

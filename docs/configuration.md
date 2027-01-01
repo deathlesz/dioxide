@@ -24,7 +24,7 @@ Within a layer:
 
 - `agent.models` replaces the lower map when non-empty.
 - `agent.compaction.models`, `agents.roles`, and `mcp.servers` merge by key; a higher definition replaces the same key whole.
-- `skills.paths` replaces when non-empty.
+- `skills.paths` replaces when non-empty. `skills.active` replaces whenever specified, including `[]`.
 - `warming` merges field by field.
 - `tools.disabled` and `shell.deny_env` from restricted layers only add denials; trusted layers replace with their non-empty lists.
 
@@ -32,15 +32,15 @@ Within a layer:
 
 System config and untrusted project config may not grant authority. Restricted layers may not:
 
-- set `provider.model`, `provider.litellm_base_url` (untrusted project only; system may set it as a lower-priority default), `network.proxy`, `ui.notify_command`, `skills.paths`, or `mcp.servers`;
+- set `provider.model`, `provider.litellm_base_url` (untrusted project only; system may set it as a lower-priority default), `network.proxy`, `ui.notify_command`, `skills.paths`, `skills.active`, or `mcp.servers`;
 - set `agent.compaction` or `warming` settings other than `warming.enabled = false` alone;
 - switch to `agent.mode = "coding"` (they may set `"plan"`), or raise `agent.max_output_tokens` (an explicit value is rejected when no lower layer sets one; lowering an explicit lower-layer budget is allowed), `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, or `swarm.budget_usd` above lower/default values;
 - re-enable `agents.enabled` or `agents.wake_on_finish` when a lower layer disabled them;
 - set `tools.lazy_mcp` (ignored from system and all project config).
 
-They may still set ordinary settings: `agent.system_prompt_extra`, `agents.roles` (instructions, role tools within parent limits, and isolation), `agent.models`, `agents.worktree_root`, `agents.shared_target_dir`, `agents.max_depth` (ignored), `agent.max_steps`, `agent.context_limit`, `agent.context_limit_fallback`, `provider.catalog_timeout_ms`, `shell.default_timeout_ms`, `mcp.startup_timeout_ms`, `ui.max_image_encoded_bytes`, `ui.mouse`, `ui.show_reasoning`, `ui.notifications`, `shell.notify_on_exit`, `agent.mode = "plan"`, `tools.disabled`, additive `shell.deny_env` entries, turning agents/warming/wake-ups off, and lowering bounded limits. `provider.litellm_base_url` is accepted from system and trusted project config; `ui.notify_command`, `mcp.servers`, `skills.paths`, and rival authority settings are stripped with warnings. `tools.disabled = []` or `shell.deny_env = []` does not re-enable anything denied by a lower layer.
+They may still set ordinary settings: `agent.system_prompt_extra`, `agents.roles` (instructions, role tools within parent limits, and isolation), `agent.models`, `agents.worktree_root`, `agents.shared_target_dir`, `agents.max_depth` (ignored), `agent.max_steps`, `agent.context_limit`, `agent.context_limit_fallback`, `provider.catalog_timeout_ms`, `shell.default_timeout_ms`, `mcp.startup_timeout_ms`, `ui.max_image_encoded_bytes`, `ui.mouse`, `ui.show_reasoning`, `ui.notifications`, `shell.notify_on_exit`, `agent.mode = "plan"`, `tools.disabled`, additive `shell.deny_env` entries, turning agents/warming/wake-ups off, and lowering bounded limits. `provider.litellm_base_url` is accepted from system and trusted project config; `ui.notify_command`, `mcp.servers`, `skills.paths`, `skills.active`, and rival authority settings are stripped with warnings. `tools.disabled = []` or `shell.deny_env = []` does not re-enable anything denied by a lower layer.
 
-A project config asks for trust when it sets `provider.model`, `provider.litellm_base_url`, `network.proxy`, `ui.notify_command`, `skills.paths`, `mcp.servers`, `agent.compaction`, `warming` settings other than `enabled = false` alone, `agent.mode = "coding"`, `agent.max_output_tokens` (even when it only lowers a lower-layer budget), re-enables `agents.enabled` or `agents.wake_on_finish` after a lower layer disabled them, or raises `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, or `swarm.budget_usd` above lower/default values. Interactive TUI prompts once; headless runs warn and ignore restricted values rather than prompting. Trust is recorded per canonical project root in owner-only `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` trusts the project's configuration for this invocation only — use only with projects you trust; the decision is not saved. `dx acp` warns and ignores restricted project values in the same way, and requires a trusted project for editor-supplied MCP servers; see [ACP](acp.md).
+A project config asks for trust when it sets `provider.model`, `provider.litellm_base_url`, `network.proxy`, `ui.notify_command`, `skills.paths`, `skills.active`, `mcp.servers`, `agent.compaction`, `warming` settings other than `enabled = false` alone, `agent.mode = "coding"`, `agent.max_output_tokens` (even when it only lowers a lower-layer budget), re-enables `agents.enabled` or `agents.wake_on_finish` after a lower layer disabled them, or raises `agent.reasoning_effort`, `shell.max_output_bytes`, `tools.codemode_timeout_ms`, `agents.max_concurrent`, `agents.max_spawns_per_turn`, or `swarm.budget_usd` above lower/default values. Interactive TUI prompts once; headless runs warn and ignore restricted values rather than prompting. Trust is recorded per canonical project root in owner-only `$XDG_STATE_HOME/dx/trust.json`, bound to the SHA-256 of the exact project config bytes; changing the file invalidates trust. `--trust-project` trusts the project's configuration for this invocation only — use only with projects you trust; the decision is not saved. `dx acp` warns and ignores restricted project values in the same way, and requires a trusted project for editor-supplied MCP servers; see [ACP](acp.md).
 
 Check the active decision without prompting: `dx config show` prints a `trust:` line and labels each source, `dx config validate` prints the trust line and warnings, and `dx doctor` reports the trust check (state, config hash, required keys, one-run grant, effective state). `dx trust list` lists recorded projects; `dx trust revoke [path]` removes that project's decision for the next run. A malformed `trust.json` is reported rather than silently replaced; delete it to start over.
 
@@ -145,7 +145,15 @@ Automatic compaction reserves room for the reply. Summarizing costs a model requ
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
+| `active` | string array | `[]` | Skill names to include in every system prompt, in order. Only user config, `--config`, or a trusted project may set this. |
 | `paths` | string array | `[]` | Extra skill roots. Relative paths resolve from the project root; absolute paths stay absolute. Non-empty higher lists replace lower ones. Only user config, `--config`, or a trusted project may contribute. |
+
+```toml
+[skills]
+active = ["ponytail", "using-superpowers"]
+```
+
+Only activate installed skills whose instructions you want in every request. Untrusted project roots are skipped for automatic loading, even when they contain a matching name.
 
 Each skill is a directory with `SKILL.md`. See [Skills](design.md#d12--skills) for discovery order and `/skill:<name>` behavior.
 

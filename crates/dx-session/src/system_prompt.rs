@@ -40,7 +40,9 @@ pub fn system_prompt(
         skills: &skills,
     };
 
-    dx_core::prompt::system_prompt(&inputs, mode, tools)
+    let mut prompt = dx_core::prompt::system_prompt(&inputs, mode, tools);
+    prompt.push_str(&catalog.active_prompt);
+    prompt
 }
 
 fn instruction_ref(file: &InstructionFile) -> InstructionRef<'_> {

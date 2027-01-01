@@ -2033,6 +2033,8 @@ pub(crate) mod tests {
             lazy_mcp: true,
             codemode_timeout: std::time::Duration::from_secs(300),
             skill_roots: Vec::new(),
+            active_skills: Vec::new(),
+            trusted_project_skills: false,
             mcp_servers: Vec::new(),
             mcp_startup_timeout: dx_mcp::DEFAULT_STARTUP_TIMEOUT,
             config_sources: Vec::new(),
