@@ -88,13 +88,13 @@ impl ConfigState {
         self.menu_dirty = true;
     }
 
-    fn rebuild_menu(&mut self, version: Version) -> Option<Vec<ConfigOption>> {
+    fn rebuild_menu(&mut self) -> Option<Vec<ConfigOption>> {
         let context = self.menu_context();
         if !self.menu_dirty && self.last_menu_context.as_ref() == Some(&context) {
             return None;
         }
 
-        let options = build_config_options(version, &self.view());
+        let options = build_config_options(&self.view());
         self.last_menu_context = Some(context);
         self.menu_dirty = false;
         #[cfg(test)]
@@ -364,11 +364,7 @@ impl SessionState {
         }
 
         let _guard = self.config_notify.lock().await;
-        let options = self
-            .config
-            .lock()
-            .expect("config lock")
-            .rebuild_menu(self.version);
+        let options = self.config.lock().expect("config lock").rebuild_menu();
         let Some(options) = options else {
             return;
         };
@@ -623,7 +619,7 @@ pub(crate) fn start_session(inputs: OpenSessionInputs) -> StartedSession {
 
     let initial_options = {
         let view = session.view();
-        let options = build_config_options(version, &view);
+        let options = build_config_options(&view);
         session.set_config_options_notified(options.clone());
         options
     };
@@ -891,7 +887,7 @@ pub(crate) async fn set_config_option(
         }
     }
 
-    Ok(build_config_options(session.version, &session.view()))
+    Ok(build_config_options(&session.view()))
 }
 
 #[cfg(test)]
@@ -905,7 +901,6 @@ mod tests {
     use dx_session::state::StatePaths;
     use tokio::sync::watch;
 
-    use crate::protocol::Version;
     use crate::server::{AcpOptions, Server};
 
     use super::{ConfigState, PumpBarrier, iso8601, list_sessions};
@@ -1002,7 +997,7 @@ mod tests {
             menu_builds: 0,
         };
 
-        assert!(config.rebuild_menu(Version::V2).is_some());
+        assert!(config.rebuild_menu().is_some());
 
         config.apply_context(&ContextSnapshot {
             session_id: Some("session".to_owned()),
@@ -1012,15 +1007,13 @@ mod tests {
             reasoning_effort: ReasoningEffort::Default,
             context_limit: Some(128_000),
         });
-        assert!(config.rebuild_menu(Version::V2).is_none());
+        assert!(config.rebuild_menu().is_none());
 
         config.apply_catalog(vec![CatalogModel::new(
             "beta",
             Some("openrouter".to_owned()),
         )]);
-        let catalog_menu = config
-            .rebuild_menu(Version::V2)
-            .expect("catalog change rebuilds menu");
+        let catalog_menu = config.rebuild_menu().expect("catalog change rebuilds menu");
         assert!(
             catalog_menu
                 .iter()
@@ -1030,7 +1023,7 @@ mod tests {
 
         config.apply_reasoning_levels(Some(vec![ReasoningEffort::Low]));
         let reasoning_menu = config
-            .rebuild_menu(Version::V2)
+            .rebuild_menu()
             .expect("reasoning change rebuilds menu");
         assert!(
             reasoning_menu

@@ -7,8 +7,6 @@ use dx_core::provider::ReasoningEffort;
 use dx_session::providers::Route;
 use dx_session::runtime::requests::CatalogModel;
 
-use crate::protocol::Version;
-
 pub(crate) const MODE_OPTION_ID: &str = "mode";
 pub(crate) const MODEL_OPTION_ID: &str = "model";
 pub(crate) const REASONING_OPTION_ID: &str = "reasoning_effort";
@@ -61,12 +59,9 @@ impl ConfigView {
     }
 }
 
-pub(crate) fn build_config_options(version: Version, view: &ConfigView) -> Vec<ConfigOption> {
-    let mut options = Vec::new();
-
-    if version == Version::V2 {
-        options.push(mode_option(view.mode));
-    }
+pub(crate) fn build_config_options(view: &ConfigView) -> Vec<ConfigOption> {
+    // Some v1 clients ignore legacy modes whenever configOptions is present.
+    let mut options = vec![mode_option(view.mode)];
 
     if let Some(option) = model_option(view) {
         options.push(option);
@@ -297,20 +292,17 @@ mod tests {
     }
 
     #[test]
-    fn v2_includes_mode_and_v1_keeps_modes_separate() {
+    fn mode_is_available_without_a_selected_model() {
         let view = ConfigView {
             mode: Mode::Plan,
             ..ConfigView::default()
         };
 
-        let v2 = build_config_options(Version::V2, &view);
-        assert_eq!(v2.len(), 1);
-        assert_eq!(v2[0].id, MODE_OPTION_ID);
-        assert_eq!(v2[0].current, "plan");
-        assert_eq!(v2[0].category, ConfigCategory::Mode);
-
-        let v1 = build_config_options(Version::V1, &view);
-        assert!(v1.is_empty());
+        let options = build_config_options(&view);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].id, MODE_OPTION_ID);
+        assert_eq!(options[0].current, "plan");
+        assert_eq!(options[0].category, ConfigCategory::Mode);
     }
 
     #[test]
@@ -321,12 +313,7 @@ mod tests {
         };
 
         assert!(
-            !build_config_options(Version::V1, &view)
-                .iter()
-                .any(|option| option.id == MODEL_OPTION_ID)
-        );
-        assert!(
-            !build_config_options(Version::V2, &view)
+            !build_config_options(&view)
                 .iter()
                 .any(|option| option.id == MODEL_OPTION_ID)
         );
@@ -340,7 +327,7 @@ mod tests {
             catalog: catalog(),
             ..ConfigView::default()
         };
-        let options = build_config_options(Version::V1, &view);
+        let options = build_config_options(&view);
         let model = options
             .iter()
             .find(|option| option.id == MODEL_OPTION_ID)
@@ -363,7 +350,7 @@ mod tests {
             catalog: catalog(),
             ..ConfigView::default()
         };
-        let options = build_config_options(Version::V1, &view);
+        let options = build_config_options(&view);
         let model = options
             .iter()
             .find(|option| option.id == MODEL_OPTION_ID)
@@ -385,7 +372,7 @@ mod tests {
             ..ConfigView::default()
         };
         assert!(
-            !build_config_options(Version::V1, &pending)
+            !build_config_options(&pending)
                 .iter()
                 .any(|option| option.id == REASONING_OPTION_ID)
         );
@@ -395,7 +382,7 @@ mod tests {
             reasoning_levels: Some(vec![ReasoningEffort::Default, ReasoningEffort::High]),
             ..ConfigView::default()
         };
-        let options = build_config_options(Version::V2, &loaded);
+        let options = build_config_options(&loaded);
         let reasoning = options
             .iter()
             .find(|option| option.id == REASONING_OPTION_ID)
@@ -415,17 +402,17 @@ mod tests {
             catalog: catalog(),
             reasoning_levels: Some(vec![ReasoningEffort::Low]),
         };
-        let neutral = build_config_options(Version::V2, &view);
+        let neutral = build_config_options(&view);
         let v2 = to_v2_options(&neutral);
         assert_eq!(v2.len(), 3);
         assert_eq!(v2[0].config_id.to_string(), "mode");
         assert_eq!(v2[1].config_id.to_string(), "model");
         assert_eq!(v2[2].config_id.to_string(), "reasoning_effort");
 
-        let neutral = build_config_options(Version::V1, &view);
         let v1 = to_v1_options(&neutral);
-        assert_eq!(v1.len(), 2);
-        assert_eq!(v1[0].id.to_string(), "model");
-        assert_eq!(v1[1].id.to_string(), "reasoning_effort");
+        assert_eq!(v1.len(), 3);
+        assert_eq!(v1[0].id.to_string(), "mode");
+        assert_eq!(v1[1].id.to_string(), "model");
+        assert_eq!(v1[2].id.to_string(), "reasoning_effort");
     }
 }

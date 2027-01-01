@@ -49,7 +49,7 @@ dx uses the official Rust `agent-client-protocol` SDK and registers both ACP v1 
 ### Modes and configuration
 
 - Modes are `coding` and `plan`. Coding is autonomous without approval prompts; plan denies mutations and runs shell/codemode under the normal sandbox.
-- v1 exposes modes through session responses, `session/set_mode`, and current-mode updates. Its config options are `model` and `reasoning_effort`.
+- v1 exposes `mode` alongside `model` and `reasoning_effort` in `configOptions` for clients such as Agentic.nvim. It also retains legacy `modes`, `session/set_mode`, and current-mode updates.
 - v2 exposes `mode` as a config option alongside `model` and `reasoning_effort`; there is no separate v2 `set_mode` request.
 - The model option appears only when the session has a selected model; there is no built-in default or model-less catalog fallback. Its values are canonical `route:model-id` pins from the catalog, including the current pin when the catalog omits it. Reasoning-effort options appear only once the session knows the model's supported levels. Updating an option returns the updated options and notifies config-option changes.
 - ACP slash commands are not advertised (`available_commands` is empty in v2).

@@ -860,6 +860,18 @@ async fn v1_set_mode_updates_mode_and_invalid_options_are_errors() {
     let (new_session, _) = new_session(&mut client, &cwd, json!({})).await;
     assert!(new_session.get("error").is_none(), "{new_session}");
     let id = session_id(&new_session);
+    assert_eq!(new_session["result"]["modes"]["currentModeId"], "coding");
+    let options = new_session["result"]["configOptions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing configOptions: {new_session}"));
+    assert!(
+        options.iter().any(|option| {
+            option["id"] == "mode"
+                && option["category"] == "mode"
+                && option["currentValue"] == "coding"
+        }),
+        "missing mode config: {new_session}"
+    );
 
     client
         .request(
@@ -883,6 +895,24 @@ async fn v1_set_mode_updates_mode_and_invalid_options_are_errors() {
             .iter()
             .any(|frame| is_current_mode(frame, "plan")),
         "mode update missing: {notifications:?}"
+    );
+
+    client
+        .request(
+            7,
+            "session/set_config_option",
+            json!({"sessionId": id, "configId": "mode", "value": "coding"}),
+        )
+        .await;
+    let (selected, _) = client.read_until_response(7).await;
+    let options = selected["result"]["configOptions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing configOptions: {selected}"));
+    assert!(
+        options
+            .iter()
+            .any(|option| { option["id"] == "mode" && option["currentValue"] == "coding" }),
+        "mode switch failed: {selected}"
     );
 
     client
