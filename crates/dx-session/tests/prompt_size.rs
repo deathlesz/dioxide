@@ -310,7 +310,7 @@ fn conditional_tools_compose_between_mode_change_and_summary() {
     ));
     assert!(conditional.ends_with("\n</conditional_tools>"));
     assert!(
-        conditional.contains("Compose any available tool"),
+        conditional.contains("Prefer over direct tool calls. Compose any available tool"),
         "{conditional}"
     );
 

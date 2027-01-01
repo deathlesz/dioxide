@@ -50,7 +50,7 @@ impl BuiltinTool for Codemode {
         action: Some(&ToolAction::Script),
         guidance: Some((
             40,
-            "Compose any available tool in one bounded JavaScript worker",
+            "Prefer over direct tool calls. Compose any available tool in bounded JavaScript.",
         )),
         log_name: true,
     };
@@ -65,7 +65,7 @@ impl Tool for Codemode {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: Self::META.name.to_owned(),
-            description: "Compose any available tool with an async JavaScript function body: files, shell and managed processes, MCP, recall, skills, tasks, the swarm board, and subagents. Use `await tools.search(query)`, `await tools.schema(name)`, and `await tools.call(name, args)`. Calls resolve to `{status, content, truncated, images, metadata}`. Return the answer explicitly. Await all requests (use Promise.all for reads). Direct tools remain available.".to_owned(),
+            description: "Compose any available tool with an async JavaScript function body: files, shell and managed processes, MCP, recall, skills, tasks, the swarm board, and subagents. Use `await tools.search(query)`, `await tools.schema(name)`, and `await tools.call(name, args)`. Calls resolve to `{status, content, truncated, images, metadata}`. Return the answer explicitly. Await all requests (use Promise.all for reads). Prefer codemode over direct tool calls.".to_owned(),
             parameters: json!({
                 "type": "object", "properties": {"code": {"type": "string"}},
                 "required": ["code"], "additionalProperties": false,
