@@ -24,6 +24,32 @@ pub(crate) struct Processes {
     pub(crate) pending_stop: Option<String>,
 }
 
+impl Processes {
+    pub(super) fn label_calls(&self, runs: &mut [ToolRun]) {
+        for run in runs {
+            if !matches!(
+                run.tool.as_str(),
+                "process_wait" | "process_output" | "process_status" | "process_stop"
+            ) {
+                continue;
+            }
+
+            if let Some(id) = run.arguments.get("process_id").and_then(|id| id.as_str())
+                && let Some(view) = self.views.iter().find(|view| view.id == id)
+            {
+                let name = crate::activity::process_name(view)
+                    .lines()
+                    .next()
+                    .unwrap_or_default();
+                if run.title != name {
+                    name.clone_into(&mut run.title);
+                    run.generation = run.generation.wrapping_add(1);
+                }
+            }
+        }
+    }
+}
+
 impl AppState {
     pub(crate) fn apply_process_reply(&mut self, reply: Versioned<ProcessReply>) {
         if !self.session_gates.processes.accepts(reply.epoch()) {
@@ -48,6 +74,7 @@ impl AppState {
             ProcessSnapshot::Pending => self.processes.loaded = false,
             ProcessSnapshot::Loaded { processes } => {
                 self.processes.views = processes;
+                self.processes.label_calls(&mut self.tools.runs);
                 self.processes.loaded = true;
                 crate::activity::Activity::remember_selection(self);
             }

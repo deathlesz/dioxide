@@ -50,7 +50,7 @@ Optional warming sends billable requests while the interactive session is idle. 
 
 ## D06 — Tools and processes
 
-Each Bash call starts fresh. Background processes survive turns and session switches, not app exit. Output stays in a bounded memory buffer. Read it with `/process`, `process_output` or `process_wait`. Progress isn't journaled. A natural exit records a notice with up to 2 KiB of output. A background Bash call may carry a short display name while keeping its stable process id and original command.
+Each Bash call starts fresh. Background processes survive turns and session switches, not app exit. Activity and `/process` show only jobs started in the current session scope; `process_list` still lists older jobs. Output stays in a bounded memory buffer. Read it with `/process`, `process_output` or `process_wait`. Progress isn't journaled. A natural exit records a notice with up to 2 KiB of output. A background Bash call may carry a short display name while keeping its stable process id and original command. The TUI uses the name or command on wait, output, status and stop cards when available.
 
 `edit_file` matches all replacements against the original. Ambiguous or overlapping edits fail without writing.
 

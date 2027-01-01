@@ -670,6 +670,7 @@ impl AppState {
         scope: Option<ScopedCallId>,
     ) {
         let anchor = self.transcript.entries.len();
+        let first_new = self.tools.runs.len();
 
         match scope {
             Some(scope) => self
@@ -677,6 +678,9 @@ impl AppState {
                 .start_scoped(scope, call_id, tool, arguments, anchor),
             None => self.tools.start(call_id, tool, arguments, anchor),
         }
+
+        self.processes
+            .label_calls(&mut self.tools.runs[first_new..]);
     }
 
     pub(super) fn record_tool_progress(&mut self, call_id: &str, chunk: &str, truncated: bool) {

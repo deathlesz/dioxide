@@ -1113,6 +1113,62 @@ mod tests {
     }
 
     #[test]
+    fn process_cards_use_names_even_when_the_snapshot_arrives_late() {
+        use dx_core::event::AgentEvent;
+        use dx_core::tool::ToolStatus;
+
+        for tool in [
+            "process_wait",
+            "process_output",
+            "process_status",
+            "process_stop",
+        ] {
+            let mut state = fixture();
+            let mut row = state.processes.views.remove(0);
+            row.name = Some("unit tests".into());
+            let snapshot = Versioned::new(
+                0,
+                crate::bridge::ProcessSnapshot::Loaded {
+                    processes: vec![row],
+                },
+            );
+            let start = AgentEvent::ToolCallStarted {
+                parent_call_id: None,
+                call_id: "call".into(),
+                tool: tool.into(),
+                arguments: serde_json::json!({"process_id": "process-1"}),
+            };
+
+            if tool == "process_wait" {
+                state.apply_event(start);
+                state.apply_processes(snapshot);
+            } else {
+                state.apply_processes(snapshot);
+                state.apply_event(start);
+            }
+
+            assert_eq!(state.tools.runs[0].title, "unit tests");
+            assert_eq!(state.tools.runs[0].arguments["process_id"], "process-1");
+
+            state.apply_event(AgentEvent::ToolResult {
+                nested_arguments: None,
+                parent_call_id: None,
+                call_id: "call".into(),
+                tool: tool.into(),
+                status: ToolStatus::Ok,
+                content: "done".into(),
+                truncated: false,
+                process_id: Some("process-1".into()),
+                images: Vec::new(),
+                facts: None,
+            });
+            assert!(
+                matches!(state.transcript.entries.last(), Some(Entry::Tool { title, .. }) if title == "unit tests")
+            );
+        }
+    }
+
+    #[test]
     fn process_stop_state_clears_on_session_switch_and_resume() {
         // A new session switch drops an in-flight stop and its pending marker,
         // and a stale reply from the old session cannot block a new stop.
@@ -1136,6 +1192,7 @@ mod tests {
         assert!(state.activity.confirm.is_none());
         assert!(state.activity.stop_message.is_none());
         assert!(!state.activity.open);
+        assert!(!state.drawer_tabs().contains(&DownView::Processes));
         state.apply_process_reply(Versioned::new(
             0,
             ProcessReply::Stop {

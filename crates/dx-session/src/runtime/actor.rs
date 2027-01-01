@@ -449,7 +449,7 @@ async fn stop_managed_process(
         publisher,
         epoch,
         SessionTransition::Processes {
-            processes: session.processes.list(),
+            processes: session.processes.list_current(),
         },
     ));
     result.map(|_| ())
@@ -2239,7 +2239,7 @@ fn publish_watches(
         watches.publish_processes(
             epoch,
             ProcessesSnapshot {
-                processes: session.processes.list(),
+                processes: session.processes.list_current(),
             },
             force,
         );
@@ -2862,7 +2862,7 @@ impl ActorState {
         if !queued.is_empty() || self.queue.paused() {
             self.enqueue_queue_update();
         }
-        if !self.session.processes.list().is_empty() {
+        if !self.session.processes.list_current().is_empty() {
             self.enqueue_processes();
         }
         let stopped = crate::spawner::interrupted_members(&self.session.agents);
@@ -3824,7 +3824,7 @@ impl ActorState {
 
     fn enqueue_processes(&mut self) {
         let epoch = self.publisher.epoch();
-        let processes = self.session.processes.list();
+        let processes = self.session.processes.list_current();
         self.pending_publications
             .push_available(PendingPublication::transition(
                 &self.publisher,
@@ -5380,7 +5380,7 @@ impl ActorState {
             }
             ActorCommand::ProcessesSnapshot { reply: response } => {
                 let snapshot = ProcessesSnapshot {
-                    processes: self.session.processes.list(),
+                    processes: self.session.processes.list_current(),
                 };
                 reply(response, Ok(snapshot));
             }
@@ -8600,7 +8600,7 @@ impl ActiveTurns<'_> {
                 reply(
                     response,
                     Ok(ProcessesSnapshot {
-                        processes: self.session.processes.list(),
+                        processes: self.session.processes.list_current(),
                     }),
                 );
             }

@@ -532,6 +532,15 @@ impl ProcessManager {
             .collect()
     }
 
+    /// Session activity excludes older jobs, which remain accessible via `list`.
+    pub fn list_current(&self) -> Vec<ProcessSnapshot> {
+        self.lock_processes()
+            .values()
+            .filter(|managed| self.is_current_generation(managed.session_generation))
+            .map(|managed| managed.snapshot())
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.lock_processes().is_empty()
     }
@@ -1742,6 +1751,7 @@ mod tests {
             .expect("spawn");
 
         assert!(manager.is_current(&manager.snapshot(&after).expect("snapshot")));
+        assert!(matches!(manager.list_current().as_slice(), [row] if row.id == after));
         assert!(
             !manager.is_current(&manager.snapshot(&before).expect("snapshot")),
             "a later process made the earlier one current again"

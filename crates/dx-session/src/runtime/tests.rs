@@ -3786,6 +3786,20 @@ async fn process_watcher_tracks_start_and_stop_during_a_gated_turn() {
     let _ = collect_turn(ticket, &mut events, &mut received)
         .await
         .expect("turn completes");
+
+    handle
+        .new_session(None, None)
+        .await
+        .expect("switch session");
+    assert!(
+        handle
+            .processes_snapshot()
+            .await
+            .unwrap()
+            .processes
+            .is_empty()
+    );
+    assert!(processes.borrow().value.processes.is_empty());
     drop(handle);
 }
 

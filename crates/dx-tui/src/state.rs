@@ -1274,6 +1274,11 @@ impl AppState {
                 // new session gets the startup banner again.
                 let new_session = session_id != self.header.session_id;
                 let first_announcement = !new_session && self.applied_session_epochs() == 0;
+                if !first_announcement {
+                    // Clear old rows before the epoch gate installs any buffered snapshot.
+                    self.processes = Processes::default();
+                }
+
                 if new_session {
                     self.reset_for_session();
                     self.activity.reset();
@@ -1318,7 +1323,6 @@ impl AppState {
                     self.transcript.expanded = false;
                     // The old session's stop request and confirmation cannot
                     // apply to the resumed epoch.
-                    self.processes.pending_stop = None;
                     self.activity.pending = None;
                     self.activity.confirm = None;
                     self.activity.stop_message = None;
@@ -1411,12 +1415,7 @@ impl AppState {
         self.streams.reasoning_generation = self.streams.reasoning_generation.wrapping_add(1);
         self.streams.text_generation = self.streams.text_generation.wrapping_add(1);
         self.clear_tool_runs();
-        self.processes.buffers.clear();
-        self.processes.exits.clear();
-        // A stop request belongs to the session that sent it; the old reply is
-        // rejected by the session gate, so keeping its pending marker would
-        // block every later stop.
-        self.processes.pending_stop = None;
+
         // Child ids restart per session, so a kept tool name, step count, or clock
         // anchor would label the new session's member with the old one's work.
         self.agents.current.clear();
