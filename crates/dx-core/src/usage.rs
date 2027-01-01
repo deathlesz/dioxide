@@ -277,6 +277,34 @@ impl Decimal {
     }
 }
 
+/// Compact a usage count to one decimal place with a K, M or B suffix.
+pub fn compact_amount(value: u128) -> String {
+    for (base, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
+        // Promote 999.95K to 1M rather than displaying 1000K (likewise for M).
+        if value >= base - base / 20_000 {
+            let rounded = value / base * 10 + (value % base * 10 + base / 2) / base;
+            return if rounded.is_multiple_of(10) {
+                format!("{}{suffix}", rounded / 10)
+            } else {
+                format!("{}.{}{suffix}", rounded / 10, rounded % 10)
+            };
+        }
+    }
+    value.to_string()
+}
+
+/// Mark incomplete usage totals with `+` and missing readings with a dash.
+pub fn total_count(total: &Total<u64>) -> String {
+    match total.value() {
+        Some(value) => format!(
+            "{}{}",
+            compact_amount(value.into()),
+            if total.is_partial() { "+" } else { "" }
+        ),
+        None => "—".to_owned(),
+    }
+}
+
 /// Format an exact money amount for human-facing USD display.
 ///
 /// A known zero reads `$0.00`, a positive amount below one cent reads `<$0.01`,
@@ -643,6 +671,18 @@ mod tests {
 
         assert_eq!(total.value(), Some(15));
         assert!(!total.is_partial());
+    }
+
+    #[test]
+    fn compact_usage_preserves_partial_and_unknown_totals() {
+        let mut total = Total::default();
+        assert_eq!(super::total_count(&total), "—");
+
+        total.record(Some(12_345));
+        assert_eq!(super::total_count(&total), "12.3K");
+        total.record(None);
+        assert_eq!(super::total_count(&total), "12.3K+");
+        assert_eq!(super::compact_amount(999_950), "1M");
     }
 
     #[test]

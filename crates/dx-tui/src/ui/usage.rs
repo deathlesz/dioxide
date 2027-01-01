@@ -4,7 +4,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use dx_core::metrics::{ContextBucket, Purpose, ToolBreakdown, UsageSnapshotV1, UsageTotalsV1};
-use dx_core::usage::{Decimal, Total, format_usd};
+use dx_core::usage::{Decimal, Total, compact_amount, format_usd, total_count};
 
 use crate::bridge::{LimitStatus, LimitUnit, LimitsView};
 use crate::state::{AppState, UsagePanelData, UsagePanelScope, UsageSection};
@@ -466,22 +466,6 @@ fn push_totals_summary(
 
 fn compact_count(value: u64) -> String {
     compact_amount(value.into())
-}
-
-fn compact_amount(value: u128) -> String {
-    for (base, suffix) in [(1_000_000_000, "B"), (1_000_000, "M"), (1_000, "K")] {
-        // Promote 999.95K to 1M rather than displaying 1000K (likewise for M).
-        if value >= base - base / 20_000 {
-            let tenths = value * 10;
-            let rounded = (tenths + base / 2) / base;
-            return if rounded.is_multiple_of(10) {
-                format!("{}{suffix}", rounded / 10)
-            } else {
-                format!("{}.{}{suffix}", rounded / 10, rounded % 10)
-            };
-        }
-    }
-    value.to_string()
 }
 
 fn meter(tokens: u128, total: u128) -> String {
@@ -1001,17 +985,6 @@ fn context_bucket_label(bucket: ContextBucket) -> &'static str {
         ContextBucket::Summary => "Summary",
         ContextBucket::Other => "Other",
         ContextBucket::Excluded => "Excluded",
-    }
-}
-
-fn total_count(total: &Total<u64>) -> String {
-    match total.value() {
-        Some(value) => format!(
-            "{}{}",
-            compact_count(value),
-            if total.is_partial() { "+" } else { "" }
-        ),
-        None => "—".to_owned(),
     }
 }
 

@@ -293,12 +293,12 @@ pub async fn dispatch(
                 .result
                 .map_err(|_| "Session usage unavailable.")?
                 .totals;
-            let number = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |v| v.to_string());
+
             return Ok(format!(
                 "📈 **Session usage**\n\n**Requests:** {}\n**Input tokens:** {}\n**Output tokens:** {}",
-                totals.logical_requests,
-                number(totals.input_tokens.value()),
-                number(totals.output_tokens.value())
+                dx_core::usage::compact_amount(totals.logical_requests.into()),
+                dx_core::usage::total_count(&totals.input_tokens),
+                dx_core::usage::total_count(&totals.output_tokens)
             ));
         }
         "/process" => {
