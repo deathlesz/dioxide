@@ -9551,6 +9551,13 @@ async fn onboarding_authenticated_skip_reopen_reaches_models_without_reauthentic
     let remembered = fixture.home.path().join("state/dx/last_model.json");
     wait_for_file_contains(&remembered, "litellm:vendor/test-model").await;
 
+    // The model is persisted before the TUI leaves SelectingModel and accepts input.
+    assert!(
+        session.wait_for_visible("Onboarding complete", timeout),
+        "onboarding did not finish after authenticated reopen: {:?}",
+        session.text()
+    );
+
     session.send(b"hello after reopen\r");
     assert!(
         session.wait_for("REOPENED-ANSWER", timeout),
