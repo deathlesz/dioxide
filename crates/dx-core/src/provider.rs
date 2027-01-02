@@ -391,6 +391,20 @@ pub trait Provider: Send + Sync {
     /// Dropping the returned stream cancels the request; the agent records any
     /// already dispatched tool call as indeterminate instead of replaying it.
     fn stream(&self, request: ProviderRequest) -> ProviderStream;
+
+    /// Bind this provider to the immutable client and routing generation in
+    /// force now, when the provider has mutable routing state.
+    ///
+    /// Background work uses the snapshot so a credential or endpoint change
+    /// cannot redirect later chunks or let a stale result commit.
+    fn freeze(&self) -> Option<Arc<dyn Provider>> {
+        None
+    }
+
+    /// Whether a frozen snapshot still matches the live routing generation.
+    fn is_current(&self) -> bool {
+        true
+    }
 }
 
 /// Provider used by tests and by callers that only need core behavior.

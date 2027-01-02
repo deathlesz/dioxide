@@ -1,5 +1,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+fn next_conversation_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -223,7 +228,7 @@ impl Message {
 ///
 /// The journal records each message, and resuming a session replays those
 /// records back into this type.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Conversation {
     messages: Vec<Message>,
     /// Turn that recorded each message, when known. Journal replay restores
@@ -232,6 +237,36 @@ pub struct Conversation {
     /// with the conversation itself.
     #[serde(skip)]
     turns: Vec<u64>,
+    /// Changes whenever the message list changes, so cached work keyed on the
+    /// conversation cannot outlive an edit, append, or rewind.
+    #[serde(skip)]
+    revision: u64,
+    /// Distinguishes this conversation object from another carrying the same
+    /// messages, so a skipped-work cache never matches a fresh conversation.
+    #[serde(skip, default = "next_conversation_identity")]
+    identity: u64,
+}
+
+impl Default for Conversation {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+            turns: Vec::new(),
+            revision: 0,
+            identity: next_conversation_identity(),
+        }
+    }
+}
+
+impl Clone for Conversation {
+    fn clone(&self) -> Self {
+        Self {
+            messages: self.messages.clone(),
+            turns: self.turns.clone(),
+            revision: self.revision,
+            identity: next_conversation_identity(),
+        }
+    }
 }
 
 impl PartialEq for Conversation {
@@ -245,6 +280,10 @@ impl Eq for Conversation {}
 impl Conversation {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn identity(&self) -> u64 {
+        self.identity
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -269,6 +308,7 @@ impl Conversation {
         }
         self.messages.push(message);
         self.turns.push(turn);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn push(&mut self, message: Message) {
@@ -276,12 +316,23 @@ impl Conversation {
     }
 
     pub fn clear(&mut self) {
+        if !self.messages.is_empty() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.messages.clear();
         self.turns.clear();
     }
 
+    /// Changes whenever the message list changes.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Keep only the first `len` messages.
     pub fn truncate(&mut self, len: usize) {
+        if len < self.messages.len() {
+            self.revision = self.revision.wrapping_add(1);
+        }
         self.messages.truncate(len);
         if self.turns.len() > len {
             self.turns.truncate(len);

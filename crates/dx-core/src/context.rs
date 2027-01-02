@@ -110,6 +110,11 @@ impl Projection {
             );
         }
         let tail = &history[self.covered_messages.min(history.len())..];
+        let calls: std::collections::HashMap<_, _> = tail
+            .iter()
+            .flat_map(Message::tool_calls)
+            .map(|call| (call.id.as_str(), call))
+            .collect();
         let newest = tail
             .iter()
             .rposition(|m| m.role == Role::User && !crate::notice::is_notice(&m.text()))
@@ -144,9 +149,21 @@ impl Projection {
                         while !text.is_char_boundary(tail) {
                             tail += 1;
                         }
+                        let mut paths: Vec<&str> = Vec::new();
+                        if let Some(facts) = &result.facts {
+                            paths.extend(facts.files.iter().map(|file| file.path.as_str()));
+                        }
+                        if let Some(call) = calls.get(result.call_id.as_str()) {
+                            for key in ["path", "file_path"] {
+                                if let Some(path) = call.arguments.get(key).and_then(|v| v.as_str())
+                                {
+                                    paths.push(path);
+                                }
+                            }
+                        }
                         let evidence = text[head..tail]
                             .lines()
-                            .filter(|line| line.contains('/') || line.contains("error"))
+                            .filter(|line| is_evidence_line(line, &paths))
                             .collect::<Vec<_>>()
                             .join("\n");
                         let excerpt = format!(
@@ -165,6 +182,81 @@ impl Projection {
         }
         result
     }
+}
+
+/// Whether a middle line carries an error or a path worth preserving.
+///
+/// The middle of a large result is dropped, so the test has to be conservative:
+/// diagnostics are matched without case, Windows paths count as paths, and a
+/// file name with a line reference is recognized even without a separator.
+fn is_evidence_line(line: &str, paths: &[&str]) -> bool {
+    let lower = line.to_lowercase();
+
+    if [
+        "error",
+        "warning",
+        "failed",
+        "failure",
+        "fatal",
+        "panic",
+        "exception",
+        "denied",
+        "permission",
+        "traceback",
+        "cannot",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
+        return true;
+    }
+
+    if line.contains('/') || line.contains('\\') {
+        return true;
+    }
+
+    for path in paths {
+        let path = path.trim();
+        if path.is_empty() {
+            continue;
+        }
+        if line.contains(path) {
+            return true;
+        }
+        let name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty());
+        if name.is_some_and(|name| line.contains(name)) {
+            return true;
+        }
+    }
+
+    line.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '<' | '>'
+            )
+    })
+    .any(looks_like_file_reference)
+}
+
+fn looks_like_file_reference(token: &str) -> bool {
+    let token = token
+        .trim_end_matches(['.', ',', ':', ';', ')', ']'])
+        .split(':')
+        .next()
+        .unwrap_or("");
+    let Some((stem, extension)) = token.rsplit_once('.') else {
+        return false;
+    };
+
+    !stem.is_empty()
+        && !extension.is_empty()
+        && extension.len() <= 8
+        && extension.chars().all(|c| c.is_ascii_alphanumeric())
+        && extension.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 pub(crate) fn historical_user(message: &Message) -> Option<Message> {
@@ -327,11 +419,6 @@ impl ContextBudget {
 pub struct CompactionCut {
     /// Start of the verbatim suffix; this becomes `covered_messages`.
     pub cut: usize,
-    /// End of the ordinary history segment. Equal to `cut` unless the cut
-    /// splits a user turn.
-    pub history_end: usize,
-    /// Whether the cut lands inside the newest user turn.
-    pub split_turn: bool,
 }
 
 /// Find the boundary between summarized history and the verbatim suffix.
@@ -375,6 +462,15 @@ pub fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> Option<C
     {
         cut = first;
     }
+    // A delivery can append several input messages before the next model call.
+    // None of that pending batch may be summarized as completed history, even
+    // when the retention budget is zero: a skill, image, or second steer cannot
+    // be reconstructed from the summary.
+    let pending_start = messages
+        .iter()
+        .rposition(|message| message.role != Role::User)
+        .map_or(0, |index| index + 1);
+    cut = cut.min(pending_start);
     if cut == 0 {
         return None;
     }
@@ -385,22 +481,7 @@ pub fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> Option<C
         return None;
     }
 
-    let split_turn = messages.get(cut).is_some_and(|m| m.role == Role::Assistant)
-        && prefix.iter().any(|message| message.role == Role::User);
-    let history_end = if split_turn {
-        prefix
-            .iter()
-            .rposition(|message| message.role == Role::User)
-            .unwrap_or(0)
-    } else {
-        cut
-    };
-
-    Some(CompactionCut {
-        cut,
-        history_end,
-        split_turn: history_end < cut,
-    })
+    Some(CompactionCut { cut })
 }
 
 /// Estimate the request size from a projection over the conversation.
@@ -634,7 +715,6 @@ mod tests {
         let cut = compaction_cut(&messages, 1).expect("cut");
 
         assert!(cut.cut > 0);
-        assert!(cut.history_end <= cut.cut);
         assert!(
             messages[..cut.cut]
                 .iter()
@@ -771,9 +851,89 @@ mod tests {
         let cut = compaction_cut(&messages, 104).expect("cut");
 
         assert_eq!(messages[cut.cut].role, crate::message::Role::Assistant);
-        assert!(cut.split_turn);
-        assert!(cut.history_end < cut.cut);
-        assert_eq!(messages[cut.history_end].role, crate::message::Role::User);
+        assert_eq!(cut.cut, 5);
+    }
+
+    #[test]
+    fn pending_input_batch_is_kept_whole_at_every_retention() {
+        let pending_a = user("steer one");
+        let pending_b = user("steer two");
+        let mut history = vec![user("old"), assistant("done")];
+        history.push(pending_a.clone());
+        history.push(pending_b.clone());
+
+        let batch_tokens = estimate_messages(&history[2..]);
+        for keep in [0, 1, batch_tokens - 1, batch_tokens] {
+            let cut = compaction_cut(&history, keep).expect("cut");
+            assert_eq!(cut.cut, 2, "keep {keep}");
+        }
+
+        // An image/skill message followed by text is one live batch too.
+        let image = crate::content::ImageInput::new(
+            "image/png",
+            std::path::PathBuf::from("/state/shot.png"),
+            40,
+            30,
+            128,
+        );
+        let mut with_attachment = vec![user("old"), assistant("done")];
+        with_attachment.push(Message::user_with_images(
+            Some("look".to_owned()),
+            vec![image],
+        ));
+        with_attachment.push(
+            user("use the skill")
+                .with_skill_invocation(crate::event::SkillInvocation::new("audit", None), false),
+        );
+        with_attachment.push(user("then this"));
+        let batch_tokens = estimate_messages(&with_attachment[2..]);
+        for keep in [0, 1, batch_tokens - 1, batch_tokens] {
+            let cut = compaction_cut(&with_attachment, keep).expect("cut");
+            assert_eq!(cut.cut, 2, "keep {keep}");
+        }
+    }
+
+    #[test]
+    fn excerpts_keep_case_insensitive_errors_and_paths_without_slashes() {
+        let call = ToolCall::new("a", "read", json!({ "path": "Cargo.toml" }));
+        let output = format!(
+            "{}\nERROR: permission denied\nCargo.toml:12\nC:\\src\\lib.rs\n{}",
+            "x".repeat(5000),
+            "y".repeat(5000)
+        );
+        let history = vec![
+            user("work"),
+            Message::assistant(vec![Content::ToolCall(call.clone())]),
+            Message::tool_results([crate::ToolResult::new(
+                &call,
+                ToolStatus::Ok,
+                &output,
+                false,
+            )]),
+            user("next"),
+        ];
+        let projection = super::Projection {
+            covered_messages: 0,
+            summary: "summary".into(),
+            checkpoint: Some(super::Checkpoint {
+                read: 0,
+                replaced: 0,
+                retained: 3,
+                before: 100,
+                after: 80,
+                elapsed_ms: 0,
+                summary_chars: 7,
+                user_positions: Vec::new(),
+            }),
+        };
+        let projected = projection.messages(&history);
+        let excerpt = projected[2].results().next().unwrap();
+        assert!(excerpt.truncated);
+        assert!(excerpt.content.contains("ERROR: permission denied"));
+        assert!(excerpt.content.contains("Cargo.toml:12"));
+        assert!(excerpt.content.contains("C:\\src\\lib.rs"));
+        // Be sure the middle really was outside head and tail.
+        assert!(output.find("ERROR: permission denied").unwrap() > 2048);
     }
 
     #[test]

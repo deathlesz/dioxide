@@ -201,6 +201,17 @@ pub trait ContextCompactor: Send + Sync {
             <= limits.context_limit
     }
 
+    /// A compactor bound to the immutable route client and generation in force
+    /// now, when the implementation has mutable routing state.
+    fn freeze(&self) -> Option<Arc<dyn ContextCompactor>> {
+        None
+    }
+
+    /// Whether a frozen compactor still matches the live routing generation.
+    fn is_current(&self) -> bool {
+        true
+    }
+
     /// Summarize a complete, already validated conversation prefix.
     #[allow(clippy::too_many_arguments)]
     async fn summarize(

@@ -341,13 +341,29 @@ enum CompactionMode<'a> {
     Manual(&'a str),
 }
 
+type CompactionResult = Result<(CompactionOutput, usize), AgentError>;
+
 // Owned by one agent. Changing the route, session, projection or request settings invalidates it.
 struct Preparation {
+    /// Only the suffix from `covered` onward, so a speculative snapshot never
+    /// copies an already summarized prefix.
     snapshot: Arc<Vec<Message>>,
+    covered: usize,
+    end: usize,
     replace: usize,
     started: std::time::Instant,
-    task: tokio::task::JoinHandle<Result<(CompactionOutput, usize), AgentError>>,
+    task: tokio::task::JoinHandle<CompactionResult>,
     cancel: Option<tokio_util::sync::DropGuard>,
+    compactor: Arc<dyn ContextCompactor>,
+}
+
+/// Key for a no-savings skip. It names the conversation and its revision
+/// instead of retaining a copy of every message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SkippedCompaction {
+    conversation: u64,
+    revision: u64,
+    focus: String,
 }
 
 /// One compaction pass: the model that summarizes, the slice of the conversation
@@ -355,7 +371,9 @@ struct Preparation {
 struct CompactionJob<'a> {
     config: &'a AgentConfig,
     compactor: &'a dyn ContextCompactor,
+    /// Messages starting at absolute index `base`.
     messages: &'a [Message],
+    base: usize,
     previous: Option<&'a Projection>,
     covered: usize,
     replace: usize,
@@ -364,6 +382,70 @@ struct CompactionJob<'a> {
     limit: u64,
     accounting: &'a dyn CompactionAccounting,
     cancel: &'a CancellationToken,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_projection(
+    history: &[Message],
+    previous: Option<&Projection>,
+    tool_tokens: u64,
+    system_tokens: u64,
+    covered: usize,
+    replace: usize,
+    read_through: usize,
+    summary: &str,
+    elapsed_ms: u64,
+    limit: u64,
+    reserve: u64,
+) -> (Projection, u64, u64) {
+    let estimate = |projection: Option<&Projection>| {
+        estimate_projected_with_tools(history, projection, tool_tokens, system_tokens)
+    };
+    let before = estimate(previous);
+    let cut_index = covered + replace;
+    let mut projection = Projection {
+        summary: summary.to_owned(),
+        covered_messages: cut_index,
+        checkpoint: Some(crate::context::Checkpoint {
+            before,
+            after: 0,
+            replaced: replace,
+            read: read_through.saturating_sub(covered),
+            retained: history.len().saturating_sub(cut_index),
+            user_positions: Vec::new(),
+            summary_chars: summary.chars().count(),
+            elapsed_ms,
+        }),
+    };
+    let base = estimate(Some(&projection));
+    let available = limit.saturating_sub(reserve);
+    let mut room = (available / 4).min(20_000).min(
+        before
+            .min(available)
+            .saturating_sub(base.saturating_add(32)),
+    );
+    let meta = projection.checkpoint.as_mut().expect("new checkpoint");
+    for (i, message) in history[..cut_index.min(history.len())]
+        .iter()
+        .enumerate()
+        .rev()
+    {
+        if let Some(user) = crate::context::historical_user(message) {
+            let size = crate::context::estimate_message(&user);
+            if size <= room {
+                meta.user_positions.push(i);
+                room -= size;
+            }
+        }
+    }
+    meta.user_positions.reverse();
+    let after = estimate(Some(&projection));
+    projection
+        .checkpoint
+        .as_mut()
+        .expect("new checkpoint")
+        .after = after;
+    (projection, before, after)
 }
 
 /// Journals the compaction work as it runs.
@@ -440,7 +522,11 @@ pub struct Agent {
     steps: AtomicU32,
     compactions: AtomicU64,
     preparation: Mutex<Option<Preparation>>,
-    skipped: Mutex<Option<(Vec<Message>, String)>>,
+    /// Cancelled preparation tasks kept only so their accounting settles and
+    /// shutdown can collect errors without the turn path awaiting them.
+    settling: Mutex<Vec<tokio::task::JoinHandle<CompactionResult>>>,
+    preparation_error: Mutex<Option<String>>,
+    skipped: Mutex<Option<SkippedCompaction>>,
     journal: Arc<dyn AgentJournal>,
     metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
@@ -1580,7 +1666,7 @@ impl Agent {
             && matches!(&outcome,Ok(result) if result.finish == TurnFinish::Stop)
             && !cancel.is_cancelled()
         {
-            self.prepare_checkpoint(conversation, events);
+            self.prepare_checkpoint(conversation, events).await;
         }
         outcome
     }
@@ -2977,8 +3063,34 @@ impl Agent {
             .take();
     }
 
+    async fn reap_finished_preparations(&self) -> Option<AgentError> {
+        let finished: Vec<_> = {
+            let mut settling = self.settling.lock().unwrap_or_else(|e| e.into_inner());
+            let mut finished = Vec::new();
+            let mut running = Vec::new();
+            for task in settling.drain(..) {
+                if task.is_finished() {
+                    finished.push(task);
+                } else {
+                    running.push(task);
+                }
+            }
+            *settling = running;
+            finished
+        };
+        let mut error = None;
+        for task in finished {
+            match task.await {
+                Ok(Err(found @ AgentError::Journal(_))) if error.is_none() => error = Some(found),
+                Ok(Err(AgentError::Journal(_))) | Ok(_) | Err(_) => {}
+            }
+        }
+        error
+    }
+
     /// Close the originating journal only after a cancelled attempt has settled.
     pub async fn drain_preparation(&self) -> Result<(), AgentError> {
+        let mut error = None;
         let pending = self
             .preparation
             .lock()
@@ -2986,15 +3098,39 @@ impl Agent {
             .take();
         if let Some(candidate) = pending {
             drop(candidate.cancel);
-            if let Err(error @ AgentError::Journal(_)) = candidate
-                .task
-                .await
-                .map_err(|error| AgentError::Journal(error.to_string()))?
-            {
-                return Err(error);
+            match candidate.task.await {
+                Ok(Err(found @ AgentError::Journal(_))) => error = Some(found),
+                Ok(_) => {}
+                Err(join) => error = Some(AgentError::Journal(join.to_string())),
             }
         }
-        Ok(())
+        let settling: Vec<_> = self
+            .settling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect();
+        for task in settling {
+            match task.await {
+                Ok(Err(found @ AgentError::Journal(_))) if error.is_none() => error = Some(found),
+                Ok(_) => {}
+                Err(join) if error.is_none() => error = Some(AgentError::Journal(join.to_string())),
+                Err(_) => {}
+            }
+        }
+        if let Some(message) = self
+            .preparation_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            && error.is_none()
+        {
+            error = Some(AgentError::Journal(message));
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     fn retention_budget(&self, limit: u64) -> ContextBudget {
@@ -3007,12 +3143,26 @@ impl Agent {
         budget
     }
 
-    fn prepare_checkpoint(&self, conversation: &Conversation, events: &EventEmitter) {
+    async fn prepare_checkpoint(&self, conversation: &Conversation, events: &EventEmitter) {
+        if let Some(AgentError::Journal(message)) = self.reap_finished_preparations().await {
+            *self
+                .preparation_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(message);
+        }
         let (Some(limit), Some(compactor)) =
             (self.config.model.context_limit, self.compactor.as_ref())
         else {
             return;
         };
+        if !self
+            .settling
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return;
+        }
         let mut slot = self.preparation.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() {
             return;
@@ -3028,6 +3178,15 @@ impl Agent {
             return;
         };
         let replace = covered + cut.cut;
+        // A prefix checkpoint cannot inherit a summary that has already read
+        // beyond the prefix. The foreground pass rebuilds from originals; a
+        // background snapshot keeps only the suffix, so skip this case.
+        if previous
+            .as_ref()
+            .is_some_and(|projection| projection.read_through() > replace)
+        {
+            return;
+        }
         let (tools, conditional) = self.offered_tools(&AgentId::new(self.config.agent_id.clone()));
         let tool_tokens = estimate_tools(&tools);
         let system_tokens = estimate_tokens(&format!("{}{}", self.system_prompt(), conditional));
@@ -3042,10 +3201,12 @@ impl Agent {
         if before <= estimate_messages(&messages[replace..]).saturating_add(32) {
             return;
         }
-        let snapshot = Arc::new(messages.to_vec());
+        let end = messages.len();
+        let snapshot = Arc::new(messages[covered..].to_vec());
         let input = Arc::clone(&snapshot);
         let config = self.config.clone();
-        let compactor = Arc::clone(compactor);
+        let frozen = compactor.freeze().unwrap_or_else(|| Arc::clone(compactor));
+        let frozen_for_job = Arc::clone(&frozen);
         let journal = Arc::clone(&self.journal);
         let measurement = self.measurement_context();
         let events = events.clone();
@@ -3062,8 +3223,9 @@ impl Agent {
             };
             Self::summarize_compaction(CompactionJob {
                 config: &config,
-                compactor: compactor.as_ref(),
+                compactor: frozen_for_job.as_ref(),
                 messages: &input,
+                base: covered,
                 previous: previous.as_ref(),
                 covered,
                 replace,
@@ -3077,10 +3239,13 @@ impl Agent {
         });
         *slot = Some(Preparation {
             snapshot,
+            covered,
+            end,
             replace,
             started: std::time::Instant::now(),
             task,
             cancel: Some(guard),
+            compactor: frozen,
         });
     }
 
@@ -3146,6 +3311,17 @@ impl Agent {
         if cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
+        if let Some(AgentError::Journal(message)) = self.reap_finished_preparations().await {
+            return Err(AgentError::Journal(message));
+        }
+        if let Some(message) = self
+            .preparation_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(AgentError::Journal(message));
+        }
         if let CompactionMode::Manual(focus) = mode {
             crate::compaction::validate_focus(focus, limit).map_err(AgentError::Compaction)?;
         }
@@ -3199,38 +3375,63 @@ impl Agent {
         let mut prepared = None;
         let mut started = std::time::Instant::now();
         if let Some(candidate) = pending {
+            let history = conversation.messages();
             let ready = candidate.cancel.is_some()
-                && candidate.task.is_finished()
                 && mode == CompactionMode::Automatic
-                && conversation.messages().starts_with(&candidate.snapshot);
-            drop(candidate.cancel);
-            match candidate.task.await {
-                Ok(Ok((output, read)))
-                    if ready
-                        && !output.summary.trim().is_empty()
-                        && candidate.replace > covered =>
-                {
-                    let projected =
-                        estimate_messages(&conversation.messages()[candidate.replace..])
-                            .saturating_add(estimate_tokens(&output.summary))
-                            .saturating_add(tool_tokens)
-                            .saturating_add(system_tokens);
-                    if projected < limit.saturating_sub(budget.reserve_tokens) {
-                        replace = candidate.replace - covered;
-                        started = candidate.started;
-                        prepared = Some((output, read));
+                && candidate.compactor.is_current()
+                && candidate.covered == covered
+                && candidate.replace > covered
+                && candidate.end <= history.len()
+                && history[candidate.covered..candidate.end].as_ref()
+                    == candidate.snapshot.as_slice();
+            if candidate.task.is_finished() {
+                drop(candidate.cancel);
+                match candidate.task.await {
+                    Ok(Ok((output, read))) if ready && !output.summary.trim().is_empty() => {
+                        let replace_relative = candidate.replace - covered;
+                        let (_, before, after) = render_projection(
+                            history,
+                            previous.as_ref(),
+                            tool_tokens,
+                            system_tokens,
+                            covered,
+                            replace_relative,
+                            read,
+                            &output.summary,
+                            candidate.started.elapsed().as_millis() as u64,
+                            limit,
+                            budget.reserve_tokens,
+                        );
+                        if after < before && after < limit.saturating_sub(budget.reserve_tokens) {
+                            replace = replace_relative;
+                            started = candidate.started;
+                            prepared = Some((output, read));
+                        }
                     }
+                    Ok(Err(error @ AgentError::Journal(_))) => return Err(error),
+                    _ => {}
                 }
-                Ok(Err(error @ AgentError::Journal(_))) => return Err(error),
-                _ => {}
+            } else {
+                // Foreground work never waits on cancelled preparation. Keep
+                // ownership so accounting can settle and shutdown can join it.
+                drop(candidate.cancel);
+                self.settling
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(candidate.task);
             }
         }
+        let skipped_key = SkippedCompaction {
+            conversation: conversation.identity(),
+            revision: conversation.revision(),
+            focus: focus.to_owned(),
+        };
         if self
             .skipped
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|(history, prior)| history == conversation.messages() && prior == focus)
+            == Some(&skipped_key)
         {
             return Ok(CompactionOutcome::NoSavings);
         }
@@ -3286,6 +3487,7 @@ impl Agent {
                 config: &self.config,
                 compactor: compactor.as_ref(),
                 messages: conversation.messages(),
+                base: 0,
                 previous: previous.as_ref(),
                 covered,
                 replace: cut_index,
@@ -3340,46 +3542,21 @@ impl Agent {
             return Err(AgentError::Compaction("empty summary; context kept".into()));
         }
         let history = conversation.messages();
-        let estimate = |p: Option<&Projection>| {
-            estimate_projected_with_tools(history, p, tool_tokens, system_tokens)
-        };
-        let before = estimate(previous.as_ref());
-        let mut projection = Projection {
-            summary: output.summary.clone(),
-            covered_messages: cut_index,
-            checkpoint: Some(crate::context::Checkpoint {
-                before,
-                after: 0,
-                replaced: replace,
-                read: read_through - covered,
-                retained: history.len() - cut_index,
-                user_positions: Vec::new(),
-                summary_chars: output.summary.chars().count(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            }),
-        };
-        let base = estimate(Some(&projection));
-        let available = limit.saturating_sub(budget.reserve_tokens);
-        let mut room = (available / 4).min(20_000).min(
-            before
-                .min(available)
-                .saturating_sub(base.saturating_add(32)),
+        let (projection, before, after) = render_projection(
+            history,
+            previous.as_ref(),
+            tool_tokens,
+            system_tokens,
+            covered,
+            replace,
+            read_through,
+            &output.summary,
+            started.elapsed().as_millis() as u64,
+            limit,
+            budget.reserve_tokens,
         );
-        let meta = projection.checkpoint.as_mut().expect("new checkpoint");
-        for (i, message) in history[..cut_index].iter().enumerate().rev() {
-            if let Some(user) = crate::context::historical_user(message) {
-                let size = crate::context::estimate_message(&user);
-                if size <= room {
-                    meta.user_positions.push(i);
-                    room -= size;
-                }
-            }
-        }
-        meta.user_positions.reverse();
-        let after = estimate(Some(&projection));
         if after >= before {
-            *self.skipped.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((history.to_vec(), focus.to_owned()));
+            *self.skipped.lock().unwrap_or_else(|e| e.into_inner()) = Some(skipped_key);
             events
                 .send(AgentEvent::CompactionFailed {
                     message: "Skipped compaction: checkpoint would not reduce estimated input"
@@ -3388,11 +3565,6 @@ impl Agent {
                 .await;
             return Ok(CompactionOutcome::NoSavings);
         }
-        projection
-            .checkpoint
-            .as_mut()
-            .expect("new checkpoint")
-            .after = after;
         let checkpoint = projection.checkpoint.clone();
         self.journal
             .record_compaction(&CompactionRecord {
@@ -3546,6 +3718,7 @@ impl Agent {
             config,
             compactor,
             messages,
+            base,
             previous,
             covered,
             replace,
@@ -3555,11 +3728,29 @@ impl Agent {
             accounting,
             cancel,
         } = job;
+        // A prefix checkpoint must not inherit a summary that has already seen
+        // past the prefix: that would present later conclusions as earlier
+        // facts and can keep rewound content alive. Rebuild from the original
+        // messages instead.
+        let (previous, covered, base) =
+            if previous.is_some_and(|projection| projection.read_through() > replace) {
+                if base != 0 {
+                    return Err(AgentError::Compaction(
+                        "a prefix checkpoint cannot be rebuilt from a suffix snapshot".to_owned(),
+                    ));
+                }
+                (None, 0, 0)
+            } else {
+                (previous, covered, base)
+            };
+        let total = base + messages.len();
+        let prefix_start = covered.saturating_sub(base);
+        let replace_at = replace.saturating_sub(base);
         let mut input: Vec<_> = previous
             .map(summary_message)
             .into_iter()
             .chain(
-                messages[covered..replace]
+                messages[prefix_start..replace_at]
                     .iter()
                     .cloned()
                     .filter_map(Message::without_continuation),
@@ -3567,16 +3758,16 @@ impl Agent {
             .collect();
         let prefix_len = input.len();
         input.extend(
-            messages[replace..]
+            messages[replace_at..]
                 .iter()
                 .cloned()
                 .filter_map(Message::without_continuation),
         );
-        let mut read = messages.len();
+        let mut read = total;
         loop {
-            debug_assert!(covered <= replace && replace <= read && read <= messages.len());
+            debug_assert!(covered <= replace && replace <= read && read <= total);
             let mut instructions =
-                crate::context::checkpoint_label(replace, read - replace, messages.len() - replace);
+                crate::context::checkpoint_label(replace, read - replace, total - replace);
             if !focus.is_empty() {
                 instructions.push_str("\nUser focus for this checkpoint only: ");
                 instructions.push_str(focus);
@@ -3773,6 +3964,8 @@ impl AgentBuilder {
             steps: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
             preparation: Mutex::default(),
+            settling: Mutex::default(),
+            preparation_error: Mutex::default(),
             skipped: Mutex::default(),
             journal: self.journal,
             metrics_sink: self.metrics_sink,
@@ -4879,5 +5072,536 @@ mod tests {
             Some(event_delivery.as_str()),
             "the journal and the live event describe one delivery"
         );
+    }
+
+    struct NoopAccounting;
+
+    #[async_trait]
+    impl CompactionAccounting for NoopAccounting {
+        async fn record_attempt(
+            &self,
+            _attempt: &ModelAttempt,
+        ) -> Result<(), crate::journal::JournalError> {
+            Ok(())
+        }
+
+        async fn record_usage(
+            &self,
+            _usage: &UsageRecord,
+        ) -> Result<(), crate::journal::JournalError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureCompactor {
+        input: Mutex<Vec<Message>>,
+    }
+
+    #[async_trait]
+    impl ContextCompactor for CaptureCompactor {
+        async fn summarize(
+            &self,
+            prefix: &[Message],
+            _model: &str,
+            _agent: &str,
+            _request_prefix: &str,
+            _limits: crate::compaction::CompactionLimits<'_>,
+            _accounting: &dyn CompactionAccounting,
+            _cancel: &CancellationToken,
+        ) -> Result<CompactionOutput, CompactionError> {
+            *self.input.lock().unwrap() = prefix.to_vec();
+            Ok(CompactionOutput {
+                summary: "new".into(),
+                chunks: 1,
+                truncated: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefix_checkpoint_rebuilds_when_the_previous_summary_read_past_it() {
+        let mut messages = Vec::new();
+        for index in 0..24 {
+            let padding = "p".repeat(200);
+            if index % 2 == 0 {
+                messages.push(Message::user_text(format!("msg {index} {padding}")));
+            } else {
+                messages.push(Message::assistant(vec![Content::text(format!(
+                    "answer {index} {padding} {}",
+                    if (16..20).contains(&index) {
+                        "DROPPED_MARKER"
+                    } else {
+                        ""
+                    }
+                ))]));
+            }
+        }
+        let previous = Projection {
+            summary: "previous saw DROPPED_MARKER".into(),
+            covered_messages: 10,
+            checkpoint: Some(crate::context::Checkpoint {
+                user_positions: vec![0],
+                read: 20,
+                replaced: 10,
+                retained: 14,
+                before: 100,
+                after: 90,
+                elapsed_ms: 0,
+                summary_chars: 27,
+            }),
+        };
+        let compactor = CaptureCompactor::default();
+        let config = AgentConfig::new("test/model", "system");
+        let cancel = CancellationToken::new();
+        let (output, read) = Agent::summarize_compaction(CompactionJob {
+            config: &config,
+            compactor: &compactor,
+            messages: &messages,
+            base: 0,
+            previous: Some(&previous),
+            covered: 10,
+            replace: 14,
+            focus: "",
+            request_prefix: "p",
+            limit: 2_000,
+            accounting: &NoopAccounting,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, 14);
+        assert_eq!(output.summary, "new");
+        {
+            let input = compactor.input.lock().unwrap();
+            assert_eq!(input.len(), 14);
+            assert!(
+                !input
+                    .iter()
+                    .any(|message| message.text().contains("DROPPED_MARKER"))
+            );
+            assert!(input.iter().any(|message| message.text().contains("msg 0")));
+        }
+        let projection = Projection {
+            summary: output.summary,
+            covered_messages: 14,
+            checkpoint: Some(crate::context::Checkpoint {
+                user_positions: Vec::new(),
+                read: 14,
+                replaced: 14,
+                retained: messages.len() - 14,
+                before: 100,
+                after: 90,
+                elapsed_ms: 0,
+                summary_chars: 3,
+            }),
+        };
+        assert_eq!(projection.read_through(), 14);
+        assert!(projection.valid_for(&messages));
+
+        // A compatible previous summary is still carried forward once.
+        let compatible = Projection {
+            summary: "previous within prefix".into(),
+            covered_messages: 10,
+            checkpoint: Some(crate::context::Checkpoint {
+                user_positions: Vec::new(),
+                read: 10,
+                replaced: 10,
+                retained: 14,
+                before: 100,
+                after: 90,
+                elapsed_ms: 0,
+                summary_chars: 22,
+            }),
+        };
+        let compactor = CaptureCompactor::default();
+        let (_, read) = Agent::summarize_compaction(CompactionJob {
+            config: &config,
+            compactor: &compactor,
+            messages: &messages,
+            base: 0,
+            previous: Some(&compatible),
+            covered: 10,
+            replace: 14,
+            focus: "",
+            request_prefix: "p",
+            limit: 100_000,
+            accounting: &NoopAccounting,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, 24);
+        {
+            let input = compactor.input.lock().unwrap();
+            assert!(input[0].text().contains("previous within prefix"));
+        }
+
+        // A covered prefix stays in the prior summary; only the suffix is held
+        // by a background snapshot.
+        let compactor = CaptureCompactor::default();
+        let suffix = &messages[10..];
+        let (_, read) = Agent::summarize_compaction(CompactionJob {
+            config: &config,
+            compactor: &compactor,
+            messages: suffix,
+            base: 10,
+            previous: Some(&compatible),
+            covered: 10,
+            replace: 14,
+            focus: "",
+            request_prefix: "p",
+            limit: 100_000,
+            accounting: &NoopAccounting,
+            cancel: &cancel,
+        })
+        .await
+        .unwrap();
+        assert_eq!(read, 24);
+        let input = compactor.input.lock().unwrap();
+        assert_eq!(input.len(), 1 + suffix.len());
+        assert!(input[0].text().contains("previous within prefix"));
+    }
+
+    struct CountingCompactor {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        summary: String,
+    }
+
+    #[async_trait]
+    impl ContextCompactor for CountingCompactor {
+        async fn summarize(
+            &self,
+            _prefix: &[Message],
+            _model: &str,
+            _agent: &str,
+            _request_prefix: &str,
+            _limits: crate::compaction::CompactionLimits<'_>,
+            _accounting: &dyn CompactionAccounting,
+            _cancel: &CancellationToken,
+        ) -> Result<CompactionOutput, CompactionError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(CompactionOutput {
+                summary: self.summary.clone(),
+                chunks: 1,
+                truncated: false,
+            })
+        }
+    }
+
+    struct BlockingCompactor {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        gate: std::sync::Arc<tokio::sync::Notify>,
+        cancelled: std::sync::Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ContextCompactor for BlockingCompactor {
+        async fn summarize(
+            &self,
+            _prefix: &[Message],
+            _model: &str,
+            _agent: &str,
+            _request_prefix: &str,
+            _limits: crate::compaction::CompactionLimits<'_>,
+            _accounting: &dyn CompactionAccounting,
+            cancel: &CancellationToken,
+        ) -> Result<CompactionOutput, CompactionError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 0 {
+                self.entered.notify_one();
+                self.gate.notified().await;
+                if cancel.is_cancelled() {
+                    self.cancelled
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(CompactionError::Cancelled);
+                }
+            }
+            Ok(CompactionOutput {
+                summary: "foreground".into(),
+                chunks: 1,
+                truncated: false,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_compaction_does_not_wait_for_cancelled_preparation() {
+        let mut config = AgentConfig::new("test/model", "system");
+        config.model.context_limit = Some(100_000);
+        config.model.max_output_tokens = None;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let mut agent = Agent::new(
+            std::sync::Arc::new(crate::provider::UnavailableProvider),
+            std::sync::Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(std::sync::Arc::new(BlockingCompactor {
+            calls: std::sync::Arc::clone(&calls),
+            entered: std::sync::Arc::clone(&entered),
+            gate: std::sync::Arc::clone(&gate),
+            cancelled: std::sync::Arc::clone(&cancelled),
+        }));
+        let mut conversation = Conversation::new();
+        while estimate_messages(conversation.messages()) < 76_000 {
+            conversation.push_user_text("u".repeat(5_000));
+            conversation.push(Message::assistant(vec![Content::text("a".repeat(5_000))]));
+        }
+        let (events, _rx) = bounded_channel();
+        let cancel = CancellationToken::new();
+        agent.prepare_checkpoint(&conversation, &events).await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+            .await
+            .expect("background preparation started");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            agent.compact(&conversation, 0, 0, &events, &cancel),
+        )
+        .await
+        .expect("foreground compaction must not wait for preparation")
+        .expect("foreground compaction succeeds");
+        assert_eq!(agent.projection().unwrap().summary, "foreground");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // A settling cancelled task blocks starting a duplicate background pass.
+        agent.prepare_checkpoint(&conversation, &events).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        gate.notify_one();
+        agent.drain_preparation().await.unwrap();
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_non_shrinking_candidate_falls_back_to_a_newer_foreground_cut() {
+        let mut config = AgentConfig::new("test/model", "system");
+        config.model.context_limit = Some(40_000);
+        config.model.max_output_tokens = None;
+        config.keep_recent_tokens = 320;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut agent = Agent::new(
+            std::sync::Arc::new(crate::provider::UnavailableProvider),
+            std::sync::Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(std::sync::Arc::new(CountingCompactor {
+            calls: std::sync::Arc::clone(&calls),
+            summary: "ok".into(),
+        }));
+        let mut conversation = Conversation::new();
+        for index in 0..3 {
+            conversation.push_user_text(format!("turn {index} {}", "u".repeat(600)));
+            conversation.push(Message::assistant(vec![Content::text("a".repeat(600))]));
+        }
+        let history = conversation.messages().to_vec();
+        let output = CompactionOutput {
+            summary: "too large".repeat(1_000),
+            chunks: 1,
+            truncated: false,
+        };
+        let read = history.len();
+        let task = tokio::spawn(async move { Ok((output, read)) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        agent.preparation.lock().unwrap().replace(Preparation {
+            snapshot: std::sync::Arc::new(history.clone()),
+            covered: 0,
+            end: history.len(),
+            replace: 2,
+            started: std::time::Instant::now(),
+            task,
+            cancel: Some(CancellationToken::new().drop_guard()),
+            compactor: std::sync::Arc::new(CountingCompactor {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                summary: "candidate".into(),
+            }),
+        });
+        let (events, _rx) = bounded_channel();
+        let cancel = CancellationToken::new();
+        agent
+            .compact(&conversation, 0, 0, &events, &cancel)
+            .await
+            .unwrap();
+        let projection = agent.projection().unwrap();
+        assert_eq!(projection.summary, "ok");
+        assert_eq!(projection.covered_messages, 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_only_fits_before_checkpoint_framing_falls_back() {
+        let mut config = AgentConfig::new("test/model", "system");
+        config.model.context_limit = Some(10_000);
+        config.model.max_output_tokens = None;
+        config.keep_recent_tokens = 500;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut agent = Agent::new(
+            std::sync::Arc::new(crate::provider::UnavailableProvider),
+            std::sync::Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(std::sync::Arc::new(CountingCompactor {
+            calls: std::sync::Arc::clone(&calls),
+            summary: "ok".into(),
+        }));
+        let mut conversation = Conversation::new();
+        conversation.push_user_text("u".repeat(2_000));
+        conversation.push(Message::assistant(vec![Content::text("a".repeat(26_000))]));
+        for index in 0..4 {
+            conversation.push_user_text(format!("turn {index} {}", "t".repeat(3_600)));
+            conversation.push(Message::assistant(vec![Content::text("b".repeat(3_600))]));
+        }
+        let history = conversation.messages().to_vec();
+        let reserve: u64 = 2_500;
+        let available: u64 = 7_500;
+        let tail_tokens = estimate_messages(&history[2..]);
+        let mut bytes =
+            usize::try_from((available.saturating_sub(1) - tail_tokens).saturating_mul(4))
+                .unwrap_or(0);
+        let (summary, after) = loop {
+            let summary = "s".repeat(bytes);
+            let old = tail_tokens.saturating_add(estimate_tokens(&summary));
+            let (_, _, after) = render_projection(
+                &history,
+                None,
+                0,
+                0,
+                0,
+                2,
+                history.len(),
+                &summary,
+                0,
+                10_000,
+                reserve,
+            );
+            if old < available && after >= available {
+                break (summary, after);
+            }
+            if old >= available {
+                bytes = bytes.saturating_sub(4);
+            } else {
+                bytes += 4;
+            }
+        };
+        assert!(after >= available);
+        let output = CompactionOutput {
+            summary,
+            chunks: 1,
+            truncated: false,
+        };
+        let read = history.len();
+        let task = tokio::spawn(async move { Ok((output, read)) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        agent.preparation.lock().unwrap().replace(Preparation {
+            snapshot: std::sync::Arc::new(history.clone()),
+            covered: 0,
+            end: history.len(),
+            replace: 2,
+            started: std::time::Instant::now(),
+            task,
+            cancel: Some(CancellationToken::new().drop_guard()),
+            compactor: std::sync::Arc::new(CountingCompactor {
+                calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                summary: "candidate".into(),
+            }),
+        });
+        let (events, _rx) = bounded_channel();
+        let cancel = CancellationToken::new();
+        agent
+            .compact(&conversation, 0, 0, &events, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(agent.projection().unwrap().summary, "ok");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    struct StaleCompactor;
+
+    #[async_trait]
+    impl ContextCompactor for StaleCompactor {
+        fn is_current(&self) -> bool {
+            false
+        }
+
+        async fn summarize(
+            &self,
+            _prefix: &[Message],
+            _model: &str,
+            _agent: &str,
+            _request_prefix: &str,
+            _limits: crate::compaction::CompactionLimits<'_>,
+            _accounting: &dyn CompactionAccounting,
+            _cancel: &CancellationToken,
+        ) -> Result<CompactionOutput, CompactionError> {
+            panic!("a stale compactor must not summarize")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_candidate_from_a_stale_generation_is_not_adopted() {
+        let mut config = AgentConfig::new("test/model", "system");
+        config.model.context_limit = Some(40_000);
+        config.model.max_output_tokens = None;
+        config.keep_recent_tokens = 500;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut agent = Agent::new(
+            std::sync::Arc::new(crate::provider::UnavailableProvider),
+            std::sync::Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        agent.set_compactor(std::sync::Arc::new(CountingCompactor {
+            calls: std::sync::Arc::clone(&calls),
+            summary: "fresh".into(),
+        }));
+        let mut conversation = Conversation::new();
+        for index in 0..6 {
+            conversation.push_user_text(format!("turn {index} {}", "u".repeat(1_000)));
+            conversation.push(Message::assistant(vec![Content::text("a".repeat(1_000))]));
+        }
+        let history = conversation.messages().to_vec();
+        let output = CompactionOutput {
+            summary: "stale".into(),
+            chunks: 1,
+            truncated: false,
+        };
+        let read = history.len();
+        let task = tokio::spawn(async move { Ok((output, read)) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        agent.preparation.lock().unwrap().replace(Preparation {
+            snapshot: std::sync::Arc::new(history.clone()),
+            covered: 0,
+            end: history.len(),
+            replace: history.len() - 1,
+            started: std::time::Instant::now(),
+            task,
+            cancel: Some(CancellationToken::new().drop_guard()),
+            compactor: std::sync::Arc::new(StaleCompactor),
+        });
+        let (events, _rx) = bounded_channel();
+        let cancel = CancellationToken::new();
+        agent
+            .compact(&conversation, 0, 0, &events, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(agent.projection().unwrap().summary, "fresh");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -632,6 +632,22 @@ impl RoutingProvider {
         }
     }
 
+    /// The client and routing generation in force for one route now.
+    pub(crate) fn freeze_client(&self, route: Route) -> (Option<Arc<dyn Provider>>, u64) {
+        let clients = self
+            .clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (clients.entries.get(&route).cloned(), clients.generation)
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.clients
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .generation
+    }
+
     pub(crate) fn stream_with(&self, chosen: Route, request: ProviderRequest) -> ProviderStream {
         request.set_route(chosen.id());
         let provider = self
@@ -758,6 +774,63 @@ impl Provider for RouteSelector {
 
         self.routing.stream_with(route, request)
     }
+
+    fn freeze(&self) -> Option<Arc<dyn Provider>> {
+        let route = *self
+            .route
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (client, generation) = self.routing.freeze_client(route);
+
+        Some(Arc::new(FrozenRoute {
+            route,
+            client,
+            generation,
+            routing: Arc::clone(&self.routing),
+        }))
+    }
+}
+
+/// A route bound to one installed client and routing generation.
+///
+/// A credential or endpoint replacement increments the routing generation, so
+/// this snapshot refuses every later chunk instead of sending old preparation
+/// state to the replacement endpoint.
+struct FrozenRoute {
+    route: Route,
+    client: Option<Arc<dyn Provider>>,
+    generation: u64,
+    routing: Arc<RoutingProvider>,
+}
+
+#[async_trait]
+impl Provider for FrozenRoute {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        match &self.client {
+            Some(client) if self.is_current() => client.list_models().await,
+            Some(_) => Err(ProviderError::Other(
+                "provider routing changed before the snapshot was used".to_owned(),
+            )),
+            None => Err(unavailable(self.route)),
+        }
+    }
+
+    fn stream(&self, request: ProviderRequest) -> ProviderStream {
+        if !self.is_current() {
+            return error_stream(ProviderError::Other(
+                "provider routing changed before the snapshot was used".to_owned(),
+            ));
+        }
+        request.set_route(self.route.id());
+        match &self.client {
+            Some(client) => client.stream(request),
+            None => error_stream(unavailable(self.route)),
+        }
+    }
+
+    fn is_current(&self) -> bool {
+        self.generation == self.routing.generation()
+    }
 }
 
 /// Fetch one provider's catalog, tagging each model and turning a failure into
@@ -798,9 +871,13 @@ mod tests {
 
     use async_trait::async_trait;
     use dx_core::error::ProviderError;
-    use dx_core::provider::{ModelInfo, Provider, ProviderRequest, ProviderStream};
+    use dx_core::message::Message;
+    use dx_core::provider::{
+        CachePolicy, ModelInfo, Provider, ProviderRequest, ProviderStream, ReasoningEffort,
+    };
+    use futures_util::StreamExt;
 
-    use super::{Catalog, OPENCODE_GO, Route, RouteLimits, RoutingProvider};
+    use super::{Catalog, OPENCODE_GO, Route, RouteLimits, RouteSelector, RoutingProvider};
 
     /// A provider that serves a fixed catalog and reports which model a stream
     /// was asked for.
@@ -1352,5 +1429,85 @@ mod tests {
         assert!(!file.contains("fake-go-key"), "{file}");
         assert!(!path.to_string_lossy().contains("fake-go-key"));
         assert!(!file.contains(dx_opencode::DEFAULT_BASE_URL), "{file}");
+    }
+
+    struct RecordingProvider {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(Vec::new())
+        }
+
+        fn stream(&self, _request: ProviderRequest) -> ProviderStream {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    fn stream_request() -> ProviderRequest {
+        ProviderRequest {
+            model: "vendor/model".to_owned(),
+            system: String::new(),
+            messages: Arc::new(vec![Message::user_text("hello")]),
+            tools: Vec::new(),
+            supports_parallel_tool_calls: None,
+            max_output_tokens: None,
+            reasoning: ReasoningEffort::Default,
+            reasoning_value: None,
+            session_id: None,
+            cache_policy: CachePolicy::Disable,
+            automatic_retries: false,
+            measurement: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frozen_route_keeps_its_client_and_rejects_a_new_generation() {
+        let first_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let routing = Arc::new(RoutingProvider::from_clients(
+            Some(Arc::new(RecordingProvider {
+                calls: Arc::clone(&first_calls),
+            })),
+            None,
+        ));
+        let cell = Arc::new(std::sync::Mutex::new(Route::OpenRouter));
+        let selector = RouteSelector::new(Arc::clone(&routing), Arc::clone(&cell));
+        let frozen = selector.freeze().expect("routing freezes");
+        assert!(frozen.is_current());
+        let mut stream = frozen.stream(stream_request());
+        while stream.next().await.is_some() {}
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        routing.replace(
+            Route::OpenRouter,
+            Some((
+                Arc::new(RecordingProvider {
+                    calls: Arc::clone(&second_calls),
+                }),
+                None,
+            )),
+        );
+        assert!(!frozen.is_current());
+        let mut stream = frozen.stream(stream_request());
+        let mut errors = 0;
+        while let Some(item) = stream.next().await {
+            if item.is_err() {
+                errors += 1;
+            }
+        }
+        assert!(errors > 0, "the stale snapshot must refuse to dispatch");
+        assert_eq!(first_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let selector = RouteSelector::new(Arc::clone(&routing), cell);
+        let fresh = selector.freeze().expect("routing freezes");
+        assert!(fresh.is_current());
+        let mut stream = fresh.stream(stream_request());
+        while stream.next().await.is_some() {}
+        assert_eq!(second_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

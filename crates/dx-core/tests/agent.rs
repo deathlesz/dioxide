@@ -2508,7 +2508,19 @@ async fn compaction_commits_a_projection_only_after_success() {
     )));
 }
 
-struct PausedPreparation(Arc<AtomicUsize>);
+struct PausedPreparation {
+    calls: Arc<AtomicUsize>,
+    first: AtomicBool,
+}
+
+impl PausedPreparation {
+    fn new(calls: Arc<AtomicUsize>) -> Self {
+        Self {
+            calls,
+            first: AtomicBool::new(true),
+        }
+    }
+}
 
 #[async_trait::async_trait]
 impl dx_core::ContextCompactor for PausedPreparation {
@@ -2522,27 +2534,22 @@ impl dx_core::ContextCompactor for PausedPreparation {
         _: &dyn dx_core::compaction::CompactionAccounting,
         cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
-        match self.0.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                cancel.cancelled().await;
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Err(dx_core::CompactionError::Cancelled)
-            }
-            2 => {
-                assert_eq!(prefix.len(), 21);
-                assert!(limits.instructions.contains("overlap"));
-                Err(dx_core::CompactionError::Overflow)
-            }
-            3 => {
-                assert!(prefix.len() < 21);
-                assert!(limits.instructions.contains("Not current status"));
-                Ok(dx_core::CompactionOutput {
-                    summary: "fallback".into(),
-                    chunks: 1,
-                    truncated: false,
-                })
-            }
-            _ => panic!("overlapping or repeated summary"),
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.first.swap(false, Ordering::SeqCst) {
+            cancel.cancelled().await;
+            return Err(dx_core::CompactionError::Cancelled);
+        }
+        if limits.instructions.contains("overlap") {
+            assert_eq!(prefix.len(), 21);
+            Err(dx_core::CompactionError::Overflow)
+        } else {
+            assert!(prefix.len() < 21);
+            assert!(limits.instructions.contains("Not current status"));
+            Ok(dx_core::CompactionOutput {
+                summary: "fallback".into(),
+                chunks: 1,
+                truncated: false,
+            })
         }
     }
 }
@@ -2581,7 +2588,7 @@ async fn background_compaction_only_commits_on_an_append_only_trigger() {
             }),
         }));
         if paused {
-            agent.set_compactor(Arc::new(PausedPreparation(called.clone())));
+            agent.set_compactor(Arc::new(PausedPreparation::new(called.clone())));
         }
         let (events, _rx) = bounded_channel();
         let cancel = CancellationToken::new();
@@ -2599,7 +2606,7 @@ async fn background_compaction_only_commits_on_an_append_only_trigger() {
         agent.run(&mut history, &events, &cancel).await.unwrap();
         let projection = agent.projection().unwrap();
         if paused {
-            assert_eq!(called.load(Ordering::SeqCst), 4);
+            assert_eq!(called.load(Ordering::SeqCst), 3);
             assert_eq!(projection.summary, "fallback");
             assert_eq!(projection.read_through(), projection.covered_messages);
         } else {
