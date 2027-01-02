@@ -19,7 +19,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # The workspace's rust-version; the Dockerfile's builder image matches it.
-  RUST_TOOLCHAIN: 1.90.0
+  RUST_TOOLCHAIN: 1.100.1
   # Host Bubblewrap tests must run here; the Nix builder cannot create
   # namespaces, so they skip in the `nix` job.
   DX_SANDBOX_TESTS: required

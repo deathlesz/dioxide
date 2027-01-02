@@ -9,13 +9,13 @@
 # seccomp and AppArmor profiles block; dx then refuses plan-mode commands
 # rather than running them unsandboxed.
 
-# Base images are pinned by tag and digest: Rust 1.90.0 (the workspace's
+# Base images are pinned by tag and digest: Rust 1.100.1 (the workspace's
 # rust-version, also pinned in CI) on Debian trixie. Update the tag and digest
 # together; `docker buildx imagetools inspect <image:tag>` prints the digest.
 
 # cargo-chef splits the build so the dependency layer is keyed only by the
 # manifests and Cargo.lock: a source edit reuses the cached dependencies.
-FROM lukemathwalker/cargo-chef:0.1.73-rust-1.90.0-trixie@sha256:079796cce6140c63cb92072aed233bfa4859a4384d3ecf02ea53626e1ad6bcfd AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-trixie@sha256:761e474e76551473eaee73408dae2b3c93752c9451a2b7ed654b15d3418f1b05 AS chef
 WORKDIR /src
 
 FROM chef AS planner

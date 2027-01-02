@@ -19,7 +19,7 @@
 
 ## Rust and dependencies
 
-- Workspace: Rust 2024 edition, MSRV 1.90. Prefer the flake toolchain when Nix is available (`nix develop -c ...` or `nix shell nixpkgs#<package> -c ...`); otherwise use rustup or the system toolchain with a matching `rust-version`, plus installed tools such as cargo-nextest, cargo-deny, rustfmt, clippy, and Bubblewrap as needed. If required tools or a toolchain are missing, ask the user to install them unless the user has explicitly allowed autonomous installation.
+- Workspace: Rust 2024 edition, MSRV 1.100.1. Prefer the flake toolchain when Nix is available (`nix develop -c ...` or `nix shell nixpkgs#<package> -c ...`); otherwise use rustup or the system toolchain with a matching `rust-version`, plus installed tools such as cargo-nextest, cargo-deny, rustfmt, clippy, and Bubblewrap as needed. If required tools or a toolchain are missing, ask the user to install them unless the user has explicitly allowed autonomous installation.
 - Shared dependencies belong in `[workspace.dependencies]`; crates opt in with `.workspace = true`. Use the latest compatible version.
 - `unsafe_code = "forbid"` is workspace policy. Ask before relaxing it; never add a local `allow`.
 - Prefer structured errors (`thiserror` enums, typed results) and propagate them. Do not silently drop failures or log sensitive values.
