@@ -137,9 +137,11 @@ pub(super) enum ActorCommand {
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     Compact {
+        focus: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
     CompactMember {
+        focus: String,
         agent: String,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
@@ -899,6 +901,7 @@ struct DeferredOrderedCommand {
 
 /// One `/compact` request waiting for the active turn to settle before it runs.
 struct PendingCompaction {
+    focus: String,
     reply: oneshot::Sender<Result<(), SessionError>>,
     hold: dx_core::CompactionHold,
     wake_hold: Option<dx_core::subagent::WakeHold>,
@@ -950,6 +953,7 @@ fn command_waits_for_compaction(session: &Session, command: &ActorCommand) -> bo
 }
 
 fn start_member_compaction(
+    focus: String,
     session: &Session,
     completion_tx: &mpsc::Sender<ActorCommand>,
     agent: String,
@@ -970,7 +974,7 @@ fn start_member_compaction(
             return;
         }
     };
-    let receiver = match agents.registry.compact_member(&id) {
+    let receiver = match agents.registry.compact_member_focused(&id, focus) {
         Ok(receiver) => receiver,
         Err(error) => {
             let _ = reply.send(Err(SessionError::InvalidInput(error)));
@@ -982,6 +986,9 @@ fn start_member_compaction(
     tokio::spawn(async move {
         let result = match receiver.await {
             Ok(Ok(dx_core::CompactionOutcome::Compacted)) => Ok(()),
+            Ok(Ok(dx_core::CompactionOutcome::NoSavings)) => Err(SessionError::InvalidInput(
+                "Skipped compaction: checkpoint would not reduce estimated input".into(),
+            )),
             Ok(Ok(dx_core::CompactionOutcome::NothingToCompact)) => {
                 Err(SessionError::InvalidInput(
                     "nothing to compact: no safe compactable prefix exists outside the retained \
@@ -2827,6 +2834,26 @@ async fn run_actor(mut state: ActorState) {
 }
 
 impl ActorState {
+    fn restored_entries(&self) -> Vec<dx_core::event::HistoryEntry> {
+        let mut entries = super::requests::history_entries_with_audit(
+            &self.session.conversation,
+            self.session.nested_audit.clone(),
+            &self.session.reasoning_history,
+        );
+        if let Some(projection) = self.session.agent.projection() {
+            entries.push(dx_core::event::HistoryEntry::checkpoint(projection));
+        }
+        entries
+    }
+
+    async fn drain_preparation(&mut self) -> Result<(), SessionError> {
+        self.session
+            .agent
+            .drain_preparation()
+            .await
+            .map_err(|error| SessionError::Storage(error.to_string()))
+    }
+
     fn enqueue_initial_publications(
         &mut self,
         queued: Vec<QueuedInput>,
@@ -2837,11 +2864,7 @@ impl ActorState {
             session_id: self.session_id.clone(),
         });
         self.enqueue_swarm_snapshot();
-        let entries = super::requests::history_entries_with_audit(
-            &self.session.conversation,
-            self.session.nested_audit.clone(),
-            &self.session.reasoning_history,
-        );
+        let entries = self.restored_entries();
         self.enqueue_transition(SessionTransition::HistoryRestored { entries });
         if !attachments.is_empty() {
             self.pending_publications.push_transitions(
@@ -3187,6 +3210,11 @@ impl ActorState {
     }
 
     async fn flush_and_close_session(&mut self, failure: &mut Option<TerminalFailure>) {
+        if let Err(error) = self.drain_preparation().await
+            && failure.is_none()
+        {
+            *failure = Some(TerminalFailure::from_error(error));
+        }
         if let Some(error) = self.collect_retired().await
             && failure.is_none()
         {
@@ -4011,11 +4039,7 @@ impl ActorState {
         self.session.nested_audit = audit;
         self.session.reasoning_history = reasoning;
 
-        let entries = super::requests::history_entries_with_audit(
-            &self.session.conversation,
-            self.session.nested_audit.clone(),
-            &self.session.reasoning_history,
-        );
+        let entries = self.restored_entries();
         self.enqueue_transition(SessionTransition::Rewound { entries, prompt });
         self.publish_watches_now();
 
@@ -4608,6 +4632,7 @@ impl ActorState {
     }
 
     async fn adopt_session(&mut self, adoption: Adoption) -> Result<(), SessionError> {
+        self.drain_preparation().await?;
         self.require_space(12)?;
         let old_epoch = self.publisher.epoch();
         let last_turn = adoption
@@ -4652,11 +4677,7 @@ impl ActorState {
             session_id: bound_id,
         });
         self.enqueue_swarm_snapshot();
-        let entries = super::requests::history_entries_with_audit(
-            &self.session.conversation,
-            self.session.nested_audit.clone(),
-            &self.session.reasoning_history,
-        );
+        let entries = self.restored_entries();
         self.enqueue_transition(SessionTransition::HistoryRestored { entries });
         self.pending_publications.push_batch(
             &self.publisher,
@@ -4848,7 +4869,16 @@ impl ActorState {
         Ok(())
     }
 
-    async fn compact_context(&mut self, cancel: CancellationToken) -> Result<(), SessionError> {
+    async fn compact_context(
+        &mut self,
+        cancel: CancellationToken,
+        focus: &str,
+    ) -> Result<(), SessionError> {
+        dx_core::compaction::validate_focus(
+            focus,
+            self.session.agent.config().model.context_limit.unwrap_or(0),
+        )
+        .map_err(SessionError::InvalidInput)?;
         if cancel.is_cancelled() {
             return Err(SessionError::Busy(
                 "compaction was cancelled; the context was kept".into(),
@@ -4890,7 +4920,7 @@ impl ActorState {
         let result = self
             .session
             .agent
-            .compact_now(&self.session.conversation, &emitter, &cancel)
+            .compact_focused(&self.session.conversation, &emitter, &cancel, focus)
             .await;
 
         match result {
@@ -4898,6 +4928,9 @@ impl ActorState {
                 self.warming.record_normal_activity(started);
                 Ok(())
             }
+            Ok(dx_core::CompactionOutcome::NoSavings) => Err(SessionError::InvalidInput(
+                "Skipped compaction: checkpoint would not reduce estimated input".into(),
+            )),
             Ok(dx_core::CompactionOutcome::NothingToCompact) => Err(SessionError::InvalidInput(
                 "nothing to compact: no safe compactable prefix exists outside the retained \
                  recent context"
@@ -5217,9 +5250,12 @@ impl ActorState {
                 }
                 reply(response, result);
             }
-            ActorCommand::Compact { reply: response } => {
+            ActorCommand::Compact {
+                focus,
+                reply: response,
+            } => {
                 let cancel = self.shutdown.begin_compaction();
-                let result = self.compact_context(cancel).await;
+                let result = self.compact_context(cancel, &focus).await;
                 self.shutdown.finish_compaction();
                 if result.is_ok() {
                     self.shutdown.rearm();
@@ -5227,10 +5263,11 @@ impl ActorState {
                 reply(response, result);
             }
             ActorCommand::CompactMember {
+                focus,
                 agent,
                 reply: response,
             } => {
-                start_member_compaction(&self.session, &self.completion_tx, agent, response);
+                start_member_compaction(focus, &self.session, &self.completion_tx, agent, response);
             }
             ActorCommand::CancelMemberCompaction {
                 agent,
@@ -6404,6 +6441,7 @@ impl ActorState {
 
         // Quiescence is irreversible. From here on a failed switch must
         // close the owner, not restart a watchdog on an abandoned roster.
+        self.drain_preparation().await?;
         let old_journal = self.session.journal.clone();
         self.btw.stop().await;
         self.warming.reset().await;
@@ -6526,11 +6564,7 @@ impl ActorState {
             session_id: self.session_id.clone(),
         });
         self.enqueue_swarm_snapshot();
-        let entries = super::requests::history_entries_with_audit(
-            &self.session.conversation,
-            self.session.nested_audit.clone(),
-            &self.session.reasoning_history,
-        );
+        let entries = self.restored_entries();
         self.enqueue_transition(SessionTransition::HistoryRestored { entries });
         if !usage.is_empty() {
             self.pending_publications.push_batch(
@@ -6784,7 +6818,7 @@ impl ActorState {
     /// Run a `/compact` that arrived while a turn was active after that turn settled.
     async fn run_pending_compaction(&mut self) {
         if let Some(pending) = self.pending_compaction.take() {
-            let result = self.compact_context(pending.cancel).await;
+            let result = self.compact_context(pending.cancel, &pending.focus).await;
             self.shutdown.finish_compaction();
             if result.is_ok() {
                 self.shutdown.rearm();
@@ -8340,8 +8374,16 @@ impl ActiveTurns<'_> {
                 });
                 reply(response, result);
             }
-            ActorCommand::Compact { reply: response } => {
-                if self.pending_compaction.is_some() {
+            ActorCommand::Compact {
+                focus,
+                reply: response,
+            } => {
+                if let Err(message) = dx_core::compaction::validate_focus(
+                    &focus,
+                    self.session.agent.config().model.context_limit.unwrap_or(0),
+                ) {
+                    reply(response, Err(SessionError::InvalidInput(message)));
+                } else if self.pending_compaction.is_some() {
                     reply(
                         response,
                         Err(SessionError::Busy("a compaction is already pending".into())),
@@ -8356,6 +8398,7 @@ impl ActiveTurns<'_> {
                         .as_ref()
                         .map(|agents| agents.registry.hold_wakes());
                     *self.pending_compaction = Some(PendingCompaction {
+                        focus,
                         reply: response,
                         hold,
                         wake_hold,
@@ -8364,10 +8407,11 @@ impl ActiveTurns<'_> {
                 }
             }
             ActorCommand::CompactMember {
+                focus,
                 agent,
                 reply: response,
             } => {
-                start_member_compaction(self.session, self.completion_tx, agent, response);
+                start_member_compaction(focus, self.session, self.completion_tx, agent, response);
             }
             ActorCommand::CancelMemberCompaction {
                 agent,
@@ -9486,12 +9530,18 @@ fn member_transcript_parts_with_failure(
     let failure = view.failure.or(fallback);
     let failure_message =
         failure.map(|failure| crate::children::bounded_failure_diagnostic(&failure.message));
-    let entries = super::requests::member_history_entries(
+    let mut entries = super::requests::member_history_entries(
         &view.conversation,
         view.nested_audit,
         &view.reasoning_history,
         failure_message.as_deref(),
     );
+    if let Some(projection) = view.projection {
+        entries.insert(
+            entries.len() - usize::from(failure_message.is_some()),
+            dx_core::event::HistoryEntry::checkpoint(projection),
+        );
+    }
     let boundary = dx_core::event::SnapshotBoundary::from_entries(records, &entries);
 
     Ok((entries, view.usage, boundary))

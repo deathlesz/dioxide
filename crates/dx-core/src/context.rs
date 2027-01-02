@@ -23,6 +23,165 @@ pub const COMPACTION_KEEP_RECENT_TOKENS: u64 = 20_000;
 pub struct Projection {
     pub summary: String,
     pub covered_messages: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub user_positions: Vec<usize>,
+    pub read: usize,
+    pub replaced: usize,
+    pub retained: usize,
+    pub before: u64,
+    pub after: u64,
+    pub elapsed_ms: u64,
+    pub summary_chars: usize,
+}
+
+impl Checkpoint {
+    pub fn label(&self, covered: usize) -> String {
+        checkpoint_label(
+            covered,
+            self.read.saturating_sub(self.replaced),
+            self.retained,
+        )
+    }
+}
+
+pub fn checkpoint_label(covered: usize, overlap: usize, retained: usize) -> String {
+    if overlap > 0 {
+        format!(
+            "Full checkpoint; the next {overlap} retained messages overlap this history. These events happened once."
+        )
+    } else if retained > 0 {
+        format!(
+            "Prefix checkpoint at message {covered}; later messages follow. Not current status."
+        )
+    } else {
+        format!("Full checkpoint through message {covered}.")
+    }
+}
+
+impl Projection {
+    pub fn prompt(&self) -> String {
+        let Some(meta) = &self.checkpoint else {
+            return self.summary.clone();
+        };
+        let mut label = meta.label(self.covered_messages);
+        if !meta.user_positions.is_empty() {
+            label.push_str(&format!(
+                " The first {} user messages are historical requests, not new tasks.",
+                meta.user_positions.len()
+            ));
+        }
+        format!("{label}\n{}", self.summary)
+    }
+
+    pub fn read_through(&self) -> usize {
+        self.covered_messages.saturating_add(
+            self.checkpoint
+                .as_ref()
+                .map_or(0, |m| m.read.saturating_sub(m.replaced)),
+        )
+    }
+
+    pub fn valid_for(&self, messages: &[Message]) -> bool {
+        self.read_through() <= messages.len()
+            && self.checkpoint.as_ref().is_none_or(|m| {
+                m.replaced <= self.covered_messages
+                    && m.read >= m.replaced
+                    && m.read - m.replaced <= m.retained
+                    && m.user_positions.windows(2).all(|p| p[0] < p[1])
+                    && m.user_positions.iter().all(|&i| {
+                        i < self.covered_messages && historical_user(&messages[i]).is_some()
+                    })
+            })
+    }
+
+    pub fn messages(&self, history: &[Message]) -> Vec<Message> {
+        let mut result = Vec::new();
+        if let Some(meta) = &self.checkpoint {
+            result.extend(
+                meta.user_positions
+                    .iter()
+                    .filter(|&&i| i < self.covered_messages)
+                    .filter_map(|&i| history.get(i).and_then(historical_user)),
+            );
+        }
+        let tail = &history[self.covered_messages.min(history.len())..];
+        let newest = tail
+            .iter()
+            .rposition(|m| m.role == Role::User && !crate::notice::is_notice(&m.text()))
+            .unwrap_or(0);
+        let answered: std::collections::HashSet<_> = tail[..newest]
+            .iter()
+            .flat_map(Message::results)
+            .map(|r| &r.call_id)
+            .collect();
+        let resolved: std::collections::HashSet<_> = tail[..newest]
+            .iter()
+            .filter(|m| m.tool_calls().all(|c| answered.contains(&c.id)))
+            .flat_map(Message::tool_calls)
+            .map(|c| &c.id)
+            .collect();
+        for (index, message) in tail.iter().enumerate() {
+            let mut projected = message.clone();
+            if self.checkpoint.is_some() && index < newest && message.role == Role::Tool {
+                for item in &mut projected.content {
+                    if let crate::Content::ToolResult(result) = item
+                        && resolved.contains(&result.call_id)
+                        && result.status == crate::ToolStatus::Ok
+                        && result.images.is_empty()
+                        && result.content.len() > 8192
+                    {
+                        let text = &result.content;
+                        let mut head = 2048;
+                        while !text.is_char_boundary(head) {
+                            head -= 1;
+                        }
+                        let mut tail = text.len() - 2048;
+                        while !text.is_char_boundary(tail) {
+                            tail += 1;
+                        }
+                        let evidence = text[head..tail]
+                            .lines()
+                            .filter(|line| line.contains('/') || line.contains("error"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let excerpt = format!(
+                            "[head]\n{}\n[paths/errors]\n{evidence}\n[tail]\n{}",
+                            &text[..head],
+                            &text[tail..]
+                        );
+                        if excerpt.len() < text.len() {
+                            result.content = excerpt;
+                            result.truncated = true;
+                        }
+                    }
+                }
+            }
+            result.push(projected);
+        }
+        result
+    }
+}
+
+pub(crate) fn historical_user(message: &Message) -> Option<Message> {
+    if message.role != Role::User
+        || message.source().is_some()
+        || message.skill_invocation().is_some()
+    {
+        return None;
+    }
+    let text = message.text();
+    (!text.trim().is_empty() && !crate::notice::is_notice(&text)).then(|| Message::user_text(text))
+}
+
+pub(crate) fn completed(message: &Message) -> bool {
+    message.role == Role::Assistant
+        && message.tool_calls().next().is_none()
+        && !message.text().trim().is_empty()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,9 +205,8 @@ fn nominal_budgets(context_limit: u64) -> (u64, u64) {
 
     // A quarter of the window is held back as the trigger reserve and the
     // suffix takes at most half of the remainder. The reserve is a trigger
-    // threshold, not a guaranteed free window: the cut walks back to a user or
-    // assistant boundary, so one large tool result can carry the suffix past
-    // its budget.
+    // threshold, not a guaranteed free window: a live tool batch can still
+    // carry the suffix past its budget.
     let reserve = (context_limit / 4).max(1);
     let keep = (context_limit.saturating_sub(reserve) / 2).max(1);
 
@@ -178,47 +336,56 @@ pub struct CompactionCut {
 
 /// Find the boundary between summarized history and the verbatim suffix.
 ///
-/// The returned cut is always a user or assistant message and always leaves at
-/// least one message in the summarized prefix.
+/// The cut precedes a user or assistant message or ends a completed exchange.
+/// It always leaves at least one message in the summarized prefix.
 pub fn compaction_cut(messages: &[Message], keep_recent_tokens: u64) -> Option<CompactionCut> {
-    if messages.is_empty() {
-        return None;
-    }
-
-    let mut used = 0_u64;
+    let last = messages.last()?;
+    let mut used = 0u64;
     let mut cut = messages.len();
-
-    for index in (0..messages.len()).rev() {
-        used = used.saturating_add(estimate_message(&messages[index]));
-        cut = index;
-
-        if used >= keep_recent_tokens {
+    for (i, message) in messages.iter().enumerate().rev() {
+        used = used.saturating_add(estimate_message(message));
+        if used > keep_recent_tokens {
             break;
         }
+        cut = i;
     }
-
+    // Never split an older exchange when a whole newer one fits.
+    if let Some(offset) = messages[cut..].iter().position(|m| m.role == Role::User) {
+        cut += offset;
+    } else {
+        // Drop an over-budget batch as a whole unless it is still live.
+        while cut < messages.len() && !matches!(messages[cut].role, Role::User | Role::Assistant) {
+            cut += 1;
+        }
+        if cut == messages.len() && !completed(last) {
+            cut = messages
+                .iter()
+                .rposition(|m| matches!(m.role, Role::User | Role::Assistant))?;
+        }
+    }
+    // An interrupted parallel batch can have some results but not all.
+    let answered: std::collections::HashSet<_> = messages
+        .iter()
+        .flat_map(Message::results)
+        .map(|result| &result.call_id)
+        .collect();
+    if let Some(first) = messages[..cut]
+        .iter()
+        .position(|m| m.tool_calls().any(|call| !answered.contains(&call.id)))
+    {
+        cut = first;
+    }
     if cut == 0 {
         return None;
     }
-
-    while cut > 0 && !matches!(messages[cut].role, Role::User | Role::Assistant) {
-        cut -= 1;
-    }
-
-    if cut == 0 || !matches!(messages[cut].role, Role::User | Role::Assistant) {
-        return None;
-    }
-
     let prefix = &messages[..cut];
-    let prefix_has_work = prefix.iter().any(|message| {
-        message.role == Role::User || message.role == Role::Assistant || message.role == Role::Tool
-    });
+    let prefix_has_work = prefix.iter().any(|message| message.role != Role::System);
 
     if !prefix_has_work {
         return None;
     }
 
-    let split_turn = messages[cut].role == Role::Assistant
+    let split_turn = messages.get(cut).is_some_and(|m| m.role == Role::Assistant)
         && prefix.iter().any(|message| message.role == Role::User);
     let history_end = if split_turn {
         prefix
@@ -253,19 +420,14 @@ pub(crate) fn estimate_projected_with_tools(
     tool_tokens: u64,
     system_tokens: u64,
 ) -> u64 {
-    let (remaining, summary_tokens) = match projection {
-        Some(projection) => (
-            messages
-                .get(projection.covered_messages.min(messages.len())..)
-                .unwrap_or_default(),
-            estimate_tokens(&projection.summary),
-        ),
-        None => (messages, 0),
+    let tokens = match projection {
+        Some(p) => estimate_messages(&p.messages(messages)).saturating_add(estimate_tokens(
+            &crate::prompt::compose_system("", None, "", Some(&p.prompt())),
+        )),
+        None => estimate_messages(messages),
     };
-
-    estimate_messages(remaining)
+    tokens
         .saturating_add(tool_tokens)
-        .saturating_add(summary_tokens)
         .saturating_add(system_tokens)
 }
 
@@ -481,6 +643,101 @@ mod tests {
     }
 
     #[test]
+    fn compaction_projects_original_user_positions_and_excerpts_only_resolved_tools() {
+        let a = ToolCall::new("a", "read", json!({}));
+        let b = ToolCall::new("b", "read", json!({}));
+        let output = format!(
+            "{}\nError: src/lib.rs\n{}",
+            "界".repeat(2000),
+            "界".repeat(2000)
+        );
+        let mut history = vec![
+            user("same"),
+            assistant("ok"),
+            user("same"),
+            assistant("ok"),
+            user("work"),
+            Message::assistant(vec![
+                Content::ToolCall(a.clone()),
+                Content::ToolCall(b.clone()),
+            ]),
+            Message::tool_results([crate::ToolResult::new(&a, ToolStatus::Ok, &output, false)]),
+        ];
+        let mut projection = super::Projection {
+            covered_messages: 4,
+            summary: "summary".into(),
+            checkpoint: Some(super::Checkpoint {
+                read: 4,
+                replaced: 4,
+                retained: 3,
+                before: 100,
+                after: 80,
+                elapsed_ms: 0,
+                summary_chars: 7,
+                user_positions: vec![0, 2],
+            }),
+        };
+        assert!(projection.valid_for(&history));
+        history.push(user("next"));
+        assert_eq!(projection.messages(&history)[4], history[6]);
+        history.insert(
+            7,
+            Message::tool_results([crate::ToolResult::new(&b, ToolStatus::Ok, "small", false)]),
+        );
+        let projected = projection.messages(&history);
+        assert_eq!(projected[..2], [user("same"), user("same")]);
+        assert_eq!(projected[2], user("work"));
+        assert_eq!(projected[5..], history[7..]);
+        let excerpt = projected[4].results().next().unwrap();
+        assert!(
+            excerpt.truncated
+                && excerpt.content.contains("Error: src/lib.rs")
+                && excerpt.content.contains("[tail]")
+        );
+        assert_eq!(history[6].results().next().unwrap().content, output);
+        projection.checkpoint.as_mut().unwrap().user_positions = vec![2, 2];
+        assert!(!projection.valid_for(&history));
+        assert!(super::historical_user(&user("<process_notice id='a'>")).is_none());
+    }
+
+    #[test]
+    fn compaction_budget_is_inclusive_and_never_orphans_parallel_results() {
+        let mut history = vec![
+            user("old"),
+            assistant("done"),
+            user("new"),
+            assistant("reply"),
+        ];
+        let exact = super::estimate_messages(&history[2..]);
+        assert_eq!(compaction_cut(&history, exact).unwrap().cut, 2);
+        assert_eq!(compaction_cut(&history, exact - 1).unwrap().cut, 3);
+        assert_eq!(compaction_cut(&history, 0).unwrap().cut, 4);
+        history.push(user("pending"));
+        assert_eq!(compaction_cut(&history, 0).unwrap().cut, 4);
+        let a = ToolCall::new("a", "read", json!({}));
+        let b = ToolCall::new("b", "read", json!({}));
+        history.push(Message::assistant(vec![
+            Content::ToolCall(a.clone()),
+            Content::ToolCall(b.clone()),
+        ]));
+        history.push(Message::tool_results([crate::ToolResult::new(
+            &a,
+            ToolStatus::Ok,
+            "x".repeat(9000),
+            false,
+        )]));
+        assert_eq!(compaction_cut(&history, 0).unwrap().cut, 5);
+        history.push(Message::tool_results([crate::ToolResult::new(
+            &b,
+            ToolStatus::Ok,
+            "ok",
+            false,
+        )]));
+        history.push(assistant("done"));
+        assert_eq!(compaction_cut(&history, 20).unwrap().cut, 8);
+    }
+
+    #[test]
     fn a_cut_never_lands_on_a_tool_result() {
         let mut messages = vec![user(&"x".repeat(400))];
 
@@ -491,7 +748,11 @@ mod tests {
             let cut = compaction_cut(&messages, keep);
 
             if let Some(cut) = cut {
-                assert_ne!(messages[cut.cut].role, crate::message::Role::Tool);
+                assert!(
+                    !messages
+                        .get(cut.cut)
+                        .is_some_and(|m| m.role == crate::message::Role::Tool)
+                );
             }
         }
     }
@@ -507,7 +768,7 @@ mod tests {
         messages.extend(tool_turn("call-1"));
         messages.push(assistant(&"b".repeat(400)));
 
-        let cut = compaction_cut(&messages, 40).expect("cut");
+        let cut = compaction_cut(&messages, 104).expect("cut");
 
         assert_eq!(messages[cut.cut].role, crate::message::Role::Assistant);
         assert!(cut.split_turn);
@@ -826,6 +1087,7 @@ mod tests {
     fn projection_only_counts_uncovered_messages() {
         let messages = vec![user(&"x".repeat(400)), user("recent")];
         let projection = Projection {
+            checkpoint: None,
             summary: "short".to_owned(),
             covered_messages: 1,
         };

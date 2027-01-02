@@ -1094,6 +1094,7 @@ pub enum MemberCommand {
     /// The registry sends this after cancelling any active turn; `hold` keeps
     /// that member's wakes buffered until the loop drops it.
     Compact {
+        focus: String,
         cancel: CancellationToken,
         hold: WakeHold,
         reply: oneshot::Sender<Result<CompactionOutcome, AgentError>>,
@@ -1674,6 +1675,14 @@ impl AgentRegistry {
         &self,
         id: &AgentId,
     ) -> Result<oneshot::Receiver<Result<CompactionOutcome, AgentError>>, String> {
+        self.compact_member_focused(id, String::new())
+    }
+
+    pub fn compact_member_focused(
+        &self,
+        id: &AgentId,
+        focus: String,
+    ) -> Result<oneshot::Receiver<Result<CompactionOutcome, AgentError>>, String> {
         let (reply, receiver) = oneshot::channel();
         let mut launch = None;
         let failed;
@@ -1693,6 +1702,7 @@ impl AgentRegistry {
                 }
                 _ => {}
             }
+            crate::compaction::validate_focus(&focus, entry.request.profile.context_limit)?;
             if entry.compacting {
                 return Err(format!("`{id}` is already compacting"));
             }
@@ -1746,6 +1756,7 @@ impl AgentRegistry {
 
             failed = commands
                 .send(MemberCommand::Compact {
+                    focus,
                     cancel,
                     hold,
                     reply,

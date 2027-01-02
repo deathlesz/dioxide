@@ -51,7 +51,7 @@ Send text or one image with an optional caption. Text steers active work while a
 • /plan · /code — switch modes
 • /model [route:model-id] — list or choose a model
 • /reasoning [level] — list or choose reasoning effort
-• /compact — summarize the conversation
+• /compact [instructions] — summarize the conversation
 • /usage — current session usage
 • /btw <question> — ask a side question
 • /fork · /handoff — branch or continue from a summary
@@ -217,7 +217,10 @@ pub async fn dispatch(
     let context = fresh(h.watch_context()).await?;
     let ctx = &context.value;
     if !arg.is_empty()
-        && !matches!(cmd, "/btw" | "/model" | "/reasoning" | "/swarm")
+        && !matches!(
+            cmd,
+            "/btw" | "/compact" | "/model" | "/reasoning" | "/swarm"
+        )
         && !cmd.starts_with("/skill:")
     {
         return Err("Unexpected argument. See /help.".into());
@@ -240,7 +243,7 @@ pub async fn dispatch(
         "/new" => return Err("Use /cancel or wait until idle before /new.".into()),
         "/code" => h.set_mode(Mode::Coding).await,
         "/plan" => h.set_mode(Mode::Plan).await,
-        "/compact" => h.compact().await,
+        "/compact" => h.compact_focused(arg.trim()).await,
         "/handoff" => h.handoff().await,
         "/fork" => h.fork().await,
         "/model" if arg.is_empty() => {

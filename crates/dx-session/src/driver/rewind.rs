@@ -38,7 +38,7 @@ pub(crate) fn retained_projection(
     projection: Option<dx_core::context::Projection>,
     kept: usize,
 ) -> Option<dx_core::context::Projection> {
-    projection.filter(|projection| projection.covered_messages <= kept)
+    projection.filter(|projection| projection.read_through() <= kept)
 }
 
 /// Parent tool calls a kept conversation still contains, keyed both by raw
@@ -218,6 +218,7 @@ mod tests {
     #[test]
     fn a_projection_covering_dropped_messages_is_discarded() {
         let projection = Some(Projection {
+            checkpoint: None,
             summary: "summary".to_owned(),
             covered_messages: 3,
         });

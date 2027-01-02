@@ -119,6 +119,7 @@ enum PendingKind {
         context_limit: u64,
     },
     CompactionFinished {
+        checkpoint: Option<dx_core::context::Checkpoint>,
         covered_messages: usize,
         summary: String,
         estimated_tokens: u64,
@@ -169,11 +170,13 @@ impl PendingEvent {
                 context_limit: *context_limit,
             },
             AgentEvent::CompactionFinished {
+                checkpoint,
                 covered_messages,
                 summary,
                 estimated_tokens,
                 ..
             } => PendingKind::CompactionFinished {
+                checkpoint: checkpoint.clone(),
                 covered_messages: *covered_messages,
                 summary: summary.clone(),
                 estimated_tokens: *estimated_tokens,
@@ -468,6 +471,7 @@ impl MemberView {
 
     fn apply_compaction_finished(
         &mut self,
+        checkpoint: Option<dx_core::context::Checkpoint>,
         covered_messages: usize,
         summary: String,
         estimated_tokens: u64,
@@ -475,6 +479,7 @@ impl MemberView {
         self.compacting = None;
         self.push(
             Entry::Compaction {
+                checkpoint,
                 covered_messages,
                 summary,
             },
@@ -1553,10 +1558,16 @@ impl AppState {
                     context_limit,
                 } => member.apply_compaction_started(estimated_tokens, context_limit),
                 PendingKind::CompactionFinished {
+                    checkpoint,
                     covered_messages,
                     summary,
                     estimated_tokens,
-                } => member.apply_compaction_finished(covered_messages, summary, estimated_tokens),
+                } => member.apply_compaction_finished(
+                    checkpoint,
+                    covered_messages,
+                    summary,
+                    estimated_tokens,
+                ),
                 PendingKind::CompactionFailed { message } => {
                     member.apply_compaction_failed(message)
                 }
@@ -1990,12 +2001,14 @@ impl AppState {
                 ));
             }
             AgentEvent::CompactionFinished {
+                checkpoint,
                 covered_messages,
                 summary,
                 estimated_tokens,
                 ..
             } => {
                 member.apply_compaction_finished(
+                    checkpoint.clone(),
                     *covered_messages,
                     summary.clone(),
                     *estimated_tokens,
@@ -2057,6 +2070,7 @@ mod tests {
 
     fn history(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role,
             text: text.to_owned(),
@@ -2077,6 +2091,7 @@ mod tests {
     /// A tool row the view replay produced: a call the member is still inside.
     fn unanswered(call_id: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: String::new(),
@@ -2097,6 +2112,7 @@ mod tests {
     /// A tool row the view replay produced: a call the journal already answered.
     fn answered(call_id: &str, content: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: content.to_owned(),
@@ -2257,6 +2273,7 @@ mod tests {
             agent: "a2".to_owned(),
             session_id: "session-1".to_owned(),
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 text: "posted #7, mentioning @coordinator.".to_owned(),
@@ -3567,6 +3584,7 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::CompactionFinished {
+                checkpoint: None,
                 covered_messages: 4,
                 summary_chars: 12,
                 summary: "kept context".to_owned(),
@@ -3578,7 +3596,7 @@ mod tests {
         assert!(member.compacting.is_none());
         assert!(member.transcript.entries.iter().any(|entry| matches!(
             entry,
-            Entry::Compaction { covered_messages: 4, summary } if summary == "kept context"
+            Entry::Compaction { covered_messages: 4, summary, .. } if summary == "kept context"
         )));
         assert_eq!(member.usage.context_used, Some(42));
         assert_eq!(state.status, "context compacted");
@@ -3629,6 +3647,7 @@ mod tests {
         state.apply_event(nested(
             "a2",
             AgentEvent::CompactionFinished {
+                checkpoint: None,
                 covered_messages: 8,
                 summary_chars: 12,
                 summary: "kept context".to_owned(),
@@ -3808,6 +3827,7 @@ mod tests {
 
     fn delivered_history(text: &str, delivery_id: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             delivery_id: Some(delivery_id.to_owned()),
             ..history(HistoryRole::Message, text)
@@ -4563,6 +4583,7 @@ mod tests {
         call: ScopedCallId,
     ) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: content.to_owned(),

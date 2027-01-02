@@ -282,6 +282,7 @@ fn history_entries_with_reasoning(
 
                 if message.source() == Some(dx_core::message::MessageSource::Swarm) {
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Swarm,
                         text: HistoryRole::SWARM_STARTED.to_owned(),
@@ -302,6 +303,7 @@ fn history_entries_with_reasoning(
                     });
                 } else if dx_core::notice::is_notice(&text) {
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Info,
                         text,
@@ -322,6 +324,7 @@ fn history_entries_with_reasoning(
                     });
                 } else if let Some(invocation) = message.skill_invocation() {
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Skill,
                         text,
@@ -342,6 +345,7 @@ fn history_entries_with_reasoning(
                     });
                 } else if message.source() == Some(dx_core::message::MessageSource::Delivered) {
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Message,
                         text,
@@ -363,6 +367,7 @@ fn history_entries_with_reasoning(
                 } else if !text.trim().is_empty() || message.has_images() {
                     let images = message.images().cloned().collect::<Vec<_>>();
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::User,
                         text: if text.trim().is_empty() {
@@ -393,6 +398,7 @@ fn history_entries_with_reasoning(
 
                 if !text.is_empty() {
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Assistant,
                         text,
@@ -455,6 +461,7 @@ fn history_entries_with_reasoning(
                         step_results[slot].consumed = true;
                         let result = step_results[slot].result;
                         entries.push(HistoryEntry {
+                            compaction: None,
                             nested_audit: Vec::new(),
                             role: HistoryRole::Tool,
                             text: result.content.clone(),
@@ -472,6 +479,7 @@ fn history_entries_with_reasoning(
                         });
                     } else {
                         entries.push(HistoryEntry {
+                            compaction: None,
                             nested_audit: Vec::new(),
                             role: HistoryRole::Tool,
                             text: String::new(),
@@ -511,6 +519,7 @@ fn history_entries_with_reasoning(
                         );
 
                         entries.push(HistoryEntry {
+                            compaction: None,
                             nested_audit: Vec::new(),
                             role: HistoryRole::Tool,
                             text: result.content.clone(),
@@ -542,6 +551,7 @@ fn history_entries_with_reasoning(
                         ScopedCallId::top_level(turn, result.call_id.as_str(), occurrence.ordinal);
 
                     entries.push(HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Tool,
                         text: result.content.clone(),
@@ -588,6 +598,7 @@ fn emit_reasoning_entries(
 
         if !item.text.trim().is_empty() {
             entries.push(HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Reasoning,
                 text: item.text.clone(),

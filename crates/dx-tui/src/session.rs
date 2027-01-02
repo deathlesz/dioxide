@@ -196,7 +196,7 @@ fn is_ordered_command(command: &TuiCommand) -> bool {
         | TuiCommand::ResumeSession(_)
         | TuiCommand::DeleteSession { .. }
         | TuiCommand::Fork
-        | TuiCommand::Compact
+        | TuiCommand::Compact(_)
         | TuiCommand::CompactMember { .. }
         | TuiCommand::Handoff
         | TuiCommand::Btw { .. }
@@ -244,8 +244,8 @@ fn start_next_ordered(
         return;
     };
     *ordered_compaction = match &next.command {
-        TuiCommand::Compact => Some(OrderedCompaction::Root),
-        TuiCommand::CompactMember { agent } => Some(OrderedCompaction::Member(agent.clone())),
+        TuiCommand::Compact(_) => Some(OrderedCompaction::Root),
+        TuiCommand::CompactMember { agent, .. } => Some(OrderedCompaction::Member(agent.clone())),
         _ => None,
     };
     *ordered_in_flight = Some(dispatch(
@@ -1330,9 +1330,11 @@ fn dispatch(
             },
             TuiCommand::LoadHistory => CommandOutcome::History(handle.prompt_history().await),
             TuiCommand::Fork => outcome_unit(handle.fork().await),
-            TuiCommand::Compact => CommandOutcome::Compaction(handle.compact().await),
-            TuiCommand::CompactMember { agent } => {
-                CommandOutcome::Compaction(handle.compact_member(agent).await)
+            TuiCommand::Compact(focus) => {
+                CommandOutcome::Compaction(handle.compact_focused(&focus).await)
+            }
+            TuiCommand::CompactMember { agent, focus } => {
+                CommandOutcome::Compaction(handle.compact_member_focused(agent, &focus).await)
             }
             TuiCommand::CancelMemberCompaction { agent } => {
                 outcome_unit(handle.cancel_member_compaction(agent).await)

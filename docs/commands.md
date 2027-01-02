@@ -70,7 +70,7 @@ Type `/` in the composer for completions, or `?` for the command palette/search 
 | `/new` | Start a new session |
 | `/resume [session-id]` | Open/resume a saved session; bare opens the session picker |
 | `/fork` | Copy the active conversation into an independent session |
-| `/compact` | Summarize older context now. Expand the **Compacted** row like a tool call to read the summary. Scrollback stays intact; the footer shows estimated context until the next usage report. |
+| `/compact [instructions]` | Cancel the target’s active turn and checkpoint completed work now. For example, `/compact preserve the DNS findings` focuses just this pass. Pending work and queued input remain available. Expand the **Compacted** row like a tool call to read the summary. Scrollback stays intact; the footer shows estimated context until the next usage report. |
 | `/latest` | Jump to the latest transcript output |
 | `/attach <path>` | Attach an image to the next prompt |
 | `/btw <question>` | Ask a side question without adding it to the conversation |

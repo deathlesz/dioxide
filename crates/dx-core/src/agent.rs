@@ -75,6 +75,8 @@ pub struct AgentModelProfile {
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
+    pub keep_recent_tokens: u64,
+    pub background_compaction: bool,
     pub model: AgentModelProfile,
     pub system_prompts: SystemPrompts,
     /// Per-turn model step limit. `None` means a turn is unbounded and only
@@ -103,6 +105,8 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub fn new(model: impl Into<String>, system: impl Into<String>) -> Self {
         Self {
+            keep_recent_tokens: crate::context::COMPACTION_KEEP_RECENT_TOKENS,
+            background_compaction: false,
             model: AgentModelProfile {
                 model: model.into(),
                 context_limit: None,
@@ -203,6 +207,8 @@ pub enum CompactionOutcome {
     Compacted,
     /// No safe compactable prefix existed; nothing changed.
     NothingToCompact,
+    /// A checkpoint would not reduce estimated input.
+    NoSavings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,19 +336,30 @@ impl BatchStop {
 
 /// Whether a compaction pass was triggered automatically or requested explicitly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CompactionMode {
+enum CompactionMode<'a> {
     Automatic,
-    Manual,
+    Manual(&'a str),
+}
+
+// Owned by one agent. Changing the route, session, projection or request settings invalidates it.
+struct Preparation {
+    snapshot: Arc<Vec<Message>>,
+    replace: usize,
+    started: std::time::Instant,
+    task: tokio::task::JoinHandle<Result<(CompactionOutput, usize), AgentError>>,
+    cancel: Option<tokio_util::sync::DropGuard>,
 }
 
 /// One compaction pass: the model that summarizes, the slice of the conversation
 /// it summarizes, and how its requests are identified.
 struct CompactionJob<'a> {
+    config: &'a AgentConfig,
     compactor: &'a dyn ContextCompactor,
     messages: &'a [Message],
     previous: Option<&'a Projection>,
     covered: usize,
-    cut: crate::context::CompactionCut,
+    replace: usize,
+    focus: &'a str,
     request_prefix: &'a str,
     limit: u64,
     accounting: &'a dyn CompactionAccounting,
@@ -422,6 +439,8 @@ pub struct Agent {
     /// a runtime can read how much work the cancel cut off.
     steps: AtomicU32,
     compactions: AtomicU64,
+    preparation: Mutex<Option<Preparation>>,
+    skipped: Mutex<Option<(Vec<Message>, String)>>,
     journal: Arc<dyn AgentJournal>,
     metrics_sink: Option<Arc<dyn MetricsSink>>,
     compactor: Option<Arc<dyn ContextCompactor>>,
@@ -891,9 +910,7 @@ impl Agent {
             self.system_prompt(),
             None,
             "",
-            projection
-                .as_ref()
-                .map(|projection| projection.summary.as_str()),
+            projection.as_ref().map(Projection::prompt).as_deref(),
         );
 
         self.build_side_request(system, messages)
@@ -913,9 +930,7 @@ impl Agent {
             self.system_prompt(),
             None,
             "",
-            projection
-                .as_ref()
-                .map(|projection| projection.summary.as_str()),
+            projection.as_ref().map(Projection::prompt).as_deref(),
         );
 
         Some(self.build_side_request(system, messages))
@@ -970,9 +985,7 @@ impl Agent {
             self.system_prompt(),
             notice.as_deref(),
             &conditional,
-            projection
-                .as_ref()
-                .map(|projection| projection.summary.as_str()),
+            projection.as_ref().map(Projection::prompt).as_deref(),
         );
         let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
 
@@ -1024,6 +1037,7 @@ impl Agent {
     /// mid-turn would change the advertised tool list under a request that is
     /// already in flight.
     pub fn set_tools(&mut self, tools: Arc<ToolRegistry>) {
+        self.invalidate_checkpoint();
         self.tools = tools;
         self.reset_discovery();
     }
@@ -1045,6 +1059,7 @@ impl Agent {
     }
 
     pub fn set_journal(&mut self, journal: Arc<dyn AgentJournal>) {
+        self.invalidate_checkpoint();
         self.journal = journal;
     }
 
@@ -1055,6 +1070,7 @@ impl Agent {
 
     /// Set the local session whose journal and metrics own this agent's records.
     pub fn set_owning_session_id(&mut self, session_id: impl Into<String>) {
+        self.invalidate_checkpoint();
         self.config.owning_session_id = session_id.into();
     }
 
@@ -1093,10 +1109,12 @@ impl Agent {
     /// The agent keeps no provider state beyond the handle, so a credential
     /// change never needs a rebuild of the running agent.
     pub fn set_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.invalidate_checkpoint();
         self.provider = provider;
     }
 
     pub fn set_compactor(&mut self, compactor: Arc<dyn ContextCompactor>) {
+        self.invalidate_checkpoint();
         self.compactor = Some(compactor);
     }
 
@@ -1111,6 +1129,7 @@ impl Agent {
     }
 
     pub fn set_projection(&self, projection: Option<Projection>) {
+        self.invalidate_checkpoint();
         *self
             .projection
             .lock()
@@ -1136,6 +1155,16 @@ impl Agent {
         events: &EventEmitter,
         cancel: &CancellationToken,
     ) -> Result<CompactionOutcome, AgentError> {
+        self.compact_focused(conversation, events, cancel, "").await
+    }
+
+    pub async fn compact_focused(
+        &self,
+        conversation: &Conversation,
+        events: &EventEmitter,
+        cancel: &CancellationToken,
+        focus: &str,
+    ) -> Result<CompactionOutcome, AgentError> {
         let caller = AgentId::new(self.config.agent_id.clone());
         let (tool_specs, conditional) = self.offered_tools(&caller);
         let system_for_estimate = format!("{}{}", self.system_prompt(), conditional);
@@ -1148,7 +1177,7 @@ impl Agent {
             system_tokens,
             events,
             cancel,
-            CompactionMode::Manual,
+            CompactionMode::Manual(focus.trim()),
         )
         .await
     }
@@ -1161,6 +1190,7 @@ impl Agent {
     /// effort back to `default`; the returned message explains the reset so the
     /// frontend can surface it.
     pub fn set_model_profile(&mut self, profile: AgentModelProfile) -> Option<String> {
+        self.invalidate_checkpoint();
         self.config.model = profile;
         self.warned_unknown_images.store(false, Ordering::Relaxed);
         self.clear_usage_baseline();
@@ -1188,6 +1218,7 @@ impl Agent {
     /// Providers that require a per-conversation identifier on the wire read it
     /// from every request, so a session switch must update it here.
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
+        self.invalidate_checkpoint();
         self.config.session_id = session_id.into();
         self.reset_discovery();
         self.clear_usage_baseline();
@@ -1198,6 +1229,7 @@ impl Agent {
     /// Local request records keep their own namespace so a switch to another
     /// session cannot reuse ids that already named requests in this process.
     pub fn set_request_namespace(&mut self, namespace: impl Into<String>) {
+        self.invalidate_checkpoint();
         self.config.request_namespace = namespace.into();
     }
 
@@ -1218,6 +1250,7 @@ impl Agent {
     /// models never leaves an unsupported level selected. The returned message
     /// reports that clamp so the frontend can surface it.
     pub fn set_reasoning_profile(&mut self, profile: ReasoningProfile) -> Option<String> {
+        self.invalidate_checkpoint();
         self.reasoning_profile = profile;
 
         let requested = self.reasoning_effort();
@@ -1242,6 +1275,7 @@ impl Agent {
     }
 
     pub fn set_reasoning_effort(&self, effort: ReasoningEffort) {
+        self.invalidate_checkpoint();
         *self
             .reasoning_effort
             .lock()
@@ -1254,6 +1288,7 @@ impl Agent {
     /// gate and the prompt but does not announce the change, because the
     /// conversation has no earlier mode to correct.
     pub fn set_mode(&mut self, mode: Mode) {
+        self.invalidate_checkpoint();
         if self.policy.mode() != mode {
             self.reset_discovery();
         }
@@ -1269,6 +1304,7 @@ impl Agent {
     /// cache. It is used when a deferred discovery step rebuilds the prompts
     /// from a wider tool list.
     pub fn set_system_prompts(&mut self, coding: String, plan: String) {
+        self.invalidate_checkpoint();
         self.config.system_prompts = SystemPrompts::ByMode { coding, plan };
     }
 
@@ -1540,6 +1576,12 @@ impl Agent {
         events.send(AgentEvent::TurnFinished { turn, reason }).await;
         self.journal.end_turn(turn);
         self.active_turn.store(0, Ordering::Relaxed);
+        if self.config.background_compaction
+            && matches!(&outcome,Ok(result) if result.finish == TurnFinish::Stop)
+            && !cancel.is_cancelled()
+        {
+            self.prepare_checkpoint(conversation, events);
+        }
         outcome
     }
 
@@ -1721,9 +1763,7 @@ impl Agent {
                     })
                     .await;
 
-                let summary = projection
-                    .as_ref()
-                    .map(|projection| projection.summary.as_str());
+                let summary = projection.as_ref().map(Projection::prompt);
                 let system = if mode_change.is_none() && summary.is_none() {
                     system_for_estimate.clone()
                 } else {
@@ -1731,7 +1771,7 @@ impl Agent {
                         self.system_prompt(),
                         mode_change.as_deref(),
                         &conditional,
-                        summary,
+                        summary.as_deref(),
                     )
                 };
                 let reasoning = self.reasoning_profile.clamp(self.reasoning_effort());
@@ -2883,12 +2923,28 @@ impl Agent {
 
             if baseline.message_index >= covered && baseline.message_index <= messages.len() {
                 let prefix = tool_tokens.saturating_add(system_tokens);
+                // A new user exchange can turn previously live tool output into excerpts.
+                let (old, new) = match &projection {
+                    Some(p)
+                        if p.checkpoint.is_some()
+                            && messages[baseline.message_index..]
+                                .iter()
+                                .any(|m| m.role == crate::message::Role::User) =>
+                    {
+                        (
+                            estimate_messages(&p.messages(&messages[..baseline.message_index])),
+                            estimate_messages(&p.messages(messages)),
+                        )
+                    }
+                    _ => (0, estimate_messages(&messages[baseline.message_index..])),
+                };
 
                 return baseline
                     .tokens
                     .saturating_add(prefix.saturating_sub(baseline.prefix_tokens))
                     .saturating_sub(baseline.prefix_tokens.saturating_sub(prefix))
-                    .saturating_add(estimate_messages(&messages[baseline.message_index..]));
+                    .saturating_add(new.saturating_sub(old))
+                    .saturating_sub(old.saturating_sub(new));
             }
         }
 
@@ -2904,6 +2960,130 @@ impl Agent {
     ///
     /// `None` means the request caps no output, so the compaction trigger keeps
     /// only its fixed reserve.
+    /// Discard in-memory work before replacing the request route or credentials.
+    pub fn invalidate_checkpoint(&self) {
+        // Cancel now but keep the handle until we can drain accounting errors.
+        if let Some(candidate) = self
+            .preparation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            candidate.cancel.take();
+        }
+        self.skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+
+    /// Close the originating journal only after a cancelled attempt has settled.
+    pub async fn drain_preparation(&self) -> Result<(), AgentError> {
+        let pending = self
+            .preparation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(candidate) = pending {
+            drop(candidate.cancel);
+            if let Err(error @ AgentError::Journal(_)) = candidate
+                .task
+                .await
+                .map_err(|error| AgentError::Journal(error.to_string()))?
+            {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn retention_budget(&self, limit: u64) -> ContextBudget {
+        let mut budget = ContextBudget::new(limit, self.output_budget());
+        let available = limit.saturating_sub(budget.reserve_tokens);
+        budget.keep_recent_tokens = self
+            .config
+            .keep_recent_tokens
+            .min(budget.keep_recent_tokens.max(available / 2));
+        budget
+    }
+
+    fn prepare_checkpoint(&self, conversation: &Conversation, events: &EventEmitter) {
+        let (Some(limit), Some(compactor)) =
+            (self.config.model.context_limit, self.compactor.as_ref())
+        else {
+            return;
+        };
+        let mut slot = self.preparation.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let budget = self.retention_budget(limit);
+        let previous = self.projection();
+        let covered = previous.as_ref().map_or(0, |p| p.covered_messages);
+        let messages = conversation.messages();
+        let Some(remaining) = messages.get(covered..) else {
+            return;
+        };
+        let Some(cut) = budget.cut_point(remaining) else {
+            return;
+        };
+        let replace = covered + cut.cut;
+        let (tools, conditional) = self.offered_tools(&AgentId::new(self.config.agent_id.clone()));
+        let tool_tokens = estimate_tools(&tools);
+        let system_tokens = estimate_tokens(&format!("{}{}", self.system_prompt(), conditional));
+        let used = self.estimated_context_tokens(conversation, tool_tokens, system_tokens);
+        let percent = self.config.model.compaction_threshold_percent;
+        if budget.should_compact_at(used, percent)
+            || !budget.should_compact_at(used.saturating_mul(10) / 9, percent)
+        {
+            return;
+        }
+        let before = estimate_projected_with_tools(messages, previous.as_ref(), 0, 0);
+        if before <= estimate_messages(&messages[replace..]).saturating_add(32) {
+            return;
+        }
+        let snapshot = Arc::new(messages.to_vec());
+        let input = Arc::clone(&snapshot);
+        let config = self.config.clone();
+        let compactor = Arc::clone(compactor);
+        let journal = Arc::clone(&self.journal);
+        let measurement = self.measurement_context();
+        let events = events.clone();
+        let cancel = CancellationToken::new();
+        let guard = cancel.clone().drop_guard();
+        let sequence = self.compactions.fetch_add(1, Ordering::Relaxed);
+        let request_prefix = format!("{}-compaction-{sequence}", config.request_namespace);
+        let task = tokio::spawn(async move {
+            let accounting = JournalCompactionAccounting {
+                journal: journal.as_ref(),
+                events: &events,
+                measurement,
+                turn: None,
+            };
+            Self::summarize_compaction(CompactionJob {
+                config: &config,
+                compactor: compactor.as_ref(),
+                messages: &input,
+                previous: previous.as_ref(),
+                covered,
+                replace,
+                focus: "",
+                request_prefix: &request_prefix,
+                limit,
+                accounting: &accounting,
+                cancel: &cancel,
+            })
+            .await
+        });
+        *slot = Some(Preparation {
+            snapshot,
+            replace,
+            started: std::time::Instant::now(),
+            task,
+            cancel: Some(guard),
+        });
+    }
+
     fn output_budget(&self) -> Option<u64> {
         self.config.model.max_output_tokens.map(u64::from)
     }
@@ -2952,17 +3132,23 @@ impl Agent {
         system_tokens: u64,
         events: &EventEmitter,
         cancel: &CancellationToken,
-        mode: CompactionMode,
+        mode: CompactionMode<'_>,
     ) -> Result<CompactionOutcome, AgentError> {
         let Some(limit) = self.config.model.context_limit else {
             return match mode {
                 CompactionMode::Automatic => Ok(CompactionOutcome::NothingToCompact),
-                CompactionMode::Manual => Err(AgentError::Compaction(
+                CompactionMode::Manual(_) => Err(AgentError::Compaction(
                     "the selected model has no known context window; no content was compacted"
                         .to_owned(),
                 )),
             };
         };
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if let CompactionMode::Manual(focus) = mode {
+            crate::compaction::validate_focus(focus, limit).map_err(AgentError::Compaction)?;
+        }
         let previous = self.projection();
         let Some(compactor) = &self.compactor else {
             let error = AgentError::Compaction(match mode {
@@ -2971,7 +3157,7 @@ impl Agent {
                      configured; no content was dropped"
                         .to_owned()
                 }
-                CompactionMode::Manual => {
+                CompactionMode::Manual(_) => {
                     "compaction is not configured; no content was dropped".to_owned()
                 }
             });
@@ -2982,7 +3168,7 @@ impl Agent {
                         .await?;
                     Ok(CompactionOutcome::NothingToCompact)
                 }
-                CompactionMode::Manual => Err(error),
+                CompactionMode::Manual(_) => Err(error),
             };
         };
 
@@ -2992,8 +3178,63 @@ impl Agent {
             .map(|projection| projection.covered_messages)
             .unwrap_or(0);
         let remaining = conversation.messages().get(covered..).unwrap_or_default();
-        let budget = ContextBudget::new(limit, self.output_budget());
-        let Some(cut) = budget.cut_point(remaining) else {
+        let budget = self.retention_budget(limit);
+        let mut replace = budget.cut_point(remaining).map_or(0, |cut| cut.cut);
+        if matches!(mode, CompactionMode::Manual(_))
+            && let Some(last) = remaining.iter().rposition(crate::context::completed)
+        {
+            replace = replace.max(
+                crate::context::compaction_cut(&remaining[..=last], 0).map_or(0, |cut| cut.cut),
+            );
+        }
+        let focus = match mode {
+            CompactionMode::Manual(text) => text,
+            CompactionMode::Automatic => "",
+        };
+        let pending = self
+            .preparation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let mut prepared = None;
+        let mut started = std::time::Instant::now();
+        if let Some(candidate) = pending {
+            let ready = candidate.cancel.is_some()
+                && candidate.task.is_finished()
+                && mode == CompactionMode::Automatic
+                && conversation.messages().starts_with(&candidate.snapshot);
+            drop(candidate.cancel);
+            match candidate.task.await {
+                Ok(Ok((output, read)))
+                    if ready
+                        && !output.summary.trim().is_empty()
+                        && candidate.replace > covered =>
+                {
+                    let projected =
+                        estimate_messages(&conversation.messages()[candidate.replace..])
+                            .saturating_add(estimate_tokens(&output.summary))
+                            .saturating_add(tool_tokens)
+                            .saturating_add(system_tokens);
+                    if projected < limit.saturating_sub(budget.reserve_tokens) {
+                        replace = candidate.replace - covered;
+                        started = candidate.started;
+                        prepared = Some((output, read));
+                    }
+                }
+                Ok(Err(error @ AgentError::Journal(_))) => return Err(error),
+                _ => {}
+            }
+        }
+        if self
+            .skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(history, prior)| history == conversation.messages() && prior == focus)
+        {
+            return Ok(CompactionOutcome::NoSavings);
+        }
+        if replace == 0 {
             // Nothing safe to summarize: the retention budget already covers the
             // whole remainder. That is not a failure, so the turn continues and
             // the provider bounds the request. Treating it as one would end a
@@ -3016,7 +3257,7 @@ impl Agent {
 
             return Ok(CompactionOutcome::NothingToCompact);
         };
-        let cut_index = covered + cut.cut;
+        let cut_index = covered + replace;
         let _compaction = self.compaction_status.hold();
         let _wake_hold = self.wake_registry.as_ref().map(AgentRegistry::hold_wakes);
 
@@ -3035,23 +3276,28 @@ impl Agent {
             measurement: self.measurement_context(),
             turn: match mode {
                 CompactionMode::Automatic => self.current_turn(),
-                CompactionMode::Manual => None,
+                CompactionMode::Manual(_) => None,
             },
         };
-        let output = match self
-            .summarize_compaction(CompactionJob {
+        let result = if let Some(prepared) = prepared {
+            Ok(prepared)
+        } else {
+            Self::summarize_compaction(CompactionJob {
+                config: &self.config,
                 compactor: compactor.as_ref(),
                 messages: conversation.messages(),
                 previous: previous.as_ref(),
                 covered,
-                cut,
+                replace: cut_index,
+                focus,
                 request_prefix: &request_prefix,
                 limit,
                 accounting: &accounting,
                 cancel,
             })
             .await
-        {
+        };
+        let (output, read_through) = match result {
             Ok(output) => output,
             Err(error) => {
                 return match mode {
@@ -3060,11 +3306,12 @@ impl Agent {
                             .await?;
                         Ok(CompactionOutcome::NothingToCompact)
                     }
-                    CompactionMode::Manual => Err(error),
+                    CompactionMode::Manual(_) => Err(error),
                 };
             }
         };
         let limits = crate::compaction::CompactionLimits {
+            instructions: "",
             context_limit: limit,
             max_output_tokens: self.config.model.max_output_tokens,
         };
@@ -3086,13 +3333,70 @@ impl Agent {
             truncated,
         };
 
-        let projection = Projection {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if output.summary.trim().is_empty() {
+            return Err(AgentError::Compaction("empty summary; context kept".into()));
+        }
+        let history = conversation.messages();
+        let estimate = |p: Option<&Projection>| {
+            estimate_projected_with_tools(history, p, tool_tokens, system_tokens)
+        };
+        let before = estimate(previous.as_ref());
+        let mut projection = Projection {
             summary: output.summary.clone(),
             covered_messages: cut_index,
+            checkpoint: Some(crate::context::Checkpoint {
+                before,
+                after: 0,
+                replaced: replace,
+                read: read_through - covered,
+                retained: history.len() - cut_index,
+                user_positions: Vec::new(),
+                summary_chars: output.summary.chars().count(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }),
         };
-
+        let base = estimate(Some(&projection));
+        let available = limit.saturating_sub(budget.reserve_tokens);
+        let mut room = (available / 4).min(20_000).min(
+            before
+                .min(available)
+                .saturating_sub(base.saturating_add(32)),
+        );
+        let meta = projection.checkpoint.as_mut().expect("new checkpoint");
+        for (i, message) in history[..cut_index].iter().enumerate().rev() {
+            if let Some(user) = crate::context::historical_user(message) {
+                let size = crate::context::estimate_message(&user);
+                if size <= room {
+                    meta.user_positions.push(i);
+                    room -= size;
+                }
+            }
+        }
+        meta.user_positions.reverse();
+        let after = estimate(Some(&projection));
+        if after >= before {
+            *self.skipped.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((history.to_vec(), focus.to_owned()));
+            events
+                .send(AgentEvent::CompactionFailed {
+                    message: "Skipped compaction: checkpoint would not reduce estimated input"
+                        .into(),
+                })
+                .await;
+            return Ok(CompactionOutcome::NoSavings);
+        }
+        projection
+            .checkpoint
+            .as_mut()
+            .expect("new checkpoint")
+            .after = after;
+        let checkpoint = projection.checkpoint.clone();
         self.journal
             .record_compaction(&CompactionRecord {
+                checkpoint: checkpoint.clone(),
                 summary: output.summary.clone(),
                 covered_messages: cut_index,
                 model: self.config.model.model.clone(),
@@ -3101,7 +3405,7 @@ impl Agent {
             .await
             .map_err(|error| AgentError::Journal(error.0))?;
 
-        if mode == CompactionMode::Manual {
+        if matches!(mode, CompactionMode::Manual(_)) {
             self.journal
                 .sync()
                 .await
@@ -3113,6 +3417,7 @@ impl Agent {
 
         events
             .send(AgentEvent::CompactionFinished {
+                checkpoint,
                 covered_messages: cut_index,
                 summary_chars: output.summary.chars().count(),
                 summary: output.summary,
@@ -3235,166 +3540,92 @@ impl Agent {
     }
 
     async fn summarize_compaction(
-        &self,
         job: CompactionJob<'_>,
-    ) -> Result<CompactionOutput, AgentError> {
+    ) -> Result<(CompactionOutput, usize), AgentError> {
         let CompactionJob {
+            config,
             compactor,
             messages,
             previous,
             covered,
-            cut,
+            replace,
+            focus,
             request_prefix,
             limit,
             accounting,
             cancel,
         } = job;
-        let history_end = covered + cut.history_end;
-        let cut_index = covered + cut.cut;
-        let mut summary = String::new();
-        let mut chunks = 0_u32;
-        let mut truncated = false;
-
-        if cut.split_turn && history_end > covered {
-            let mut segment = Vec::new();
-
-            if let Some(previous) = previous {
-                segment.push(summary_message(previous));
-            }
-
-            segment.extend_from_slice(&messages[covered..history_end]);
-
-            let output = self
-                .summarize_segment(
-                    compactor,
-                    segment,
-                    format!("{request_prefix}-history"),
-                    limit,
-                    accounting,
-                    cancel,
-                )
-                .await?;
-
-            summary = output.summary;
-            chunks = output.chunks;
-            truncated |= output.truncated;
-        }
-
-        if cut.split_turn {
-            let mut segment = Vec::new();
-
-            if summary.is_empty()
-                && let Some(previous) = previous
-            {
-                segment.push(summary_message(previous));
-            }
-
-            segment.extend_from_slice(&messages[history_end..cut_index]);
-
-            let output = self
-                .summarize_segment(
-                    compactor,
-                    segment,
-                    format!("{request_prefix}-turn"),
-                    limit,
-                    accounting,
-                    cancel,
-                )
-                .await?;
-
-            if summary.is_empty() {
-                summary = output.summary;
-            } else {
-                summary.push_str("\n\n");
-                summary.push_str(&output.summary);
-            }
-
-            chunks += output.chunks;
-            truncated |= output.truncated;
-        } else {
-            let mut segment = Vec::new();
-
-            if let Some(previous) = previous {
-                segment.push(summary_message(previous));
-            }
-
-            segment.extend_from_slice(&messages[covered..cut_index]);
-
-            let output = self
-                .summarize_segment(
-                    compactor,
-                    segment,
-                    format!("{request_prefix}-history"),
-                    limit,
-                    accounting,
-                    cancel,
-                )
-                .await?;
-
-            summary = output.summary;
-            chunks = output.chunks;
-            truncated |= output.truncated;
-        }
-
-        Ok(CompactionOutput {
-            summary,
-            chunks,
-            truncated,
-        })
-    }
-
-    async fn summarize_segment(
-        &self,
-        compactor: &dyn ContextCompactor,
-        prefix: Vec<Message>,
-        request_prefix: String,
-        limit: u64,
-        accounting: &dyn CompactionAccounting,
-        cancel: &CancellationToken,
-    ) -> Result<CompactionOutput, AgentError> {
-        // A summary is a derived request even when it targets the route that
-        // produced the state, so no compactor ever receives the opaque payload.
-        // The summary renderer keeps its own defense for the visible text.
-        let prefix = prefix
+        let mut input: Vec<_> = previous
+            .map(summary_message)
             .into_iter()
-            .filter_map(Message::without_continuation)
-            .collect::<Vec<_>>();
-        let limits = crate::compaction::CompactionLimits {
-            context_limit: limit,
-            max_output_tokens: self.config.model.max_output_tokens,
-        };
-
-        match compactor
-            .summarize(
-                &prefix,
-                &self.config.model.model,
-                &self.config.agent_id,
-                &request_prefix,
-                limits,
-                accounting,
-                cancel,
+            .chain(
+                messages[covered..replace]
+                    .iter()
+                    .cloned()
+                    .filter_map(Message::without_continuation),
             )
-            .await
-        {
-            Ok(output) => Ok(output),
-            // A user cancel ends the turn as cancelled, not as a failed turn.
-            Err(CompactionError::Cancelled) => Err(AgentError::Cancelled),
-            Err(CompactionError::Truncated) => Err(AgentError::Compaction(
-                "context summarization was truncated by the model output limit; the original \
-                 context was retained"
-                    .to_owned(),
-            )),
-            Err(CompactionError::Failed(message)) => Err(AgentError::Compaction(format!(
-                "{message}; the original context was retained"
-            ))),
-            Err(CompactionError::Journal(error)) => Err(AgentError::Journal(error.0)),
+            .collect();
+        let prefix_len = input.len();
+        input.extend(
+            messages[replace..]
+                .iter()
+                .cloned()
+                .filter_map(Message::without_continuation),
+        );
+        let mut read = messages.len();
+        loop {
+            debug_assert!(covered <= replace && replace <= read && read <= messages.len());
+            let mut instructions =
+                crate::context::checkpoint_label(replace, read - replace, messages.len() - replace);
+            if !focus.is_empty() {
+                instructions.push_str("\nUser focus for this checkpoint only: ");
+                instructions.push_str(focus);
+            }
+            let limits = crate::compaction::CompactionLimits {
+                instructions: &instructions,
+                context_limit: limit,
+                max_output_tokens: config.model.max_output_tokens,
+            };
+            let overlap = read > replace && prefix_len < input.len();
+            if overlap && !compactor.fits(&input, limits) {
+                input.truncate(prefix_len);
+                read = replace;
+                continue;
+            }
+            let id = format!(
+                "{request_prefix}-{}",
+                if overlap { "full" } else { "history" }
+            );
+            return match compactor
+                .summarize(
+                    &input,
+                    &config.model.model,
+                    &config.agent_id,
+                    &id,
+                    limits,
+                    accounting,
+                    cancel,
+                )
+                .await
+            {
+                Ok(output) => Ok((output, read)),
+                Err(CompactionError::Overflow) if overlap => {
+                    input.truncate(prefix_len);
+                    read = replace;
+                    continue;
+                }
+                Err(CompactionError::Cancelled) => Err(AgentError::Cancelled),
+                Err(CompactionError::Journal(error)) => Err(AgentError::Journal(error.0)),
+                Err(error) => Err(AgentError::Compaction(format!(
+                    "{error}; the original context was retained"
+                ))),
+            };
         }
     }
 
-    /// The messages a request carries: the conversation minus the prefix the
-    /// projection summary already covers.
+    /// Selected historical requests followed by the uncovered conversation.
     ///
-    /// The summary rides the system prompt instead (see [`with_summary`]), so a
+    /// The summary rides the system prompt instead (see [`compose_system`]), so a
     /// provider never sees it as a message and the projection the turn publishes
     /// for a side question is the same one the request sends.
     fn request_messages(
@@ -3404,12 +3635,7 @@ impl Agent {
         let messages = conversation.messages();
 
         match projection {
-            Some(projection) => Arc::new(
-                messages
-                    .get(projection.covered_messages.min(messages.len())..)
-                    .unwrap_or_default()
-                    .to_vec(),
-            ),
+            Some(projection) => Arc::new(projection.messages(messages)),
             None => Arc::new(messages.to_vec()),
         }
     }
@@ -3546,6 +3772,8 @@ impl AgentBuilder {
             reasoning_blocks: AtomicU64::new(0),
             steps: AtomicU32::new(0),
             compactions: AtomicU64::new(0),
+            preparation: Mutex::default(),
+            skipped: Mutex::default(),
             journal: self.journal,
             metrics_sink: self.metrics_sink,
             compactor: self.compactor,
@@ -3757,7 +3985,7 @@ fn answer_unreached(calls: &[ToolCall], results: &mut Vec<ToolResult>, reason: &
 fn summary_message(projection: &Projection) -> Message {
     Message::system_text(format!(
         "Previous conversation summary:\n{}",
-        projection.summary
+        projection.prompt()
     ))
 }
 

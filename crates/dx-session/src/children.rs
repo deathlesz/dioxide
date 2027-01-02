@@ -763,6 +763,8 @@ impl ChildFactory for SessionChildFactory {
         // worktree sections.
         let system = self.system_for_catalog(request, &role, &member_catalog);
         let mut config = AgentConfig::new(request.profile.model.clone(), system);
+        config.keep_recent_tokens = self.runtime.settings.compaction.retention();
+        config.background_compaction = self.runtime.settings.compaction.background;
 
         // The window and the budget come from the same model, so a child never
         // pairs a live window with the output budget of a model the parent left.
@@ -1151,10 +1153,10 @@ pub async fn run_member(
             // The lifetime ends when the member is removed or the registry is
             // abandoned. Either way the member is gone: nothing is reported,
             // because there is nobody left to report about it.
-            _ = handle.lifetime.cancelled() => return,
+            _ = handle.lifetime.cancelled() => break,
             command = handle.commands.recv() => match command {
                 Some(command) => command,
-                None => return,
+                None => break,
             },
         };
 
@@ -1297,7 +1299,7 @@ pub async fn run_member(
                 if matches!(outcome, Err(dx_core::AgentError::Cancelled))
                     && handle.lifetime.is_cancelled()
                 {
-                    return;
+                    break;
                 }
 
                 // The posts the turn was handed at a step boundary are read: its
@@ -1390,7 +1392,7 @@ pub async fn run_member(
                 // A failed member cannot continue: its loop ends with the
                 // report it just made.
                 if failed {
-                    return;
+                    break;
                 }
             }
             MemberCommand::SetProfile(profile) => {
@@ -1404,6 +1406,7 @@ pub async fn run_member(
                 }
             }
             MemberCommand::Compact {
+                focus,
                 cancel,
                 hold,
                 reply,
@@ -1414,7 +1417,7 @@ pub async fn run_member(
                 } else {
                     child
                         .agent
-                        .compact_now(&child.conversation, &events, &cancel)
+                        .compact_focused(&child.conversation, &events, &cancel, &focus)
                         .await
                 };
 
@@ -1422,6 +1425,14 @@ pub async fn run_member(
                 let _ = reply.send(outcome);
             }
         }
+    }
+    if let Err(error) = child.agent.drain_preparation().await {
+        child_events
+            .root_emitter(handle.lifetime.clone())
+            .send(dx_core::AgentEvent::Warning {
+                message: error.to_string(),
+            })
+            .await;
     }
 }
 
@@ -4452,9 +4463,8 @@ mod member_tests {
     /// A member journal holding `count` messages that cost `bytes` each, so a
     /// turn crosses a window's compaction trigger while a safe cut still exists.
     ///
-    /// The first message carries a marker: a summary request has to carry it and
-    /// the request that follows must not, which is what "the prefix was
-    /// summarized" means to the model.
+    /// The marker identifies the oldest user request in both the checkpoint
+    /// input and the historical requests selected for replay.
     async fn member_history(state: &std::path::Path, count: usize, bytes: usize) {
         let session_dir = state.join("sessions/session-1");
         let journal = ChildJournal::new(&session_dir, "session-1", "a1", None);
@@ -4559,17 +4569,19 @@ mod member_tests {
             "{}",
             logged[1].system
         );
-        assert!(
-            !logged[1]
+        assert_eq!(
+            logged[1]
                 .messages
                 .iter()
-                .any(|message| message.text().contains("OLDEST-MARKER")),
-            "the covered prefix is not sent again beside its summary"
+                .filter(|message| message.text().contains("OLDEST-MARKER"))
+                .count(),
+            1,
+            "the original user request survives once"
         );
+        assert!(logged[1].system.contains("historical requests"));
         assert_eq!(
-            logged[1].messages.len(),
-            messages_before - projection.covered_messages,
-            "the request carries exactly the messages the summary does not cover"
+            logged[1].messages.as_slice(),
+            projection.messages(&conversation.messages()[..messages_before])
         );
 
         for request in logged.iter() {
@@ -4755,6 +4767,7 @@ mod member_tests {
 
         journal
             .record_compaction(&CompactionRecord {
+                checkpoint: None,
                 summary: "the first two are summarized".to_owned(),
                 covered_messages: 2,
                 model: "vendor/model".to_owned(),
@@ -4805,6 +4818,7 @@ mod member_tests {
         }
 
         let record = |covered_messages: usize| CompactionRecord {
+            checkpoint: None,
             summary: format!("covering {covered_messages}"),
             covered_messages,
             model: "vendor/model".to_owned(),

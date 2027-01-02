@@ -481,10 +481,11 @@ pub(crate) fn fork_records(
 
     emit_reasoning(usize::MAX, &mut records);
 
-    if let Some(projection) = projection.filter(|p| p.covered_messages <= conversation.len()) {
+    if let Some(projection) = projection.filter(|p| p.valid_for(conversation.messages())) {
         records.push((
             None,
             JournalRecord::Compaction(CompactionRecord {
+                checkpoint: projection.checkpoint.clone(),
                 summary: projection.summary.clone(),
                 covered_messages: projection.covered_messages,
                 model: model.to_owned(),
@@ -3299,6 +3300,7 @@ mod tests {
         }
         journal
             .record_compaction(&dx_core::CompactionRecord {
+                checkpoint: None,
                 summary: "summary".to_owned(),
                 covered_messages: 10,
                 model: "test/model".to_owned(),
@@ -3539,6 +3541,7 @@ mod tests {
             ),
             (
                 JournalRecord::Compaction(CompactionRecord {
+                    checkpoint: None,
                     summary: "summary".to_owned(),
                     covered_messages: 3,
                     model: "test/model".to_owned(),
@@ -4141,6 +4144,7 @@ mod extra_tests {
         journal.record_user_message("newer").await.unwrap();
         journal
             .record_compaction(&dx_core::CompactionRecord {
+                checkpoint: None,
                 summary: "older summary".to_owned(),
                 covered_messages: 1,
                 model: "vendor/model".to_owned(),
@@ -4650,6 +4654,7 @@ mod summary_tests {
             audit_call("dropped", "nested-dropped"),
         ];
         let stale_projection = Projection {
+            checkpoint: None,
             summary: "old summary".to_owned(),
             covered_messages: 10,
         };
@@ -4693,6 +4698,7 @@ mod summary_tests {
         );
 
         let projection = Projection {
+            checkpoint: None,
             summary: "valid summary".to_owned(),
             covered_messages: 2,
         };

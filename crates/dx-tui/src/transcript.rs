@@ -4228,18 +4228,40 @@ fn build_entry_with_images(
             Vec::new(),
         ),
         Entry::Compaction {
+            checkpoint,
             covered_messages,
             summary,
-        } => (
-            detail_entry(
-                format!("Compacted {covered_messages} messages"),
-                summary,
-                false,
-                key,
-                ctx,
-            ),
-            Vec::new(),
-        ),
+        } => {
+            let (title, body) = if let Some(meta) = checkpoint {
+                let mut title = format!(
+                    "Compacted · ~{} → ~{} input tokens",
+                    crate::ui::format_tokens(Some(meta.before)),
+                    crate::ui::format_tokens(Some(meta.after))
+                );
+                if meta.before > meta.after {
+                    title.push_str(&format!(
+                        " · {}% smaller",
+                        (u128::from(meta.before - meta.after) * 100) / u128::from(meta.before)
+                    ));
+                }
+                let body = format!(
+                    "{} read · {} replaced · {} retained · {} chars · {} ms\n{}\n{summary}",
+                    meta.read,
+                    meta.replaced,
+                    meta.retained,
+                    meta.summary_chars,
+                    meta.elapsed_ms,
+                    meta.label(*covered_messages)
+                );
+                (title, body)
+            } else {
+                (
+                    format!("Compacted {covered_messages} messages"),
+                    summary.clone(),
+                )
+            };
+            (detail_entry(title, &body, false, key, ctx), Vec::new())
+        }
         Entry::Images(images) => images_layout(images, width, theme, previews),
         Entry::Assistant(text) => (markdown_entry(text, width, theme), Vec::new()),
         Entry::Reasoning { text, duration } => (
@@ -5998,6 +6020,7 @@ mod tests {
             agent: "a1".to_owned(),
             session_id: "session-1".to_owned(),
             entries: vec![dx_core::event::HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: String::new(),
@@ -6324,6 +6347,7 @@ mod tests {
             dx_core::event::AgentEvent::AgentEvent {
                 agent: "a1".to_owned(),
                 event: Box::new(dx_core::event::AgentEvent::CompactionFinished {
+                    checkpoint: None,
                     covered_messages: 4,
                     summary_chars: 12,
                     summary: "kept context".to_owned(),
@@ -7885,6 +7909,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             lines.push_str(&format!("content line {index:02}\n"));
         }
         let tool = HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: lines.trim_end().to_owned(),
@@ -9685,6 +9710,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             let mut state = group_fixture_state(Vec::new());
             state.apply_event(crate::bridge::UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: "found".to_owned(),
@@ -9709,6 +9735,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
         let mut state = group_fixture_state(Vec::new());
         viewing_member(&mut state);
         let entry = HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: "found".to_owned(),
@@ -9831,6 +9858,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
             let mut restored = group_fixture_state(Vec::new());
             restored.apply_event(crate::bridge::UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: "spawn refused".to_owned(),
@@ -11948,8 +11976,39 @@ héllo → wörld supercalifragilisticexpialidocious\n";
     }
 
     #[test]
+    fn compaction_savings_expand_to_show_cutoff_not_billing() {
+        let mut state = state(vec![Entry::Compaction {
+            covered_messages: 4,
+            summary: "findings".into(),
+            checkpoint: Some(dx_core::context::Checkpoint {
+                user_positions: vec![],
+                before: 1000,
+                after: 200,
+                read: 4,
+                replaced: 4,
+                retained: 2,
+                elapsed_ms: 10,
+                summary_chars: 8,
+            }),
+        }]);
+        let mut layout = TranscriptLayout::default();
+        layout.sync_root(&mut state, 80);
+        assert!(plain(&layout).join(" ").contains("80% smaller"));
+        state.toggle_row(layout.row_key_at(0).unwrap());
+        layout.sync_root(&mut state, 80);
+        assert!(
+            plain(&layout)
+                .join(" ")
+                .contains("Prefix checkpoint at message 4")
+        );
+        layout.sync_root(&mut state, 18);
+        assert!(plain(&layout).join(" ").contains("findings"));
+    }
+
+    #[test]
     fn compaction_summary_toggles_like_tool_output() {
         let mut state = state(vec![Entry::Compaction {
+            checkpoint: None,
             covered_messages: 4,
             summary: "kept context".to_owned(),
         }]);
@@ -12446,6 +12505,7 @@ héllo → wörld supercalifragilisticexpialidocious\n";
     fn history_replacement_and_rewind_clear_committed_markdown_cache() {
         crate::markdown::reset_render_cache_for_tests();
         let assistant = |text: &str| HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Assistant,
             text: text.to_owned(),

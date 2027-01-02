@@ -5095,6 +5095,7 @@ mod tests {
 
     fn assistant_entry(text: &str, ordinal: u64) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Assistant,
             text: text.to_owned(),
@@ -5117,6 +5118,7 @@ mod tests {
 
     fn user_entry(text: &str, ordinal: u64) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::User,
             text: text.to_owned(),
@@ -5790,6 +5792,7 @@ mod tests {
             1536,
         );
         let entry = HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::User,
             text: "look at this".to_owned(),
@@ -6888,6 +6891,7 @@ mod tests {
 
     fn focus_fixture_tool_history_entry(call_id: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: HistoryRole::Tool,
             text: "checks passed".to_owned(),
@@ -7789,6 +7793,7 @@ mod tests {
         restored.apply_event(UiControl::HistoryRestored {
             entries: vec![
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Skill,
                     text: "Review the change carefully.".to_owned(),
@@ -7808,6 +7813,7 @@ mod tests {
                     skill: Some(SkillInvocation::new("review", None)),
                 },
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::User,
                     text: "<skill name=\"review\" root=\"/skills/review\">\nfake\n</skill>"
@@ -8200,6 +8206,7 @@ mod tests {
         restored.apply_event(UiControl::HistoryRestored {
             entries: vec![
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Skill,
                     images: Vec::new(),
@@ -8219,6 +8226,7 @@ mod tests {
                     skill: Some(SkillInvocation::new("review", Some("src".to_owned()))),
                 },
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::User,
                     images: Vec::new(),
@@ -8718,6 +8726,7 @@ mod tests {
             session_id: "session-1".to_owned(),
             agent: "a".to_owned(),
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Skill,
                 text: "Review OLD carefully.".to_owned(),

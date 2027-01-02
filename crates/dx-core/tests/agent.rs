@@ -469,6 +469,7 @@ async fn builder_applies_initial_wiring_to_the_first_turn() {
     )
     .journal(Some(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>))
     .projection(Some(dx_core::Projection {
+        checkpoint: None,
         summary: "earlier turns".to_owned(),
         covered_messages: 1,
     }))
@@ -1414,6 +1415,7 @@ async fn cancelled_tool_is_indeterminate_and_never_replayed() {
 
     let history = harness.conversation.clone();
     harness.agent.set_projection(Some(dx_core::Projection {
+        checkpoint: None,
         summary: "already attempted the tool".to_owned(),
         covered_messages: history.messages().len(),
     }));
@@ -1822,7 +1824,7 @@ impl dx_core::ContextCompactor for FixedCompactor {
         _model: &str,
         _agent: &str,
         _request_prefix: &str,
-        _limits: dx_core::compaction::CompactionLimits,
+        _limits: dx_core::compaction::CompactionLimits<'_>,
         _accounting: &dyn dx_core::compaction::CompactionAccounting,
         _cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
@@ -1855,9 +1857,9 @@ fn compactable_conversation(turns: usize) -> Conversation {
 fn split_turn_conversation() -> Conversation {
     let mut conversation = compactable_conversation(5);
 
-    conversation.push_user_text(format!("final request\n{}", "u".repeat(3_000)));
+    conversation.push_user_text(format!("final request\n{}", "u".repeat(10_000)));
     conversation.push(dx_core::Message::assistant(vec![Content::text(
-        "z".repeat(100_000),
+        "z".repeat(76_000),
     )]));
 
     conversation
@@ -2506,6 +2508,212 @@ async fn compaction_commits_a_projection_only_after_success() {
     )));
 }
 
+struct PausedPreparation(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl dx_core::ContextCompactor for PausedPreparation {
+    async fn summarize(
+        &self,
+        prefix: &[dx_core::Message],
+        _: &str,
+        _: &str,
+        _: &str,
+        limits: dx_core::compaction::CompactionLimits<'_>,
+        _: &dyn dx_core::compaction::CompactionAccounting,
+        cancel: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        match self.0.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                cancel.cancelled().await;
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(dx_core::CompactionError::Cancelled)
+            }
+            2 => {
+                assert_eq!(prefix.len(), 21);
+                assert!(limits.instructions.contains("overlap"));
+                Err(dx_core::CompactionError::Overflow)
+            }
+            3 => {
+                assert!(prefix.len() < 21);
+                assert!(limits.instructions.contains("Not current status"));
+                Ok(dx_core::CompactionOutput {
+                    summary: "fallback".into(),
+                    chunks: 1,
+                    truncated: false,
+                })
+            }
+            _ => panic!("overlapping or repeated summary"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_compaction_only_commits_on_an_append_only_trigger() {
+    for (enabled, stale, paused) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let provider = ScriptedProvider::new(vec![
+            ScriptedProvider::text_step("ready"),
+            ScriptedProvider::text_step("done"),
+        ]);
+        let requests = provider.requests();
+        let mut config = AgentConfig::new("test/model", "system");
+        config.model.context_limit = Some(TEST_CONTEXT_LIMIT);
+        config.background_compaction = enabled;
+        let mut agent = Agent::new(
+            Arc::new(provider),
+            Arc::new(ToolRegistry::new()),
+            Policy::new(Mode::Coding),
+            config,
+            ToolContext::new("/tmp/project".into(), "/tmp/project".into()),
+        );
+        let called = Arc::new(AtomicUsize::new(0));
+        agent.set_compactor(Arc::new(FixedCompactor {
+            called: called.clone(),
+            prefix_len: Arc::default(),
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "checkpoint".into(),
+                chunks: 1,
+                truncated: false,
+            }),
+        }));
+        if paused {
+            agent.set_compactor(Arc::new(PausedPreparation(called.clone())));
+        }
+        let (events, _rx) = bounded_channel();
+        let cancel = CancellationToken::new();
+        let mut history = compactable_conversation(9);
+        history.push_user_text("check");
+        agent.run(&mut history, &events, &cancel).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(called.load(Ordering::SeqCst), usize::from(enabled));
+        assert!(agent.projection().is_none());
+        assert!(!agent.is_compacting());
+        if stale {
+            agent.set_session_id("new-session");
+        }
+        history.push_user_text("extra".repeat(1100));
+        agent.run(&mut history, &events, &cancel).await.unwrap();
+        let projection = agent.projection().unwrap();
+        if paused {
+            assert_eq!(called.load(Ordering::SeqCst), 4);
+            assert_eq!(projection.summary, "fallback");
+            assert_eq!(projection.read_through(), projection.covered_messages);
+        } else {
+            assert_eq!(called.load(Ordering::SeqCst), 1 + usize::from(stale));
+        }
+        if enabled && !stale && !paused {
+            assert_eq!(projection.read_through(), 20);
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests[1].messages.last().unwrap().text(),
+            "extra".repeat(1100)
+        );
+    }
+}
+
+#[tokio::test]
+async fn nonshrinking_compaction_is_not_repeated_for_the_same_history() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let agent = compaction_agent(
+        ScriptedProvider::new(vec![]),
+        vec![],
+        Some(1024),
+        Arc::new(FixedCompactor {
+            called: called.clone(),
+            prefix_len: Arc::default(),
+            outcome: Ok(dx_core::CompactionOutput {
+                summary: "too large".repeat(100),
+                chunks: 1,
+                truncated: false,
+            }),
+        }),
+    );
+    let (events, _rx) = bounded_channel();
+    let mut history = Conversation::new();
+    history.push_user_text("hi");
+    history.push(dx_core::Message::assistant(vec![Content::text("hello")]));
+    for _ in 0..2 {
+        assert_eq!(
+            agent
+                .compact_now(&history, &events, &CancellationToken::new())
+                .await
+                .unwrap(),
+            dx_core::CompactionOutcome::NoSavings
+        );
+    }
+    assert!(agent.projection().is_none());
+    assert_eq!(called.load(Ordering::SeqCst), 1);
+}
+
+struct AuditCompactor;
+
+#[async_trait]
+impl dx_core::ContextCompactor for AuditCompactor {
+    async fn summarize(
+        &self,
+        prefix: &[dx_core::Message],
+        _: &str,
+        _: &str,
+        _: &str,
+        _: dx_core::compaction::CompactionLimits<'_>,
+        _: &dyn dx_core::compaction::CompactionAccounting,
+        _: &CancellationToken,
+    ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
+        assert_eq!(prefix.len(), 40);
+        assert!(format!("{:?}", prefix[20]).contains("middle evidence"));
+        Ok(dx_core::CompactionOutput {
+            summary: prefix[39].text(),
+            chunks: 1,
+            truncated: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn manual_compaction_preserves_the_audit_verdict() {
+    let mut history = Conversation::new();
+    history.push_user_text("Audit DNS");
+    for i in 0..19 {
+        let tool = call(&i.to_string(), if i == 0 { "skill" } else { "bash" });
+        history.push(dx_core::Message::assistant(vec![Content::ToolCall(
+            tool.clone(),
+        )]));
+        let mut output = "noise".repeat(900);
+        if i == 9 {
+            output.push_str("middle evidence");
+        }
+        history.push(dx_core::Message::tool_results([dx_core::ToolResult::new(
+            &tool,
+            ToolStatus::Ok,
+            output,
+            false,
+        )]));
+    }
+    history.push(dx_core::Message::assistant(vec![Content::text(
+        "Verdict: dangling CNAME",
+    )]));
+    let provider = ScriptedProvider::new(vec![ScriptedProvider::text_step("dangling CNAME")]);
+    let requests = provider.requests();
+    let agent = compaction_agent(provider, vec![], Some(1024), Arc::new(AuditCompactor));
+    let (events, _rx) = bounded_channel();
+    let cancel = CancellationToken::new();
+    agent.compact_now(&history, &events, &cancel).await.unwrap();
+    assert_eq!(history.messages().len(), 40);
+    history.push_user_text("Which issues did you find?");
+    agent.run(&mut history, &events, &cancel).await.unwrap();
+    let requests = requests.lock().unwrap();
+    let next = &requests[0];
+    assert!(next.system.contains("dangling CNAME"));
+    assert!(next.messages.iter().any(|m| m.text() == "Audit DNS"));
+    assert!(!format!("{:?}", next.messages).contains("noise"));
+    assert!(dx_core::context::estimate_messages(&next.messages) < 100);
+}
+
 #[tokio::test]
 async fn manual_compaction_compacts_below_the_automatic_threshold() {
     let called = Arc::new(AtomicUsize::new(0));
@@ -2573,7 +2781,7 @@ async fn manual_compaction_compacts_below_the_automatic_threshold() {
             covered_messages,
             summary_chars,
             summary,
-            estimated_tokens,
+            estimated_tokens, ..
         } if summary == &projection.summary
             && (1..previous_tokens).contains(estimated_tokens)
             && *covered_messages == projection.covered_messages
@@ -2590,6 +2798,7 @@ async fn manual_compaction_with_nothing_to_compact_changes_nothing() {
     for previous in [
         None,
         Some(dx_core::Projection {
+            checkpoint: None,
             summary: "existing summary".to_owned(),
             covered_messages: 2,
         }),
@@ -2612,7 +2821,8 @@ async fn manual_compaction_with_nothing_to_compact_changes_nothing() {
 
         agent.set_projection(previous.clone());
 
-        let conversation = compactable_conversation(1);
+        let mut conversation = compactable_conversation(usize::from(previous.is_some()));
+        conversation.push_user_text("still pending");
         let before = conversation.clone();
         let (emitter, mut events) = bounded_channel();
         let outcome = agent
@@ -2633,6 +2843,7 @@ async fn manual_compaction_failure_is_not_swallowed_with_an_existing_projection(
     for previous in [
         None,
         Some(dx_core::Projection {
+            checkpoint: None,
             summary: "existing summary".to_owned(),
             covered_messages: 2,
         }),
@@ -2895,7 +3106,7 @@ impl dx_core::ContextCompactor for AccountingThenFailingCompactor {
         model: &str,
         agent: &str,
         request_prefix: &str,
-        _limits: dx_core::compaction::CompactionLimits,
+        _limits: dx_core::compaction::CompactionLimits<'_>,
         accounting: &dyn dx_core::compaction::CompactionAccounting,
         _cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
@@ -2945,7 +3156,7 @@ impl dx_core::ContextCompactor for AccountingCompactor {
         model: &str,
         agent: &str,
         request_prefix: &str,
-        _limits: dx_core::compaction::CompactionLimits,
+        _limits: dx_core::compaction::CompactionLimits<'_>,
         accounting: &dyn dx_core::compaction::CompactionAccounting,
         _cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
@@ -3182,7 +3393,7 @@ async fn a_rewind_retires_the_provider_usage_baseline() {
 }
 
 #[tokio::test]
-async fn a_split_turn_is_summarized_as_two_ordered_segments() {
+async fn a_split_turn_uses_one_full_checkpoint_when_it_fits() {
     let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let agent = {
         let mut agent = agent_with(
@@ -3220,28 +3431,23 @@ async fn a_split_turn_is_summarized_as_two_ordered_segments() {
     let projection = agent.projection().expect("projection");
     let seen = prefixes.lock().expect("prefix log").clone();
 
-    assert_eq!(seen.len(), 2, "{seen:?}");
-    assert!(seen[0].ends_with("-history"), "{seen:?}");
-    assert!(seen[1].ends_with("-turn"), "{seen:?}");
-    assert_eq!(projection.summary, "summary\n\nsummary");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].ends_with("-full"), "{seen:?}");
+    assert_eq!(projection.summary, "summary");
     assert!(projection.covered_messages > 0);
 
     let calls = seen.len();
 
-    let (emitter, mut events) = bounded_channel();
+    assert_eq!(projection.covered_messages, 11);
+    assert_eq!(projection.read_through(), 12);
+    assert!(projection.prompt().contains("overlap"));
     let outcome = agent
         .run(&mut conversation, &emitter, &cancel)
         .await
-        .expect("the turn continues when no newer prefix can be compacted");
+        .expect("the compacted request fits");
 
     assert_eq!(outcome.finish, dx_core::TurnFinish::Stop);
     assert_eq!(prefixes.lock().expect("prefix log").len(), calls);
-    assert!(
-        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
-            event.event,
-            AgentEvent::Warning { message } if message.contains("no safe compactable prefix")
-        ))
-    );
 }
 
 #[tokio::test]
@@ -3340,6 +3546,7 @@ async fn compaction_journal_failures_are_fatal_and_keep_the_projection() {
         for previous in [
             None,
             Some(dx_core::Projection {
+                checkpoint: None,
                 summary: "existing summary".to_owned(),
                 covered_messages: 2,
             }),
@@ -3414,7 +3621,7 @@ impl dx_core::ContextCompactor for RecordingCompactor {
         _model: &str,
         _agent: &str,
         request_prefix: &str,
-        _limits: dx_core::compaction::CompactionLimits,
+        _limits: dx_core::compaction::CompactionLimits<'_>,
         _accounting: &dyn dx_core::compaction::CompactionAccounting,
         _cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {
@@ -3882,6 +4089,7 @@ async fn a_result_journal_failure_answers_every_call_it_never_reached() {
 #[tokio::test]
 async fn cancelled_compaction_ends_the_turn_as_cancelled_and_retains_the_context() {
     let earlier = dx_core::Projection {
+        checkpoint: None,
         summary: "earlier summary".to_owned(),
         covered_messages: 2,
     };
@@ -4337,7 +4545,7 @@ fn compaction_agent(
     provider: ScriptedProvider,
     tools: Vec<Box<dyn Tool>>,
     max_output_tokens: Option<u32>,
-    compactor: Arc<FixedCompactor>,
+    compactor: Arc<dyn dx_core::ContextCompactor>,
 ) -> Agent {
     let mut registry = ToolRegistry::new();
 
@@ -4724,6 +4932,7 @@ async fn an_oversized_summary_is_capped_before_projection_and_journal() {
     agent.set_journal(Arc::clone(&journal) as Arc<dyn dx_core::AgentJournal>);
 
     let limits = dx_core::compaction::CompactionLimits {
+        instructions: "",
         context_limit: TEST_CONTEXT_LIMIT,
         max_output_tokens: Some(OUTPUT_BUDGET),
     };
@@ -5063,6 +5272,7 @@ async fn a_projection_summary_rides_the_system_prompt_not_the_messages() {
 
     agent.set_snapshot(snapshot.clone());
     agent.set_projection(Some(dx_core::Projection {
+        checkpoint: None,
         summary: "earlier turns".to_owned(),
         covered_messages: 1,
     }));
@@ -5570,7 +5780,7 @@ impl dx_core::ContextCompactor for StateWatchingCompactor {
         _model: &str,
         _agent: &str,
         _request_prefix: &str,
-        _limits: dx_core::compaction::CompactionLimits,
+        _limits: dx_core::compaction::CompactionLimits<'_>,
         _accounting: &dyn dx_core::compaction::CompactionAccounting,
         _cancel: &CancellationToken,
     ) -> Result<dx_core::CompactionOutput, dx_core::CompactionError> {

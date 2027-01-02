@@ -63,8 +63,9 @@ impl CommandSpec {
     pub(crate) fn argument_rule(self) -> ArgumentRule {
         match self.name {
             "/help" | "/show-reasoning" | "/plan" | "/code" | "/latest" | "/new" | "/fork"
-            | "/compact" | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff" | "/quit"
-            | "/process" => ArgumentRule::None,
+            | "/agents" | "/tasks" | "/mcp" | "/usage" | "/handoff" | "/quit" | "/process" => {
+                ArgumentRule::None
+            }
             "/model" | "/reasoning" | "/resume" | "/login" => ArgumentRule::OptionalToken,
             "/onboarding" => ArgumentRule::None,
             "/logout" => ArgumentRule::RequiredToken,
@@ -369,8 +370,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "/compact",
-        usage: "/compact",
-        hint: "",
+        usage: "/compact [instructions]",
+        hint: "[instructions]",
         description: "compact older context now",
         values: &[],
     },
@@ -557,6 +558,7 @@ fn bare_command(state: &AppState, spec: &CommandSpec) -> CommandDecision {
             CommandDecision::Prefill(format!("{} ", spec.name))
         }
         ArgumentRule::Rest => match spec.name {
+            "/compact" => CommandDecision::Run(spec.name.to_owned()),
             "/swarm" => {
                 if state.swarm.as_ref().is_some_and(|swarm| swarm.is_active()) {
                     CommandDecision::Run("/swarm".to_owned())
@@ -2839,8 +2841,8 @@ mod tests {
             .find(|spec| spec.name == "/compact")
             .expect("compact command");
 
-        assert_eq!(spec.usage, "/compact");
-        assert_eq!(spec.hint, "");
+        assert_eq!(spec.usage, "/compact [instructions]");
+        assert_eq!(spec.hint, "[instructions]");
         assert!(spec.description.contains("compact"), "{}", spec.description);
         assert_eq!(spec.group(), "Session / model");
 
@@ -2854,7 +2856,7 @@ mod tests {
             .expect("compact completion");
 
         assert_eq!(row.label(), "/compact");
-        assert_eq!(row.hint(), "");
+        assert_eq!(row.hint(), "[instructions]");
         assert!(
             row.description().contains("compact"),
             "{}",

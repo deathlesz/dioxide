@@ -1736,6 +1736,7 @@ mod tests {
         text: &str,
     ) -> dx_core::event::HistoryEntry {
         dx_core::event::HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role,
             text: text.to_owned(),

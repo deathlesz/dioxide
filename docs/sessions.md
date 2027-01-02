@@ -6,6 +6,12 @@ A session is an append-only JSONL journal plus attachments under `$XDG_STATE_HOM
 
 One writer owns a journal at a time. A torn final record can be repaired on load; a broken header or earlier corruption prevents loading. Journals do not rotate automatically, and a session only accepts its own writer's lock.
 
+## Checkpoints
+
+Compaction changes the next model request, not the journal. Resume and fork rebuild the latest committed checkpoint, selected historical user text and retained messages from original positions. Older journals without checkpoint metadata keep the original summary-and-tail behavior. Rewind drops checkpoints that read past the retained history. Speculative work is never restored.
+
+Expand **Compacted** for the cutoff, message counts and summary. A prefix checkpoint describes the state *at the cutoff*, not the final result. A full checkpoint can overlap the retained suffix: those events happened once. Larger successful tool results from older exchanges may appear as labeled excerpts to the model; the original output remains in scrollback.
+
 ## Resume and continue
 
 ```bash

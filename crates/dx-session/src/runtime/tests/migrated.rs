@@ -1058,6 +1058,7 @@ async fn fork_copies_evidence_images_audit_and_projection_without_side_state() {
             message: Message::assistant(vec![Content::text("final answer")]),
         },
         JournalRecord::Compaction(dx_core::CompactionRecord {
+            checkpoint: None,
             summary: "earlier summary".to_owned(),
             covered_messages: 2,
             model: "vendor/model-a".to_owned(),
@@ -1394,6 +1395,119 @@ async fn fork_fails_cleanly_when_an_image_can_not_be_copied() {
 }
 
 #[tokio::test]
+async fn audit_compaction_survives_resume_and_updates_the_checkpoint() {
+    let verdict = "Verdict: dangling CNAME";
+    let followup = format!(
+        "{verdict}; new finding: expired DS. {}",
+        "details ".repeat(150)
+    );
+    let server = TestServer::start(vec![
+        text_reply(verdict),
+        Reply::json(json!({"data":[{"model_group":"vendor/model-a"}]}).to_string()),
+        text_reply(&followup),
+        text_reply("dangling CNAME and expired DS"),
+    ])
+    .await;
+    let fixture = Fixture::new();
+    let mut records = vec![user_record("Audit DNS")];
+    for i in 0..19 {
+        let call = dx_core::ToolCall::new(
+            format!("audit-{i}"),
+            if i == 0 { "skill" } else { "bash" },
+            serde_json::json!({}),
+        );
+        let result =
+            dx_core::ToolResult::new(&call, dx_core::ToolStatus::Ok, "noise".repeat(900), false);
+        records.push(JournalRecord::Message {
+            queue_id: None,
+            message: Message::assistant(vec![Content::ToolCall(call.clone())]),
+        });
+        records.push(JournalRecord::Dispatch {
+            call,
+            parent_call_id: None,
+        });
+        records.push(JournalRecord::ToolResult {
+            result,
+            parent_call_id: None,
+            arguments: None,
+        });
+    }
+    records.push(assistant_record(verdict));
+    let id = create_journal(&fixture, records).await;
+    let mut settings = fixture.settings(server.base_url(), Mode::Coding);
+    settings.context_limit = Some(128_000);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .unwrap();
+    wait_for_discovery_settled(&handle).await;
+    let _ = until_history(&mut events).await;
+    handle
+        .compact_focused(" preserve the DNS findings ")
+        .await
+        .unwrap();
+    let _ = until_compaction_finished(&mut events).await;
+    handle.shutdown().await.unwrap();
+    let loaded = load_read_only(&fixture.paths, &id).unwrap();
+    assert_eq!(loaded.conversation.messages().len(), 40);
+    let projection = loaded.projection.unwrap();
+    let meta = projection.checkpoint.as_ref().unwrap();
+    assert_eq!((meta.read, meta.replaced, meta.retained), (40, 40, 0));
+    assert!(meta.after < meta.before);
+    assert_eq!(meta.user_positions, [0]);
+    let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
+        .await
+        .unwrap();
+    wait_for_discovery_settled(&handle).await;
+    let entries = until_history(&mut events).await;
+    assert_eq!(
+        entries.last().unwrap().compaction.as_deref(),
+        Some(&projection)
+    );
+    eprintln!(
+        "Audit: {} -> {} estimated input tokens, {} retained",
+        meta.before, meta.after, meta.retained
+    );
+    let ticket = handle
+        .submit(Prompt::new("Which issues did you find?"))
+        .await
+        .unwrap();
+    collect_turn(ticket, &mut events, &mut Vec::new())
+        .await
+        .unwrap();
+    handle.compact().await.unwrap();
+    let _ = until_compaction_finished(&mut events).await;
+    handle.shutdown().await.unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(request_texts(&requests[0]).join("").contains(verdict));
+    assert!(
+        requests[0]
+            .body
+            .to_string()
+            .contains("preserve the DNS findings")
+    );
+    assert_eq!(
+        request_texts(&requests[1]),
+        ["Audit DNS", "Which issues did you find?"]
+    );
+    assert!(requests[1].body.to_string().contains(verdict));
+    for request in &requests[1..] {
+        let body = request.body.to_string();
+        assert!(!body.contains("noise") && !body.contains("preserve the DNS findings"));
+    }
+    let second = request_texts(&requests[2]).join("");
+    assert_eq!(second.matches("Previous conversation summary:").count(), 1);
+    assert!(second.contains("expired DS"));
+    let updated = load_read_only(&fixture.paths, &id)
+        .unwrap()
+        .projection
+        .unwrap();
+    assert_eq!(updated.covered_messages, 42);
+    assert_eq!(updated.read_through(), 42);
+    assert_eq!(updated.checkpoint.unwrap().user_positions, [0, 40]);
+}
+
+#[tokio::test]
 async fn manual_compaction_compacts_and_persists_without_starting_a_turn() {
     let server = TestServer::start(vec![
         text_reply("summary of older work"),
@@ -1476,9 +1590,11 @@ async fn manual_compaction_compacts_and_persists_without_starting_a_turn() {
         "{system}"
     );
     assert!(
-        !request_texts(&requests[1])
+        request_texts(&requests[1])
             .iter()
-            .any(|text| text.starts_with("turn 0\n"))
+            .filter(|text| text.starts_with("turn 0\n"))
+            .count()
+            == 1
     );
     assert!(
         request_texts(&requests[1])
@@ -1513,7 +1629,17 @@ async fn manual_compaction_cancels_the_active_turn_before_compacting() {
     wait_for_turn_started(&mut events).await;
     server.wait_for_requests(1).await;
 
-    handle.compact().await.expect("active compaction completes");
+    assert!(handle.compact_focused(&"x".repeat(300_000)).await.is_err());
+    handle
+        .compact_focused("keep  the audit")
+        .await
+        .expect("active compaction completes");
+    assert!(
+        server.requests()[1]
+            .body
+            .to_string()
+            .contains("keep  the audit")
+    );
     active_gate.notify_one();
     let finished = tokio::time::timeout(Duration::from_secs(5), ticket.finish())
         .await
@@ -1649,11 +1775,7 @@ async fn manual_compaction_refuses_a_blocked_journal() {
 async fn manual_compaction_nothing_to_compact_reports_reason() {
     let server = TestServer::start(Vec::new()).await;
     let fixture = Fixture::new();
-    let id = create_journal(
-        &fixture,
-        vec![user_record("short"), assistant_record("reply")],
-    )
-    .await;
+    let id = create_journal(&fixture, vec![user_record("short")]).await;
     let mut settings = fixture.settings(server.base_url(), Mode::Coding);
     settings.context_limit = Some(128_000);
     let (handle, mut events) = open(fixture.options(&settings, OpenTarget::Resume(id.clone())))
@@ -1673,10 +1795,7 @@ async fn manual_compaction_nothing_to_compact_reports_reason() {
 
     let loaded = load_read_only(&fixture.paths, &id).expect("journal loads");
     assert!(loaded.projection.is_none());
-    assert_eq!(
-        conversation_texts(&loaded.conversation),
-        vec!["short", "reply"]
-    );
+    assert_eq!(conversation_texts(&loaded.conversation), vec!["short"]);
 }
 
 #[tokio::test]
@@ -1689,6 +1808,7 @@ async fn manual_compaction_failure_reports_and_keeps_projection() {
     let fixture = Fixture::new();
     let mut records = large_turn_records(10);
     records.push(JournalRecord::Compaction(dx_core::CompactionRecord {
+        checkpoint: None,
         summary: "existing summary".to_owned(),
         covered_messages: 2,
         model: "vendor/model-a".to_owned(),
@@ -1720,6 +1840,7 @@ async fn manual_compaction_failure_reports_and_keeps_projection() {
     assert_eq!(
         loaded.projection,
         Some(dx_core::Projection {
+            checkpoint: None,
             summary: "existing summary".to_owned(),
             covered_messages: 2,
         })
@@ -4147,9 +4268,15 @@ async fn member_compaction_cancels_its_active_turn_before_requesting_the_summary
         .expect("active member request reaches the model");
 
     handle
-        .compact_member("a1".to_owned())
+        .compact_member_focused("a1", "keep member results")
         .await
         .expect("active member compaction completes");
+    assert!(
+        server.requests()[1]
+            .body
+            .to_string()
+            .contains("keep member results")
+    );
     active_gate.notify_one();
 
     let observed = until_member_compaction_finished(&mut events, "a1").await;

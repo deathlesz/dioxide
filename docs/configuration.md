@@ -117,10 +117,12 @@ Keys match the exact model id, or else the first key whose tail after the last `
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
+| `keep_recent_tokens` | nonnegative integer | 20000 | Optional recent suffix for automatic compaction and unfinished manual work. Clamped to the available window after the reply reserve. Zero still protects live input and unresolved tools. |
+| `background` | boolean | false | Prepare a checkpoint after a settled turn at 90% of the automatic trigger. Unused requests may still be billed. |
 | `threshold_percent` | integer | unset | `1..=100`; start automatic compaction earlier. Only moves compaction earlier than the built-in reserve trigger; `100` opts out of an earlier global trigger, not compaction itself. |
 | `models` | map<string, integer> | empty | Keys must be canonical pins; values `1..=100`. Exact pin wins over the global threshold; same model id on another route does not match. Entries merge across layers. |
 
-Automatic compaction reserves room for the reply. Summarizing costs a model request. `/compact` manually compacts the root conversation or the viewed member immediately, ignoring the trigger. See [Behavior](design.md#d11--sessions-context-and-usage).
+Automatic compaction reserves room for the reply. Summarizing can cost multiple model requests. `/compact [instructions]` manually compacts the root conversation or the viewed member immediately, ignoring the trigger. See [Behavior](design.md#d11--sessions-context-and-usage).
 
 ## `[shell]`
 

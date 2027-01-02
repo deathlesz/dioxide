@@ -280,6 +280,7 @@ impl Default for CardPlacement {
 pub enum Entry {
     User(String, dx_core::policy::Mode),
     Compaction {
+        checkpoint: Option<dx_core::context::Checkpoint>,
         covered_messages: usize,
         summary: String,
     },
@@ -1022,6 +1023,7 @@ impl AppState {
                 ));
             }
             AgentEvent::CompactionFinished {
+                checkpoint,
                 covered_messages,
                 summary,
                 estimated_tokens,
@@ -1030,6 +1032,7 @@ impl AppState {
                 self.turn.compacting = None;
                 self.transcript.push_row(
                     Entry::Compaction {
+                        checkpoint,
                         covered_messages,
                         summary,
                     },
@@ -1795,6 +1798,13 @@ fn entries_from_history_entry(
     entry: dx_core::event::HistoryEntry,
     mode: dx_core::policy::Mode,
 ) -> Vec<Entry> {
+    if let Some(projection) = entry.compaction {
+        return vec![Entry::Compaction {
+            covered_messages: projection.covered_messages,
+            summary: projection.summary,
+            checkpoint: projection.checkpoint,
+        }];
+    }
     let role = entry.role;
 
     if role == dx_core::event::HistoryRole::User {
@@ -2825,6 +2835,7 @@ mod tests {
 
             let restored = entries_from_history(
                 vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: case.content.to_owned(),
@@ -2900,6 +2911,7 @@ mod tests {
         ] {
             let restored = entries_from_history(
                 vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
@@ -2934,6 +2946,7 @@ mod tests {
         assert!(
             entries_from_history(
                 vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
@@ -3251,6 +3264,7 @@ mod tests {
         });
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 arguments: None,
                 role: HistoryRole::User,
@@ -3338,6 +3352,7 @@ mod tests {
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     arguments: None,
                     role: HistoryRole::User,
@@ -3354,6 +3369,7 @@ mod tests {
                     skill: None,
                 },
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     arguments: None,
                     role: HistoryRole::Assistant,
@@ -3563,6 +3579,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Info,
                 text: envelope,
@@ -3629,6 +3646,7 @@ mod tests {
 
             state.apply_event(UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Info,
                     text: envelope,
@@ -3685,6 +3703,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Info,
                 text: envelope,
@@ -3721,6 +3740,7 @@ mod tests {
 
             state.apply_event(UiControl::HistoryRestored {
                 entries: vec![HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Info,
                     text: text.clone(),
@@ -3752,6 +3772,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Assistant,
                 text: "\n\n".to_owned(),
@@ -4087,6 +4108,7 @@ mod tests {
         });
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 arguments: None,
                 role: HistoryRole::User,
@@ -4874,6 +4896,7 @@ mod tests {
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: dx_core::event::HistoryRole::User,
                     text: String::new(),
@@ -4890,6 +4913,7 @@ mod tests {
                     skill: None,
                 },
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: dx_core::event::HistoryRole::Assistant,
                     text: "described".to_owned(),
@@ -5052,6 +5076,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Skill,
                 images: Vec::new(),
@@ -5737,6 +5762,7 @@ mod tests {
         restored.header.mode = dx_core::policy::Mode::Plan;
         restored.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 images: Vec::new(),
@@ -5819,6 +5845,7 @@ mod tests {
 
         state.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 images: Vec::new(),
@@ -6110,6 +6137,7 @@ mod tests {
 
         state.usage.context_used = Some(123);
         state.apply_event(AgentEvent::CompactionFinished {
+            checkpoint: None,
             covered_messages: 4,
             summary_chars: 12,
             summary: "kept context".to_owned(),
@@ -6118,7 +6146,7 @@ mod tests {
 
         assert!(state.transcript.entries.iter().any(|entry| matches!(
             entry,
-            Entry::Compaction { covered_messages: 4, summary } if summary == "kept context"
+            Entry::Compaction { covered_messages: 4, summary, .. } if summary == "kept context"
         )));
         assert_eq!(state.usage.context_used, Some(42));
         assert_eq!(state.status, "context compacted");
@@ -6139,6 +6167,7 @@ mod tests {
         assert!(state.spinner_anchor().is_some());
 
         state.apply_event(AgentEvent::CompactionFinished {
+            checkpoint: None,
             covered_messages: 4,
             summary_chars: 12,
             summary: "kept context".to_owned(),
@@ -6161,6 +6190,7 @@ mod tests {
                 .compacting
         );
         state.apply_event(AgentEvent::CompactionFinished {
+            checkpoint: None,
             covered_messages: 4,
             summary_chars: 12,
             summary: "kept context".to_owned(),
@@ -6465,6 +6495,7 @@ mod tests {
         let entries = entries_from_history(
             vec![
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Tool,
                     text: String::new(),
@@ -6481,6 +6512,7 @@ mod tests {
                     skill: None,
                 },
                 HistoryEntry {
+                    compaction: None,
                     nested_audit: Vec::new(),
                     role: HistoryRole::Assistant,
                     text: "still working".to_owned(),
@@ -6506,6 +6538,7 @@ mod tests {
 
     fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role,
             text: text.to_owned(),
@@ -6641,6 +6674,7 @@ mod tests {
         let mut restored = state();
         restored.apply_event(UiControl::HistoryRestored {
             entries: vec![HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: HistoryRole::Tool,
                 text: "body".to_owned(),
@@ -6694,6 +6728,7 @@ mod tests {
             } else {
                 state.apply_event(UiControl::HistoryRestored {
                     entries: vec![HistoryEntry {
+                        compaction: None,
                         nested_audit: Vec::new(),
                         role: HistoryRole::Tool,
                         text: "@a2 is working".to_owned(),

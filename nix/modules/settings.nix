@@ -193,6 +193,14 @@ in
         }
         // optionalAttrs (!isSystem) {
           compaction = {
+            keep_recent_tokens = optional types.ints.unsigned ''
+              Optional recent context to retain during automatic compaction
+              or unfinished work (default 20000). Zero still protects live input.
+            '';
+            background = optional types.bool ''
+              Prepare automatic checkpoints near the trigger (default false).
+              Discarded requests can still incur model charges.
+            '';
             threshold_percent = optional (types.ints.between 1 100) ''
               Start automatic compaction once the estimated input reaches this
               percentage of the model's context window and that is earlier than

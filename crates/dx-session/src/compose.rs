@@ -166,6 +166,7 @@ impl Session {
             .canonical();
 
         if let Some(routing) = &self.routing {
+            self.agent.invalidate_checkpoint();
             routing.set_litellm_endpoint(canonical.clone(), key)?;
         }
 
@@ -286,6 +287,7 @@ impl Session {
             BuildError::InvalidConfig("this session has no provider to authorize".to_owned())
         })?;
 
+        self.agent.invalidate_checkpoint();
         routing.set_credential(route, key)?;
 
         let has_credentials = routing.has_credentials();
@@ -872,6 +874,8 @@ fn agent_config(
     prompts: &Prompts,
 ) -> AgentConfig {
     let mut config = AgentConfig::new(model.to_owned(), prompts.coding.clone());
+    config.keep_recent_tokens = settings.compaction.retention();
+    config.background_compaction = settings.compaction.background;
 
     config.system_prompts = SystemPrompts::ByMode {
         coding: prompts.coding.clone(),

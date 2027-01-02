@@ -395,6 +395,7 @@ impl ProcessState {
 /// rendering of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
+    pub compaction: Option<Box<crate::context::Projection>>,
     pub nested_audit: Vec<crate::codemode::AuditCall>,
     pub role: HistoryRole,
     pub text: String,
@@ -428,10 +429,21 @@ pub struct HistoryEntry {
 impl HistoryEntry {
     /// One display-only member failure row, projected outside model messages.
     pub fn member_failure(message: impl Into<String>) -> Self {
+        Self::display_row(HistoryRole::Error, message.into())
+    }
+
+    pub fn checkpoint(projection: crate::context::Projection) -> Self {
+        let mut row = Self::display_row(HistoryRole::Info, String::new());
+        row.compaction = Some(Box::new(projection));
+        row
+    }
+
+    fn display_row(role: HistoryRole, text: String) -> Self {
         Self {
+            compaction: None,
             nested_audit: Vec::new(),
-            role: HistoryRole::Error,
-            text: message.into(),
+            role,
+            text,
             images: Vec::new(),
             tool: None,
             arguments: None,
@@ -443,7 +455,7 @@ impl HistoryEntry {
             facts: None,
             skill: None,
             identity: HistoryIdentity {
-                occurrence: OccurrenceId::new(0, HistoryRole::Error, 1),
+                occurrence: OccurrenceId::new(0, role, 1),
                 call: None,
             },
         }
@@ -813,6 +825,8 @@ pub enum AgentEvent {
         context_limit: u64,
     },
     CompactionFinished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkpoint: Option<crate::context::Checkpoint>,
         covered_messages: usize,
         summary_chars: usize,
         summary: String,
@@ -1307,6 +1321,7 @@ mod tests {
         call: Option<ScopedCallId>,
     ) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role,
             text: text.to_owned(),

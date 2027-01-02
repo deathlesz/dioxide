@@ -58,6 +58,7 @@ struct Line<'a, T: serde::Serialize> {
 /// footer and the cards it shows describe one journal, and a request identity
 /// lets the live event for the same request merge without counting twice.
 pub struct ChildView {
+    pub projection: Option<dx_core::context::Projection>,
     pub nested_audit: Vec<dx_core::codemode::AuditCall>,
     /// Display-only reasoning blocks replayed ahead of the messages they
     /// preceded; never part of `conversation`.
@@ -218,6 +219,7 @@ impl ChildJournal {
                 })?;
 
         Ok(ChildView {
+            projection: replay.projection,
             conversation: replay.conversation,
             nested_audit: replay.audit,
             reasoning_history: replay.reasoning,

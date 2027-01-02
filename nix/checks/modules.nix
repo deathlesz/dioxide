@@ -61,6 +61,8 @@ let
     provider.litellm_base_url = "http://gateway.example.test:4000";
     agent.reasoning_effort = "high";
     agent.compaction = {
+      keep_recent_tokens = 0;
+      background = false;
       threshold_percent = 80;
       models = {
         "opencode-go:deepseek-v4.1-flash" = 70;

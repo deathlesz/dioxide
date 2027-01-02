@@ -186,6 +186,7 @@ mod tests {
 
     fn history_entry(role: HistoryRole, text: &str) -> HistoryEntry {
         HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role,
             text: text.to_owned(),

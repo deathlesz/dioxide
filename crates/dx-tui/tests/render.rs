@@ -707,6 +707,7 @@ fn a_fresh_session_shows_the_banner_and_a_resumed_one_does_not() {
 
     resumed.apply_event(UiControl::HistoryRestored {
         entries: vec![dx_core::event::HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             arguments: None,
             role: dx_core::event::HistoryRole::User,
@@ -3173,6 +3174,7 @@ fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
 
     app.apply_event(UiControl::HistoryRestored {
         entries: vec![dx_core::event::HistoryEntry {
+            compaction: None,
             nested_audit: vec![
                 dx_core::codemode::AuditCall {
                     pending: true,
@@ -3245,6 +3247,7 @@ fn a_resumed_unanswered_codemode_call_keeps_its_row_and_nested_audit() {
 /// A journal-restored notice, as the resume path sees it.
 fn resumed_notice() -> dx_core::event::HistoryEntry {
     dx_core::event::HistoryEntry {
+        compaction: None,
         nested_audit: Vec::new(),
         role: dx_core::event::HistoryRole::Info,
         text: dx_core::notice::ProcessNotice {
@@ -3299,6 +3302,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
     app.apply_event(UiControl::HistoryRestored {
         entries: vec![
             dx_core::event::HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: "before\n".to_owned(),
@@ -3316,6 +3320,7 @@ fn cards_are_separated_by_exactly_one_row_after_a_resume() {
             },
             resumed_notice(),
             dx_core::event::HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Tool,
                 text: "after\n".to_owned(),
@@ -3773,6 +3778,7 @@ fn the_transcript_needs_no_blank_row_for_a_swarm_or_banner() {
         session_id: "session-1".to_owned(),
         entries: (0..30)
             .map(|i| dx_core::event::HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Assistant,
                 text: format!("member answer {i}"),
@@ -3825,6 +3831,7 @@ fn a_member_view_keeps_a_running_codemode_calls_nested_audit() {
         agent: "a1".to_owned(),
         session_id: "session-1".to_owned(),
         entries: vec![dx_core::event::HistoryEntry {
+            compaction: None,
             nested_audit: vec![dx_core::codemode::AuditCall {
                 pending: false,
                 parent_call_id: dx_core::ids::CallId::new("call-codemode"),
@@ -4024,6 +4031,7 @@ fn resumed_swarm_history_omits_generated_name() {
     let user_post = format!("keep swarm {name} in this post");
     let branch = format!("dx/s1/swarm-{name}");
     let history = |role: dx_core::event::HistoryRole, text: String| dx_core::event::HistoryEntry {
+        compaction: None,
         nested_audit: Vec::new(),
         role,
         text,
@@ -4177,6 +4185,7 @@ fn a_member_view_replaces_the_transcript_without_a_banner() {
         agent: "a1".to_owned(),
         session_id: "session-1".to_owned(),
         entries: vec![dx_core::event::HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             role: dx_core::event::HistoryRole::Assistant,
             text: "the member's own answer".to_owned(),
@@ -6081,6 +6090,7 @@ fn edge_repaint_reuses_clean_grid() {
         agent: "a1".to_owned(),
         session_id: "session-1".to_owned(),
         entries: vec![HistoryEntry {
+            compaction: None,
             nested_audit: Vec::new(),
             arguments: None,
             role: HistoryRole::Assistant,
@@ -7199,6 +7209,7 @@ fn member_destination_prefix_and_suggestion_alignment() {
         session_id: "session-1".to_owned(),
         entries: (0..40)
             .map(|index| dx_core::event::HistoryEntry {
+                compaction: None,
                 nested_audit: Vec::new(),
                 role: dx_core::event::HistoryRole::Assistant,
                 text: format!("member answer {index}"),

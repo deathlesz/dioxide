@@ -106,7 +106,7 @@ fn dispatch_command_with_delivery(
         "/mcp" => state.open_drawer(DownView::Mcp, commands),
         "/btw" => ask_side_question(state, commands, argument),
         "/handoff" => write_handoff(state, commands),
-        "/compact" => compact_context(state, commands),
+        "/compact" => compact_context(state, commands, argument.trim().to_owned()),
         "/login" => log_in(state, commands, argument),
         "/logout" => log_out(state, commands, argument),
         "/onboarding" => open_onboarding(state),
@@ -169,7 +169,11 @@ fn write_handoff(state: &mut AppState, commands: &crate::bridge::TuiCommandSende
     }
 }
 
-fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSender) {
+fn compact_context(
+    state: &mut AppState,
+    commands: &crate::bridge::TuiCommandSender,
+    focus: String,
+) {
     if let Some(member) = &state.member {
         if member.model.trim().is_empty() {
             state.refuse("this member has no model to compact with");
@@ -177,6 +181,7 @@ fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSen
         }
 
         let _ = commands.send(TuiCommand::CompactMember {
+            focus,
             agent: member.agent.clone(),
         });
         state.set_status("compacting context…".to_owned());
@@ -184,7 +189,7 @@ fn compact_context(state: &mut AppState, commands: &crate::bridge::TuiCommandSen
         let message = state.no_model_message();
         state.refuse(message);
     } else {
-        let _ = commands.send(TuiCommand::Compact);
+        let _ = commands.send(TuiCommand::Compact(focus));
         state.set_status("compacting context…".to_owned());
     }
 }
@@ -823,17 +828,22 @@ mod tests {
     }
 
     #[test]
-    fn compact_asks_the_driver_when_idle_and_takes_no_argument() {
+    fn compact_accepts_optional_focus() {
         let mut state = state();
         let (commands, mut received) = crate::bridge::command_channel();
 
-        run_command(&mut state, &commands, "/compact extra");
-        assert_eq!(state.status, "usage: /compact");
-        assert!(received.try_recv().is_err(), "arguments were accepted");
+        run_command(
+            &mut state,
+            &commands,
+            "/compact  preserve the  DNS findings  ",
+        );
+        assert!(
+            matches!(received.try_recv(), Ok(TuiCommand::Compact(focus)) if focus == "preserve the  DNS findings")
+        );
 
         run_command(&mut state, &commands, "/compact");
 
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact)));
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact(focus)) if focus.is_empty()));
         assert!(state.status.contains("compact"), "{}", state.status);
     }
 
@@ -845,7 +855,7 @@ mod tests {
         state.busy = true;
         run_command(&mut state, &commands, "/compact");
 
-        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact)));
+        assert!(matches!(received.try_recv(), Ok(TuiCommand::Compact(focus)) if focus.is_empty()));
         assert!(state.status.contains("compact"), "{}", state.status);
     }
 
@@ -889,7 +899,7 @@ mod tests {
 
         assert!(matches!(
             received.try_recv(),
-            Ok(TuiCommand::CompactMember { agent }) if agent == "a2"
+            Ok(TuiCommand::CompactMember { agent, .. }) if agent == "a2"
         ));
         assert!(state.status.contains("compact"), "{}", state.status);
 
@@ -1244,7 +1254,6 @@ mod tests {
             ("/process stop id extra", "usage: /process"),
             ("/reasoning high extra", "usage: /reasoning [level]"),
             ("/plan foo", "usage: /plan"),
-            ("/compact extra", "usage: /compact"),
             ("/coding alias policy", "usage: /code"),
             ("/help extra", "usage: /help"),
             ("/attach", "usage: /attach <path>"),

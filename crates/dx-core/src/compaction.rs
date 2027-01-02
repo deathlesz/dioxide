@@ -107,9 +107,19 @@ pub trait CompactionAccounting: Send + Sync {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CompactionLimits {
+pub struct CompactionLimits<'a> {
+    pub instructions: &'a str,
     pub context_limit: u64,
     pub max_output_tokens: Option<u32>,
+}
+
+/// Leave room for the checkpoint format, a running summary and new evidence.
+pub fn validate_focus(focus: &str, window: u64) -> Result<(), String> {
+    if !focus.is_empty() && crate::context::estimate_tokens(focus).saturating_add(256) > window / 2
+    {
+        return Err("compaction instructions leave too little room for a checkpoint".into());
+    }
+    Ok(())
 }
 
 /// The note appended when a summary exceeds what the window can carry.
@@ -167,6 +177,8 @@ pub fn cap_summary(mut summary: String, limits: CompactionLimits) -> (String, bo
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum CompactionError {
+    #[error("summary input exceeded the context window")]
+    Overflow,
     #[error("context summary failed: {0}")]
     Failed(String),
 
@@ -182,6 +194,13 @@ pub enum CompactionError {
 
 #[async_trait]
 pub trait ContextCompactor: Send + Sync {
+    fn fits(&self, messages: &[Message], limits: CompactionLimits<'_>) -> bool {
+        crate::context::estimate_messages(messages)
+            .saturating_add(crate::context::estimate_tokens(limits.instructions))
+            .saturating_add(u64::from(limits.max_output_tokens.unwrap_or(1024)))
+            <= limits.context_limit
+    }
+
     /// Summarize a complete, already validated conversation prefix.
     #[allow(clippy::too_many_arguments)]
     async fn summarize(
@@ -190,7 +209,7 @@ pub trait ContextCompactor: Send + Sync {
         model: &str,
         agent: &str,
         request_prefix: &str,
-        limits: CompactionLimits,
+        limits: CompactionLimits<'_>,
         accounting: &dyn CompactionAccounting,
         cancel: &CancellationToken,
     ) -> Result<CompactionOutput, CompactionError>;

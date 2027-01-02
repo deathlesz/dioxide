@@ -181,6 +181,8 @@ pub struct AgentSection {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CompactionSection {
+    pub background: Option<bool>,
+    pub keep_recent_tokens: Option<u64>,
     /// Global percentage, or `None` for the built-in reserve trigger alone.
     pub threshold_percent: Option<u32>,
     /// Exact-pin percentages that win over the global value.
@@ -189,6 +191,8 @@ pub struct CompactionSection {
 
 impl CompactionSection {
     fn merge_from(&mut self, higher: CompactionSection) {
+        self.background = higher.background.or(self.background);
+        self.keep_recent_tokens = higher.keep_recent_tokens.or(self.keep_recent_tokens);
         self.threshold_percent = higher.threshold_percent.or(self.threshold_percent);
         // Entry by entry, so a lower layer's other pins survive.
         self.models.extend(higher.models);
@@ -196,7 +200,10 @@ impl CompactionSection {
 
     /// Whether this section carries a value instead of being an empty table.
     fn has_authority_setting(&self) -> bool {
-        self.threshold_percent.is_some() || !self.models.is_empty()
+        self.background.is_some()
+            || self.keep_recent_tokens.is_some()
+            || self.threshold_percent.is_some()
+            || !self.models.is_empty()
     }
 }
 
@@ -860,6 +867,8 @@ impl Default for WarmingSettings {
 /// Fully resolved automatic-compaction settings (`[agent.compaction]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactionSettings {
+    pub background: bool,
+    pub keep_recent_tokens: Option<u64>,
     /// Global percentage of the context window, or `None` for the reserve
     /// trigger alone.
     pub threshold_percent: Option<u8>,
@@ -868,6 +877,11 @@ pub struct CompactionSettings {
 }
 
 impl CompactionSettings {
+    pub fn retention(&self) -> u64 {
+        self.keep_recent_tokens
+            .unwrap_or(dx_core::context::COMPACTION_KEEP_RECENT_TOKENS)
+    }
+
     /// The percentage that may start auto-compaction earlier for one model.
     ///
     /// `route` is the canonical billing route id of the request (`openrouter`,
@@ -1029,6 +1043,8 @@ fn resolve_compaction(section: CompactionSection) -> Result<CompactionSettings, 
     }
 
     Ok(CompactionSettings {
+        background: section.background.unwrap_or_default(),
+        keep_recent_tokens: section.keep_recent_tokens,
         threshold_percent,
         models,
     })
@@ -1503,6 +1519,8 @@ fn record_layer_sources(
         agent.mode,
         agent.reasoning_effort,
         agent.system_prompt_extra,
+        agent.compaction.background,
+        agent.compaction.keep_recent_tokens,
         agent.compaction.threshold_percent,
         shell.default_timeout_ms,
         shell.max_output_bytes,
@@ -2689,6 +2707,19 @@ fn build_setting_rows(
             .unwrap_or_else(|| "unset".to_owned()),
     );
 
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.compaction.background",
+        settings.compaction.background.to_string(),
+    );
+    push_setting(
+        &mut rows,
+        sources,
+        "agent.compaction.keep_recent_tokens",
+        settings.compaction.retention().to_string(),
+    );
+
     if settings.compaction.models.is_empty() {
         push_setting(&mut rows, sources, "agent.compaction.models", "empty");
     } else {
@@ -3052,6 +3083,7 @@ fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "warming.prompt" => ScalarKind::String,
         "agents.enabled"
         | "agents.wake_on_finish"
+        | "agent.compaction.background"
         | "shell.notify_on_exit"
         | "tools.lazy_mcp"
         | "warming.enabled"
@@ -3063,6 +3095,7 @@ fn scalar_kind(key: &str) -> Option<ScalarKind> {
         | "agent.max_output_tokens"
         | "agent.context_limit"
         | "agent.context_limit_fallback"
+        | "agent.compaction.keep_recent_tokens"
         | "agent.compaction.threshold_percent"
         | "shell.default_timeout_ms"
         | "shell.max_output_bytes"
@@ -6768,7 +6801,7 @@ command = ["true"]
 
         let fixture = Fixture::new();
         let paths = fixture.paths();
-        let restricted = "[agent.compaction]\nthreshold_percent = 95\n\
+        let restricted = "[agent.compaction]\nbackground=true\nkeep_recent_tokens=0\nthreshold_percent = 95\n\
                           [agent.compaction.models]\n\
                           \"opencode-go:user/model\" = 30\n\
                           \"chatgpt:project/model\" = 50\n";
@@ -6786,6 +6819,8 @@ command = ["true"]
 
         let settings = resolve_paths(&fixture, &paths, Restricted)
             .expect("a restricted compaction layer still resolves");
+        assert!(!settings.compaction.background);
+        assert_eq!(settings.compaction.retention(), 20_000);
 
         assert_eq!(
             settings
@@ -6914,6 +6949,23 @@ command = ["true"]
             for expected in expected {
                 assert!(message.contains(expected), "{contents}: {message}");
             }
+        }
+    }
+
+    #[test]
+    fn compaction_retention_accepts_zero_and_rejects_negative_or_text() {
+        assert_eq!(agent_settings("").compaction.retention(), 20_000);
+        assert_eq!(
+            agent_settings("[agent.compaction]\nkeep_recent_tokens=0")
+                .compaction
+                .retention(),
+            0
+        );
+        for value in ["-1", "'10'"] {
+            assert!(
+                toml::from_str::<super::CompactionSection>(&format!("keep_recent_tokens={value}"))
+                    .is_err()
+            );
         }
     }
 

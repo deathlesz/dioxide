@@ -102,6 +102,8 @@ fn is_zero(value: &u64) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<crate::context::Checkpoint>,
     pub summary: String,
     /// Number of conversation messages covered by the summary projection.
     pub covered_messages: usize,
@@ -305,6 +307,7 @@ mod tests {
             usage: Usage::default(),
         };
         let compaction = CompactionRecord {
+            checkpoint: None,
             summary: "summary".to_owned(),
             covered_messages: 1,
             model: "test/model".to_owned(),

@@ -154,7 +154,7 @@ pub(crate) fn prepare_fork(
 
     if projection
         .as_ref()
-        .is_some_and(|projection| projection.covered_messages > conversation.len())
+        .is_some_and(|projection| !projection.valid_for(conversation.messages()))
     {
         projection = None;
     }

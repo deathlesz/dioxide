@@ -482,6 +482,7 @@ impl JournalScan {
             }
             JournalRecord::Compaction(record) => {
                 self.projection = Some(Projection {
+                    checkpoint: record.checkpoint,
                     summary: record.summary,
                     covered_messages: record.covered_messages,
                 });
@@ -740,7 +741,7 @@ impl JournalScan {
         );
 
         if let Some(projection) = &self.projection
-            && projection.covered_messages > keep_conversation
+            && projection.read_through() > keep_conversation
         {
             self.projection = None;
         }
@@ -837,6 +838,7 @@ pub(crate) fn replay_child_journal_for_view(
 /// The full result of rebuilding one member view, including the display-only
 /// terminal failure record the child journal carries outside its messages.
 pub(crate) struct ChildJournalViewReplay {
+    pub projection: Option<Projection>,
     pub usage: Vec<UsageRecord>,
     pub conversation: Conversation,
     pub audit: Vec<dx_core::codemode::AuditCall>,
@@ -868,6 +870,7 @@ pub(crate) fn replay_child_journal_for_view_with_failure(
         }
     }
     Ok(ChildJournalViewReplay {
+        projection: restored_projection(scan.projections, &replayed.conversation),
         usage: scan.usage,
         conversation: replayed.conversation,
         audit: scan.audit.calls,
@@ -906,12 +909,10 @@ fn restored_projection(
     projections: Vec<Projection>,
     conversation: &Conversation,
 ) -> Option<Projection> {
-    let present = conversation.messages().len();
-
     projections
         .into_iter()
         .rev()
-        .find(|projection| projection.covered_messages <= present)
+        .find(|projection| projection.valid_for(conversation.messages()))
 }
 
 /// Decode a child journal into independent conversation and audit projections.
@@ -1257,6 +1258,7 @@ fn child_line(raw: &[u8]) -> Result<(ChildLine, Option<u64>), String> {
     #[derive(Deserialize)]
     struct SummaryRecord {
         summary: String,
+        checkpoint: Option<dx_core::context::Checkpoint>,
         covered_messages: usize,
     }
 
@@ -1276,6 +1278,7 @@ fn child_line(raw: &[u8]) -> Result<(ChildLine, Option<u64>), String> {
         }),
         "compaction" => serde_json::from_value::<SummaryRecord>(envelope.record).map(|record| {
             ChildLine::Compaction(Projection {
+                checkpoint: record.checkpoint,
                 summary: record.summary,
                 covered_messages: record.covered_messages,
             })
@@ -1646,7 +1649,7 @@ fn check_projection(
 
     let present = conversation.messages().len();
 
-    if projection.covered_messages > present {
+    if !projection.valid_for(conversation.messages()) {
         return Err(SessionError::Corrupt {
             line: 0,
             message: format!(

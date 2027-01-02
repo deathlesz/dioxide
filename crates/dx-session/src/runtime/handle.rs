@@ -411,12 +411,29 @@ impl SessionHandle {
     /// Summarize older context now, cancelling any running turn first. Refused
     /// when no model is selected or model discovery is still settling.
     pub async fn compact(&self) -> Result<(), SessionError> {
-        self.request(|reply| ActorCommand::Compact { reply }).await
+        self.compact_focused("").await
+    }
+
+    pub async fn compact_focused(&self, focus: &str) -> Result<(), SessionError> {
+        self.request(|reply| ActorCommand::Compact {
+            focus: focus.trim().to_owned(),
+            reply,
+        })
+        .await
     }
 
     /// Summarize one member's own context now, cancelling its active turn first.
     pub async fn compact_member(&self, agent: impl Into<String>) -> Result<(), SessionError> {
+        self.compact_member_focused(agent, "").await
+    }
+
+    pub async fn compact_member_focused(
+        &self,
+        agent: impl Into<String>,
+        focus: &str,
+    ) -> Result<(), SessionError> {
         self.request(|reply| ActorCommand::CompactMember {
+            focus: focus.trim().to_owned(),
             agent: agent.into(),
             reply,
         })
